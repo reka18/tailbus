@@ -1,0 +1,14 @@
+# The minisign public keys that sign tailbus releases. scripts/sign-release.sh
+# refuses to upload a signature that doesn't verify with a key listed here,
+# and anyone can check a download against them (RELEASING.md, "Checking a
+# download").
+#
+# One key per line: the second line of the key's .pub file (56 characters,
+# starting with RW). Lines starting with # and blank lines are ignored. List
+# two keys while rotating from one to the next.
+#
+# The tailbus release key: ~/.minisign/tailbus.pub on Skeptic-Mac, the Mac
+# that holds its secret key (~/.minisign/tailbus.key) and signs every
+# release's SHA256SUMS with scripts/sign-release.sh. While this file holds
+# only PLACEHOLDER, release.sh --draft-upload refuses.
+PLACEHOLDER
