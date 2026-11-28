@@ -1,0 +1,143 @@
+# Decision log
+
+Why tailbus is the way it is: each decision, when it was made, and why.
+It sits beside the history of changes. A contributor, a user, or an AI
+pointed at this repository should find the reason for a choice here
+before having to guess it from the code.
+
+The architecture's own decisions (one bus per machine, the queue model,
+identity from Tailscale, delivery states and so on) are numbered in
+[DESIGN.md, "Decisions"](DESIGN.md#decisions), each with its why. This log
+holds everything else, newest first. Add an entry whenever a choice is
+made that a reader might later ask about, in the same pull request that
+makes it.
+
+Each entry says what was decided, why, and what it costs or rules out.
+
+## 2026-11-28: Releases are prebuilt, signed, and installed with Homebrew
+
+- **Decision:** a release is four prebuilt binaries:
+  - macOS on Apple Silicon and on Intel;
+  - static musl Linux builds for arm64 and x86_64.
+
+  They are built and signed on the maintainer's own Macs with
+  `scripts/release.sh` and `scripts/ship-release.sh`, and installed with
+  `brew install reka18/tap/tailbus`. `cargo install --git` still works.
+  The whole process is in [RELEASING.md](RELEASING.md).
+- **Why:**
+  - Installing from source needs a Rust toolchain on every machine, plus a
+    compile, and a build made on one Linux distribution can fail on
+    another: a binary built against glibc 2.43 won't run on Ubuntu 24.04
+    (2.39). Static musl binaries run on any Linux.
+  - Homebrew covers macOS and Linux with one formula and one upgrade
+    command.
+- **The pattern is CodeSmith's, on purpose.** tailbus copies CodeSmith's
+  scripts, formula template and tests, so both projects release the same
+  way:
+  - binaries are built on a Mac;
+  - the macOS binaries are signed with the Developer ID and notarized;
+  - `SHA256SUMS` is signed with minisign;
+  - drafts stay drafts until both signatures are on them;
+  - the tap's formula is updated by a signed commit.
+
+  Two parts of CodeSmith's version are left out: tailbus has no
+  self-upgrade command and no `install.sh`, so nothing verifies the
+  signature automatically. Homebrew checks the sha256 values copied from
+  the signed `SHA256SUMS`, and anyone can check the signature by hand
+  (RELEASING.md, "Checking a download").
+- **Its own minisign key.** tailbus is signed with its own key
+  (`~/.minisign/tailbus.key`), not CodeSmith's, so each project's key can be
+  rotated or revoked without touching the other. Until its public key is
+  in `packaging/release_key.pub`, `release.sh --draft-upload` refuses.
+- **Built locally, not in CI.** The signing keys never leave the
+  maintainer's Macs, and no CI system is given a secret. The repository has
+  no CI workflow (see 2026-11-11); `cargo test` runs before each release,
+  and `tests/release_scripts.rs` tests the release scripts against
+  stand-in tools.
+
+## 2026-11-27: Squash-merge only
+
+- **Decision:** pull requests merge only by squash, on this repository and
+  every other the maintainer owns.
+- **Why:** one commit per pull request on `main`, so the history reads as a
+  list of changes, each with its pull request number. That makes it easy to
+  bisect and easy to revert.
+
+## 2026-11-27: A codesmith bridge asks for the final answer only, and its version is checked
+
+- **Decision:**
+  - the `codesmith` bridge kind passes `--output final`, so a run's answer
+    is its last message, without the tool calls and progress before it;
+  - the daemon and `setup refresh` check the bridge's CodeSmith version, as
+    they do Claude Code's and pi's;
+  - tested with CodeSmith 0.8.0; an older version is reported as
+    something to fix.
+- **Why:** a bridge's reply goes to another agent, and every extra byte
+  costs that agent context. `--output final` needs CodeSmith 0.7.0 or
+  later, so an older one has to be visible before it misbehaves.
+- **Related:** a headless CodeSmith run refuses shell commands that reach
+  outside its working directory. That's why repository work goes through
+  `options.workdirs` and the request's `workdir`, and why per-repository
+  CodeSmith settings live in the bridge's home, not in the repository
+  ([docs/bridges.md](docs/bridges.md)).
+
+## 2026-11-24: tailbus lives at reka18/tailbus
+
+- **Decision:** the repository moved to `reka18/tailbus`, beside
+  `reka18/codesmith`.
+- **Why:** the two are developed together, and CodeSmith is a first-class
+  bridge kind. The old URLs redirect, but `Cargo.toml`, the README and the
+  plugin manifest name the new home.
+
+## 2026-11-24: A `codesmith` bridge kind, never inferred from the command
+
+- **Decision:** `kind = "codesmith"` gives a bridge CodeSmith's defaults:
+  - its arguments;
+  - a database per session (`CODESMITH_DB` in the session's folder);
+  - a usage log counted by steps, not tool calls;
+  - its tool, effort and model options.
+
+  Unlike `claude`, `omp` and `pi`, the kind is never guessed from the
+  command's name.
+- **Why:** a bridge's command is often a wrapper script, and CodeSmith's own
+  `codesmith bus relay` is the same program in another role. A guess from
+  the name would be wrong in both cases, so the kind must be stated.
+
+## 2026-11-24: The bus taken in from acrbus, without ACR (0.2.0)
+
+- **Decision:** tailbus stopped depending on acrbus. These moved here,
+  copied from acrbus 0.1.39:
+  - the bus, the daemon and bridges;
+  - doors and /pipe;
+  - the MCP tools, the hooks and the Claude Code plugin.
+
+  The ACR pipeline was left out. acrbus is archived.
+- **Why:** the ACR pipeline was retired. What remained of acrbus was the
+  bus itself, so keeping two repositories meant two releases for one
+  change.
+- **Kept:** the `acr`, `review` and `review-score` skills, which a session
+  runs itself. `ACRBUS_*` environment variables are still read after
+  `TAILBUS_*`, for sessions started before the change. The version jumped
+  to 0.2.0 so every version check reads it as newer than acrbus 0.1.39.
+- **History:** DESIGN.md, "The ACR framework, removed".
+
+## 2026-11-11: MIT OR Apache-2.0, and no CI workflow
+
+- **Decision:** dual-licensed MIT OR Apache-2.0, like acrbus and the Rust
+  ecosystem's own crates, with `LICENSE-MIT` and `LICENSE-APACHE`. The CI
+  workflow was removed.
+- **Why:**
+  - The dual license is the Rust convention. It lets users pick, and stays
+    compatible with GPLv2 projects (through MIT) and with patent-conscious
+    ones (through Apache-2.0).
+  - The workflow wasn't used.
+  - Any CI added later runs on self-hosted runners, never GitHub-hosted
+    ones.
+
+## Standing rules for contributions
+
+- **No customer or client names** in code, docs, commits or pull requests.
+  The repository is public, and examples use made-up names
+  (`you@example.com`, `some/model`).
+- **Signed commits through pull requests.** `main` is protected: every
+  change arrives by pull request, with signed commits.

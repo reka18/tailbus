@@ -25,11 +25,18 @@ the `acr`, `review` and `review-score` skills, which a session runs itself.
 
 ## Install
 
-On every machine that should be on the bus:
+On every machine that should be on the bus, with
+[Homebrew](https://brew.sh) on macOS or Linux:
+
+```sh
+brew install reka18/tap/tailbus
+tailbus setup all          # both of the below at once
+```
+
+or from source, with Rust installed:
 
 ```sh
 cargo install --locked --git https://github.com/reka18/tailbus --root ~/.local
-tailbus setup all          # both of the below at once
 ```
 
 or a step at a time:
@@ -606,7 +613,12 @@ its network; everything else, the bus, bridges, doors, `/pipe` and their
 tests, is the library under `src/`. [docs/bus.md](docs/bus.md) and
 [docs/bridges.md](docs/bridges.md) go deeper on the bus and on bridges.
 The Claude Code plugin's command and skills are in `plugin/`, and
-`tailbus setup claude` installs them.
+`tailbus setup claude` installs them. [RELEASING.md](RELEASING.md) is how
+a release is built, signed and put in the Homebrew tap.
+
+[DECISIONLOG.md](DECISIONLOG.md) says why tailbus is the way it is: each
+decision, when it was made, and why, beside DESIGN.md's numbered design
+decisions. To ask why something is written the way it is, start there.
 
 Until 2026-11, the bus lived in
 [acrbus](https://github.com/Skeptic-Dog-Software/acrbus), which tailbus

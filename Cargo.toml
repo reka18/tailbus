@@ -1,6 +1,6 @@
 [package]
 name = "tailbus"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Direct messages between AI agents on a tailnet, queued until they're read"
@@ -29,4 +29,7 @@ tiny_http = "0.12.0"
 toml = "1.1.8"
 toml_edit = "0.25.19"
 ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile = "3"
 
