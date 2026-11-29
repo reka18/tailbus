@@ -20,6 +20,9 @@
 #   4. Asks before publishing the draft.
 #   5. Points the Homebrew tap's formula at the published release, as a
 #      signed commit.
+#   6. Adds the release's .deb packages to the apt repository
+#      (scripts/update-apt.sh; gpg asks for the apt key's passphrase), as a
+#      signed commit.
 #
 # The BUILT-SHA256SUMS hash defaults to the one of dist/<version>/ on this
 # Mac, which is where release.sh built it. Building elsewhere, pass the hash
@@ -32,6 +35,7 @@
 #   TAILBUS_NOTARY_PROFILE     notarytool profile (default tailbus-notary)
 #   TAILBUS_REPO               GitHub repo (default reka18/tailbus)
 #   TAILBUS_TAP                Homebrew tap repo (default reka18/homebrew-tap)
+#   TAILBUS_APT                apt repository repo (default reka18/apt)
 #   TAILBUS_YES=1              publish without asking
 
 set -eu
@@ -52,6 +56,7 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this from the tail
 cd "$root"
 repo=${TAILBUS_REPO:-reka18/tailbus}
 tap=${TAILBUS_TAP:-reka18/homebrew-tap}
+aptrepo=${TAILBUS_APT:-reka18/apt}
 profile=${TAILBUS_NOTARY_PROFILE:-tailbus-notary}
 dist="$root/dist/$version"
 
@@ -67,6 +72,9 @@ if ! security show-keychain-info "$keychain" >/dev/null 2>&1; then
     security unlock-keychain "$keychain" || die "could not unlock $keychain"
 fi
 say "keychain: unlocked"
+# The apt step needs these at the end; find out now, not after publishing.
+cargo deb --version >/dev/null 2>&1 || die "cargo-deb not found (cargo install --locked cargo-deb)"
+command -v gpg >/dev/null || die "gpg not found (brew install gnupg)"
 
 command -v gh >/dev/null 2>&1 || die "gh is not installed (brew install gh)"
 draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null) || {
@@ -194,5 +202,25 @@ else
 fi
 rm -rf "$tapdir"
 
+# ------------------------------------------------------------- apt
+
+step "apt repository $aptrepo"
+aptdir=$(mktemp -d)
+gitgh clone --quiet "https://github.com/$aptrepo.git" "$aptdir" || die "cannot clone $aptrepo"
+"$aptdir/scripts/publish.sh" --check || die "the apt key check failed ($aptrepo's scripts/publish.sh --check)"
+scripts/update-apt.sh "$tag" "$aptdir" || die "update-apt.sh failed"
+git -C "$aptdir" add -A
+if git -C "$aptdir" diff --cached --quiet; then
+    say "the apt repository already has $version"
+else
+    set -- -c "user.name=$name" -c "user.email=$email" -c commit.gpgsign=true
+    [ -z "$key" ] || set -- "$@" -c "user.signingkey=$key"
+    git -C "$aptdir" "$@" commit -q -m "tailbus $version"
+    gitgh -C "$aptdir" push -q origin HEAD
+    say "apt repository updated to $version"
+fi
+rm -rf "$aptdir"
+
 step "done"
 say "upgrade with:  brew update && brew upgrade tailbus"
+say "          or:  sudo apt update && sudo apt upgrade"

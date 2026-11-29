@@ -2,7 +2,10 @@
 
 Releases are built and signed on our own Macs, the same way CodeSmith's are.
 GitHub hosts the code and the release page, and Homebrew downloads the
-tarballs from that page. No CI system holds a secret or a signing key.
+tarballs from that page. Debian and Ubuntu machines install the same Linux
+binaries as `.deb` packages from reka18's apt repository
+([reka18/apt](https://github.com/reka18/apt), signed with its own OpenPGP
+key). No CI system holds a secret or a signing key.
 
 ## What a release contains
 
@@ -47,8 +50,8 @@ On the build Mac (Xcode or its command line tools installed):
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin \
   aarch64-unknown-linux-musl x86_64-unknown-linux-musl
-brew install zig minisign gh
-cargo install --locked cargo-zigbuild
+brew install zig minisign gh gnupg
+cargo install --locked cargo-zigbuild cargo-deb
 softwareupdate --install-rosetta   # optional: runs the x86_64 macOS binary
 gh auth login                      # with write access to reka18/tailbus
 ```
@@ -117,7 +120,11 @@ disk-image steps.
       asks for the key's password);
    4. asks before publishing (`TAILBUS_YES=1` skips the question);
    5. renders the formula from the published `SHA256SUMS` and pushes it to
-      `reka18/homebrew-tap` as a signed commit.
+      `reka18/homebrew-tap` as a signed commit;
+   6. clones `reka18/apt` and runs `scripts/update-apt.sh` (below), which
+      builds the `.deb` packages and has the apt repository's
+      `scripts/publish.sh` sign its index (gpg asks for the apt key's
+      passphrase), then pushes that as a signed commit.
 6. **Check the install:**
 
    ```sh
@@ -125,6 +132,10 @@ disk-image steps.
    brew test reka18/tap/tailbus
    codesign -dv --verbose=2 "$(brew --prefix)/bin/tailbus"   # Developer ID, flags=0x10000(runtime)
    ```
+
+   and on a Debian or Ubuntu machine with the apt repository set up
+   (README, "Install"): `sudo apt update && sudo apt install tailbus`, then
+   `tailbus --version`.
 
 ## The signing scripts on their own
 
@@ -152,6 +163,18 @@ path), and the script refuses a key inside the repository.
 
 `scripts/update-homebrew.sh VERSION [SHA256SUMS] [OUTPUT]` renders
 `packaging/homebrew/tailbus.rb` with the version and the four sha256 values.
+
+`scripts/update-apt.sh vX.Y.Z APT_CHECKOUT` builds the `.deb` packages for
+a published release and adds them to a clone of `reka18/apt`. It packages
+only the released Linux binaries, nothing rebuilt: it downloads the
+release's `SHA256SUMS`, its signature and the two Linux tarballs, and
+refuses unless the signature verifies with a key in
+`packaging/release_key.pub` and names this version, and each tarball matches
+`SHA256SUMS`. cargo-deb then packages each binary with the tag's own
+`Cargo.toml` (`[package.metadata.deb]`) and files, the script checks that
+each package holds exactly the released binary, and the apt repository's
+`scripts/publish.sh` adds them and signs the index. The apt repository's
+README says how the index is built and signed.
 
 `tests/release_scripts.rs` runs these scripts against stand-in `gh`,
 `minisign`, `codesign` and `xcrun`, so the tests never reach GitHub or a

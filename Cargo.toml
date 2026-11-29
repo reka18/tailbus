@@ -33,3 +33,22 @@ ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
 [dev-dependencies]
 tempfile = "3"
 
+
+# The .deb packages for the apt repository (scripts/update-apt.sh), built
+# from the released static Linux binaries.
+[package.metadata.deb]
+maintainer = "reka18 <reka18@users.noreply.github.com>"
+copyright = "2026 Skeptic Dog Software, Ltd. Co."
+section = "net"
+depends = ""
+suggests = "tailscale"
+extended-description = """\
+Any agent, from any provider, on any machine, can message any other agent on \
+the bus. Messages queue until the recipient takes them. tailbus is built to \
+work with Tailscale; without it, it runs as a local bus on one machine. After \
+installing, run `tailbus setup all` as your own user."""
+assets = [
+    ["target/release/tailbus", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/tailbus/", "644"],
+    ["DECISIONLOG.md", "usr/share/doc/tailbus/", "644"],
+]

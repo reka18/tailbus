@@ -1278,3 +1278,220 @@ printf '%s\n' aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-mus
         nothing_built_or_created(&w);
     }
 }
+
+/// `scripts/update-apt.sh`: packages only a published release's signed
+/// Linux binaries.
+mod update_apt {
+    use super::*;
+
+    /// A stand-in `cargo deb` that packs the binary it's pointed at into a
+    /// real .deb (an ar archive), so the script's own check of what the
+    /// package holds runs for real. `STUB_DEB_SWAP` packs other bytes.
+    const CARGO: &str = r#"#!/bin/sh
+echo "cargo $*" >> "$STUB_LOG"
+[ "$1" = deb ] || exit 1
+[ "$2" = --version ] && { echo "cargo-deb 9.9.9"; exit 0; }
+shift
+manifest="" target="" out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --manifest-path) manifest=$2; shift ;;
+        --target) target=$2; shift ;;
+        -o) out=$2; shift ;;
+    esac
+    shift
+done
+case "$target" in x86_64-*) arch=amd64 ;; aarch64-*) arch=arm64 ;; *) exit 1 ;; esac
+src=$(dirname "$manifest")
+s=$(mktemp -d)
+mkdir -p "$s/data/usr/bin"
+if [ -n "${STUB_DEB_SWAP:-}" ]; then echo swapped > "$s/data/usr/bin/tailbus"
+else cp "$src/target/$target/release/tailbus" "$s/data/usr/bin/tailbus"; fi
+printf 'Package: tailbus\nVersion: 2.0.0-1\nArchitecture: %s\n' "$arch" > "$s/control"
+cd "$s"
+tar -cJf data.tar.xz -C data ./usr
+tar -cJf control.tar.xz ./control
+echo 2.0 > debian-binary
+# A common-format ar archive, as dpkg writes it (macOS's ar adds a symbol
+# table and BSD names).
+deb="$out/tailbus_2.0.0-1_${arch}.deb"
+printf '!<arch>\n' > "$deb"
+for m in debian-binary control.tar.xz data.tar.xz; do
+    size=$(wc -c < "$m" | tr -d ' ')
+    printf '%-16s%-12s%-6s%-6s%-8s%-10s`\n' "$m" 0 0 0 100644 "$size" >> "$deb"
+    cat "$m" >> "$deb"
+    [ $((size % 2)) -eq 0 ] || printf '\n' >> "$deb"
+done
+"#;
+
+    const PUBLISH: &str = "#!/bin/sh\necho \"publish $*\" >> \"$STUB_LOG\"\nfor d in \"$@\"; do cp \"$d\" \"$(dirname \"$0\")/..\"/; done\n";
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("/usr/bin/git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A published release, a checkout tagged at it (with `metadata` in
+    /// its Cargo.toml or not), and an apt checkout whose publish.sh logs.
+    fn world(metadata: bool) -> Option<World> {
+        if !have_system_tools()
+            || !Path::new("/usr/bin/git").exists()
+            || !Path::new("/usr/bin/ar").exists()
+        {
+            return None;
+        }
+        let w = World::new("update-apt.sh");
+        w.stub("cargo", CARGO);
+        fs::write(
+            w.draft().join("SHA256SUMS.minisig"),
+            "untrusted comment: x\nRUsig\n",
+        )
+        .unwrap();
+        let manifest = if metadata {
+            "[package]\nname = \"tailbus\"\nversion = \"2.0.0\"\n\n[package.metadata.deb]\nsection = \"net\"\n"
+        } else {
+            "[package]\nname = \"tailbus\"\nversion = \"2.0.0\"\n"
+        };
+        fs::write(w.repo().join("Cargo.toml"), manifest).unwrap();
+        git(&w.repo(), &["init", "-q"]);
+        git(&w.repo(), &["add", "-A"]);
+        git(&w.repo(), &["commit", "-qm", "2.0.0"]);
+        git(&w.repo(), &["tag", TAG]);
+        let apt = w.path("apt/scripts");
+        fs::create_dir_all(&apt).unwrap();
+        fs::write(apt.join("publish.sh"), PUBLISH).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(apt.join("publish.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Some(w)
+    }
+
+    fn run(w: &World, env_over: &[(&str, &str)]) -> (bool, String) {
+        let apt = w.path("apt");
+        let mut env = vec![
+            ("STUB_DRAFT", "false"),
+            ("STUB_COMMENT", "tailbus 2.0.0 SHA256SUMS timestamp:1"),
+        ];
+        // Later entries win: a test's own settings override the defaults.
+        env.extend_from_slice(env_over);
+        w.run("update-apt.sh", &[TAG, apt.to_str().unwrap()], &env)
+    }
+
+    fn published(w: &World) -> Vec<String> {
+        w.log()
+            .lines()
+            .filter(|l| l.starts_with("publish "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn packages_the_released_linux_binaries_and_publishes_them() {
+        let Some(w) = world(true) else { return };
+        let (ok, out) = run(&w, &[]);
+        assert!(ok, "{out}");
+        let p = published(&w);
+        assert_eq!(p.len(), 1, "{:?}", w.log());
+        assert!(p[0].contains("tailbus_2.0.0-1_amd64.deb"), "{p:?}");
+        assert!(p[0].contains("tailbus_2.0.0-1_arm64.deb"), "{p:?}");
+        // Checked against the pinned key, and only Linux was packaged.
+        assert!(
+            w.log().contains(&format!("minisign -V -Q -P {TEST_KEY}")),
+            "{}",
+            w.log()
+        );
+        assert!(!w.log().contains("apple-darwin --no-build"), "{}", w.log());
+        // The packages hold exactly the released binaries.
+        let deb = w.path("apt/tailbus_2.0.0-1_amd64.deb");
+        let data = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ar -p \"$1\" data.tar.xz | tar -xJOf - ./usr/bin/tailbus")
+            .arg("sh")
+            .arg(&deb)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&data.stdout),
+            "binary x86_64-unknown-linux-musl\n"
+        );
+    }
+
+    #[test]
+    fn refuses_a_bad_signature() {
+        let Some(w) = world(true) else { return };
+        let (ok, out) = run(&w, &[("STUB_VERIFY_FAILS", "1")]);
+        assert!(!ok);
+        assert!(out.contains("doesn't verify"), "{out}");
+        assert!(published(&w).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_signature_for_another_version() {
+        let Some(w) = world(true) else { return };
+        let (ok, out) = run(
+            &w,
+            &[("STUB_COMMENT", "tailbus 1.9.0 SHA256SUMS timestamp:1")],
+        );
+        assert!(!ok);
+        assert!(out.contains("unexpected trusted comment"), "{out}");
+        assert!(published(&w).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_tarball_that_does_not_match_the_sums() {
+        let Some(w) = world(true) else { return };
+        w.retar(
+            "x86_64-unknown-linux-musl",
+            &[("tailbus", "evil binary\n")],
+            &[],
+        );
+        let (ok, out) = run(&w, &[]);
+        assert!(!ok);
+        assert!(out.contains("doesn't match SHA256SUMS"), "{out}");
+        assert!(published(&w).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_package_that_does_not_hold_the_released_binary() {
+        let Some(w) = world(true) else { return };
+        let (ok, out) = run(&w, &[("STUB_DEB_SWAP", "1")]);
+        assert!(!ok);
+        assert!(out.contains("doesn't hold the released binary"), "{out}");
+        assert!(published(&w).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_draft() {
+        let Some(w) = world(true) else { return };
+        let apt = w.path("apt");
+        let (ok, out) = w.run(
+            "update-apt.sh",
+            &[TAG, apt.to_str().unwrap()],
+            &[("STUB_DRAFT", "true")],
+        );
+        assert!(!ok);
+        assert!(out.contains("still a draft"), "{out}");
+        assert!(published(&w).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_release_from_before_apt_packaging() {
+        let Some(w) = world(false) else { return };
+        let (ok, out) = run(&w, &[]);
+        assert!(!ok);
+        assert!(out.contains("predates apt packaging"), "{out}");
+        assert!(published(&w).is_empty());
+    }
+}
