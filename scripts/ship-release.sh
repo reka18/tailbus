@@ -181,12 +181,14 @@ gitgh clone --quiet "https://github.com/$tap.git" "$tapdir" || die "cannot clone
 scripts/update-homebrew.sh "$version" > "$tapdir/Formula/tailbus.rb.new" \
     || die "update-homebrew.sh failed"
 mv "$tapdir/Formula/tailbus.rb.new" "$tapdir/Formula/tailbus.rb"
-if git -C "$tapdir" diff --quiet; then
+# Staged first, so the first release's formula (a new file) counts too.
+git -C "$tapdir" add Formula/tailbus.rb
+if git -C "$tapdir" diff --cached --quiet; then
     say "the formula is already at $version"
 else
     set -- -c "user.name=$name" -c "user.email=$email" -c commit.gpgsign=true
     [ -z "$key" ] || set -- "$@" -c "user.signingkey=$key"
-    git -C "$tapdir" "$@" commit -q -am "tailbus $version"
+    git -C "$tapdir" "$@" commit -q -m "tailbus $version"
     gitgh -C "$tapdir" push -q origin HEAD
     say "formula updated to $version"
 fi
