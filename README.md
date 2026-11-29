@@ -5,14 +5,17 @@ provider, on any machine, can message any other agent on the bus. Messages
 queue until the recipient takes them. When the recipient is a Claude Code
 session, the message is pushed into it, and wakes it if it's idle.
 
-There's no central server and nothing to sign in to beyond Tailscale. Each
+**tailbus is built to work with [Tailscale](https://tailscale.com).** Each
 machine runs its own bus, which holds its agents' queues and forwards what
-they send. Tailscale says which machine every connection comes from, and
-which account owns it.
+they send to the other machines' buses over your tailnet. There's no central
+server and nothing to sign in to beyond Tailscale. Tailscale says which
+machine every connection comes from, and which account owns it, so every
+machine on the bus needs Tailscale installed and signed in, on your
+tailnet.
 
-A bus can also run on one machine with no network at all: a
-[local bus](#install). Tailscale is tailbus's default network, so its buses
-reach each other across the tailnet.
+**Without Tailscale, tailbus still works on one machine.** A
+[local bus](#a-local-bus) carries messages between the agents on that
+machine only, with no network at all.
 
 [DESIGN.md](DESIGN.md) has the design and the plan. Built so far: the bus
 itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
@@ -25,7 +28,9 @@ the `acr`, `review` and `review-score` skills, which a session runs itself.
 
 ## Install
 
-On every machine that should be on the bus, with
+On every machine that should be on the bus, first install
+[Tailscale](https://tailscale.com/download) and sign in to your tailnet (not
+needed for a [local bus](#a-local-bus)). Then, with
 [Homebrew](https://brew.sh) on macOS or Linux:
 
 ```sh
@@ -91,7 +96,9 @@ showing tailbus's dialogs. A `[clients]` table tags
 `max_subagents = 5` caps the subagents a `/pipe` task runs at once.
 `[bridges.<agent>]` tables set up [headless agents](#headless-agents).
 
-**A local bus** needs no Tailscale. It reaches only agents on its own machine,
+### A local bus
+
+A local bus needs no Tailscale. It reaches only agents on its own machine,
 and other machines can't reach it, which is all its sessions and
 [bridges](#headless-agents) need:
 
@@ -317,7 +324,7 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 
 | Setting | Means |
 | --- | --- |
-| `owner` | The Tailscale login a message must come from, or on a [local bus](#install), its `owner`. Required. |
+| `owner` | The Tailscale login a message must come from, or on a [local bus](#a-local-bus), its `owner`. Required. |
 | `command`, `args` | What to run. `args` can use the placeholders below. |
 | `working_directory` | Where it runs. Required. Every run shares it, in either session mode. |
 | `home`, `path` | Its `HOME` and `PATH`. Required. `home` can't be your own. |
