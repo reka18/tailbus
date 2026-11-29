@@ -14,6 +14,27 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-29: apt packages are uploaded, not committed, and checked first
+
+- **Decision:** the apt repository keeps its packages as assets of a
+  GitHub release instead of in git (its own decision log says why), so
+  `scripts/ship-release.sh` no longer commits to it. It clones it in the
+  pre-flight and runs its `publish.sh --check`, which signs a test
+  message. `scripts/update-apt.sh` sets `SOURCE_DATE_EPOCH` to the tag's
+  commit time.
+- **Why:**
+  - A wrong apt passphrase used to show up only at the last step, after
+    the release was public. Now it stops the release before step 2.
+  - cargo-deb dates the package's files with the build time, so building
+    the same release again on another day made different bytes, and the
+    apt repository refuses a published version whose bytes changed. With
+    the tag's time, a re-run builds the identical package.
+- **Cost:** the passphrase is asked for at the start. gpg-agent remembers
+  it for ten minutes by default, so after a long notarization it's asked
+  for again at the end.
+- Users' apt setup line changes to the release's URL (README, "Install").
+  Nothing had been published at the old one.
+
 ## 2026-11-29: Debian and Ubuntu install with apt, from reka18's repository
 
 - **Decision:** each release's two static Linux binaries are also packaged
