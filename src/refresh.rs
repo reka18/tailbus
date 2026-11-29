@@ -381,6 +381,7 @@ pub fn due(paths: &Paths) -> (Vec<String>, Vec<String>) {
     }
     let exe = std::env::current_exe()
         .ok()
+        .map(setup::homebrew_stable)
         .filter(|e| setup::is_installed(e));
     if let Ok(lines) = owned(paths, exe.as_deref(), false) {
         due.extend(lines);
@@ -395,6 +396,7 @@ pub fn due(paths: &Paths) -> (Vec<String>, Vec<String>) {
 pub fn at_start(paths: &Paths) -> Vec<String> {
     let Some(exe) = std::env::current_exe()
         .ok()
+        .map(setup::homebrew_stable)
         .filter(|e| setup::is_installed(e))
     else {
         return Vec::new();

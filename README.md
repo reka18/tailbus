@@ -33,18 +33,32 @@ brew install reka18/tap/tailbus
 tailbus setup all          # both of the below at once
 ```
 
-or from source, with Rust installed:
-
-```sh
-cargo install --locked --git https://github.com/reka18/tailbus --root ~/.local
-```
-
 or a step at a time:
 
 ```sh
 tailbus service install     # run the bus now and at every login: launchd, or systemd --user
 tailbus setup claude        # add the Claude Code plugin
 ```
+
+The release binaries are signed: on macOS with a Developer ID and
+notarized, and every release's checksums with minisign
+([RELEASING.md](RELEASING.md), "Checking a download"). The Linux ones are
+static, so they run on any distribution.
+
+To build from source instead, with Rust installed, run this, then
+`tailbus setup all` as above:
+
+```sh
+cargo install --locked --git https://github.com/reka18/tailbus --root ~/.local
+```
+
+**Upgrading.** With Homebrew, `brew upgrade tailbus`, then
+`tailbus service install` to restart the bus on the new version (it waits
+for bridge runs under way, below). From source, run the `cargo install`
+line again, then `tailbus service install`. To move a source install to
+Homebrew: `brew install reka18/tap/tailbus`, then
+`$(brew --prefix)/bin/tailbus setup all`, which points the service and the
+plugin at Homebrew's copy, then delete `~/.local/bin/tailbus`.
 
 **Updates wait.** `tailbus service install` and `tailbus bridge install`,
 which an update runs, first wait for bridge runs under way to finish, up to

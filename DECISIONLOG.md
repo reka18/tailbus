@@ -14,6 +14,18 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-28: A Homebrew install's services run Homebrew's stable link
+
+- **Decision:** when tailbus runs from a Homebrew keg
+  (`<prefix>/Cellar/tailbus/<version>/bin/tailbus`), everything setup
+  writes (the services, bridges and the plugin) runs
+  `<prefix>/opt/tailbus/bin/tailbus` instead.
+- **Why:** setup resolves symlinks to find the binary it was run from, and
+  under Homebrew that is the version's own folder, which `brew upgrade`
+  replaces and `brew cleanup` deletes. The service would keep running the
+  old version, then fail once its folder was gone. Homebrew keeps the
+  `opt` link pointed at the current version.
+
 ## 2026-11-28: Releases are prebuilt, signed, and installed with Homebrew
 
 - **Decision:** a release is four prebuilt binaries:
