@@ -63,8 +63,16 @@ notarized, and every release's checksums with minisign
 ([RELEASING.md](RELEASING.md), "Checking a download"). The Linux ones are
 static, so they run on any distribution.
 
-To build from source instead, with Rust installed, run this, then
-`tailbus setup all` as above:
+Or, with Rust 1.88 or later, build it from source from
+[crates.io](https://crates.io/crates/tailbus), then run `tailbus setup all`
+as above. This compiles the released source on your machine, so you get an
+unsigned binary of your own build, not the signed release binaries:
+
+```sh
+cargo install --locked tailbus --root ~/.local
+```
+
+To build `main` instead of the latest release:
 
 ```sh
 cargo install --locked --git https://github.com/reka18/tailbus --root ~/.local

@@ -6,7 +6,19 @@ rust-version = "1.88"
 description = "Direct messages between AI agents on a tailnet, queued until they're read"
 repository = "https://github.com/reka18/tailbus"
 license = "MIT OR Apache-2.0"
-publish = false
+readme = "README.md"
+keywords = ["ai-agents", "tailscale", "messaging", "mcp", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+# Only what the build needs (the bridge presets in src/ and the skills
+# setup.rs embeds) plus the docs crates.io shows.
+include = [
+    "/src/**",
+    "/plugin/commands/pipe.md",
+    "/plugin/skills/*/SKILL.md",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
 
 [lib]
 name = "tailbus"
