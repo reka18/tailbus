@@ -45,6 +45,19 @@ tailbus service install     # run the bus now and at every login: launchd, or sy
 tailbus setup claude        # add the Claude Code plugin
 ```
 
+On Debian or Ubuntu, tailbus is also in reka18's
+[apt repository](https://github.com/reka18/apt). Set it up once, then
+install, and run `tailbus setup all` as your own user (not with `sudo`):
+
+```sh
+sudo install -d -m 755 /etc/apt/keyrings
+sudo curl -fsSL https://reka18.github.io/apt/reka18-apt.asc -o /etc/apt/keyrings/reka18-apt.asc
+echo "deb [signed-by=/etc/apt/keyrings/reka18-apt.asc] https://reka18.github.io/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/reka18.list
+sudo apt update && sudo apt install tailbus
+tailbus setup all
+```
+
 The release binaries are signed: on macOS with a Developer ID and
 notarized, and every release's checksums with minisign
 ([RELEASING.md](RELEASING.md), "Checking a download"). The Linux ones are
@@ -59,7 +72,8 @@ cargo install --locked --git https://github.com/reka18/tailbus --root ~/.local
 
 **Upgrading.** With Homebrew, `brew upgrade tailbus`, then
 `tailbus service install` to restart the bus on the new version (it waits
-for bridge runs under way, below). From source, run the `cargo install`
+for bridge runs under way, below). With apt, `sudo apt upgrade`, then
+`tailbus service install` as your own user. From source, run the `cargo install`
 line again, then `tailbus service install`. To move a source install to
 Homebrew: `brew install reka18/tap/tailbus`, then
 `$(brew --prefix)/bin/tailbus setup all`, which points the service and the

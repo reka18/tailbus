@@ -14,6 +14,30 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-29: Debian and Ubuntu install with apt, from reka18's repository
+
+- **Decision:** each release's two static Linux binaries are also packaged
+  as `.deb` files (amd64 and arm64) and added to
+  [reka18/apt](https://github.com/reka18/apt), a signed apt repository on
+  GitHub Pages, by `scripts/ship-release.sh` after the Homebrew tap.
+- **Why:** Homebrew is rarely used on Ubuntu, and apt is how Debian and
+  Ubuntu users expect to install and upgrade. The repository's own
+  decision log says why it's on GitHub Pages with its own OpenPGP key.
+- **Only the released binaries.** `scripts/update-apt.sh` packages the
+  published release's Linux tarballs, after checking `SHA256SUMS`'s
+  minisign signature and each tarball's checksum, and checks that each
+  package holds exactly the released binary. A package is never a second
+  build, and it can be made on any Mac, not only the one that built the
+  release.
+- **Setup stays per user.** The package installs `/usr/bin/tailbus` and its
+  docs only. Each user runs `tailbus setup all` themselves, as with
+  Homebrew, because the bus runs as a user service. dpkg replaces the
+  binary by renaming, so a running bus isn't killed by an upgrade; it keeps
+  the old version until `tailbus service install`.
+- **Cost:** releasing needs `cargo-deb`, `gpg` and the apt key's
+  passphrase, and releases from before 0.2.5 aren't in the repository
+  through this script: 0.2.4 was packaged by hand the same way.
+
 ## 2026-11-28: A Homebrew install's services run Homebrew's stable link
 
 - **Decision:** when tailbus runs from a Homebrew keg
