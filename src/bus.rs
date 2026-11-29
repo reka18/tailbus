@@ -749,8 +749,8 @@ impl Bus {
             .filter(|m| !live.in_flight.contains(&m.msg.id))
             .filter(|m| {
                 // An answer goes to the call waiting on it. A progress note
-                // isn't one, so it comes here.
-                let answers = m.msg.reply_to.as_ref().filter(|_| !m.msg.is_progress());
+                // or an ask isn't one, so it comes here.
+                let answers = m.msg.reply_to.as_ref().filter(|_| !m.msg.is_update());
                 !answers.is_some_and(|r| live.awaited.contains(r))
             })
             .take(max)
@@ -1223,6 +1223,60 @@ impl Bus {
         }
     }
 
+    /// An ask goes only on an open request `from` was sent, as a progress
+    /// note does, and asks for an answer.
+    fn check_ask(&self, from: &str, reply_to: Option<&str>, piped: bool) -> Result<()> {
+        let Some(r) = reply_to else {
+            bail!("an ask needs reply_to: the id of the request whose run asks");
+        };
+        if piped {
+            bail!("a /pipe step can't be an ask");
+        }
+        match self.db().incoming(r)? {
+            Some(m) if name_part(&m.msg.to) == from && m.msg.expects_reply => {
+                if m.acked_at.is_some() {
+                    bail!("{r} is already answered or handled: an ask goes on an open request");
+                }
+                Ok(())
+            }
+            _ => bail!("{from} has no request {r} to ask about"),
+        }
+    }
+
+    /// An answer goes only on an ask sent to `from`, still open and not
+    /// expired, and has to fit it.
+    fn check_answer(
+        &self,
+        from: &str,
+        reply_to: Option<&str>,
+        answer: &crate::proto::RunAnswer,
+    ) -> Result<()> {
+        let Some(r) = reply_to else {
+            bail!("an answer needs reply_to: the id of the ask");
+        };
+        let found = self.db().incoming(r)?;
+        let Some((m, ask)) = found
+            .as_ref()
+            .filter(|m| name_part(&m.msg.to) == from)
+            .and_then(|m| m.msg.ask().map(|a| (m, a)))
+        else {
+            bail!("{from} has no ask {r} to answer");
+        };
+        if m.acked_at.is_some() {
+            bail!("ask {r} is already answered or handled");
+        }
+        if now_ms() > ask.expires_at {
+            bail!(
+                "ask {r} expired at {}, so the run went on without an answer: tell your user it \
+                 expired",
+                crate::util::rfc3339(ask.expires_at)
+            );
+        }
+        answer
+            .check(ask)
+            .map_err(|why| anyhow::anyhow!("that doesn't answer ask {r}: {why}"))
+    }
+
     pub fn send_draft(&self, from: &str, to: &str, body: String, draft: Draft) -> Result<Sent> {
         let Draft {
             reply_to,
@@ -1255,7 +1309,16 @@ impl Bus {
         if progress {
             self.check_progress(from, reply_to.as_deref(), expects_reply, pipe.is_some())?;
         }
-        let expects_reply = expects_reply && !progress;
+        let asking = ext.as_ref().is_some_and(|e| e.ask.is_some());
+        if asking {
+            self.check_ask(from, reply_to.as_deref(), pipe.is_some())?;
+        }
+        if let Some(answer) = ext.as_ref().and_then(|e| e.answer.as_ref()) {
+            self.check_answer(from, reply_to.as_deref(), answer)?;
+        }
+        let answering = ext.as_ref().is_some_and(|e| e.answer.is_some());
+        // An ask waits on an answer, and an answer on nothing.
+        let expects_reply = (expects_reply && !progress && !answering) || asking;
         let mut to = to.trim().to_string();
         let mut body = body;
         let mut pipe = pipe;
@@ -1307,9 +1370,9 @@ impl Bus {
             self.stop_awaiting(&msg.id);
         }
         let (state, warning) = dispatched?;
-        // A reply acknowledges the message it answers. A progress note
-        // leaves it open.
-        if let Some(r) = msg.reply_to.as_ref().filter(|_| !progress) {
+        // A reply acknowledges the message it answers. A progress note or
+        // an ask leaves it open.
+        if let Some(r) = msg.reply_to.as_ref().filter(|_| !msg.is_update()) {
             let acked = self.db().ack(from, r, now)?;
             if let Acked::Now { sender } = acked {
                 self.receipt(&sender, r, SendState::Acknowledged)?;

@@ -20,7 +20,9 @@ use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::format::{self, Tools};
 use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Sent, Thread};
-use crate::proto::{Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunOptions, Used};
+use crate::proto::{
+    Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunOptions, Used,
+};
 use crate::{usage, util};
 
 /// Revisions this server speaks. Claude Code also offers 2026-07-28, but
@@ -236,7 +238,10 @@ impl Server {
              progress notes on it as you go (msg_send with progress and reply_to): they show \
              under the request without answering it. A response or progress note: use it, \
              and if you asked for your user, tell them what it says, but don't reply to it, \
-             thank or follow up. At session start, call msg_inbox. {role}"
+             thank or follow up. An ask (kind=\"ask\") is a headless run you started asking \
+             your user: show it to them exactly with your question UI, send their answer \
+             with ask_answer, and never answer it yourself. At session start, call msg_inbox. \
+             {role}"
         )
     }
 
@@ -553,6 +558,29 @@ impl Server {
                     },
                 )
             }
+            "ask_answer" => {
+                let reply_to = need("reply_to")?;
+                let answer = answer_of(args)?;
+                let sent: Sent = local::call(
+                    socket,
+                    &Request::Call {
+                        agent: self.agent.clone(),
+                        to: String::new(),
+                        body: answer_text(&answer),
+                        reply_to: Some(reply_to),
+                        expects_reply: Some(false),
+                        ext: Some(Box::new(Extras {
+                            answer: Some(answer),
+                            ..Extras::default()
+                        })),
+                        wait_secs: None,
+                    },
+                )?;
+                Ok(format!(
+                    "{} The run goes on with your user's answer.",
+                    format::sent(&sent)
+                ))
+            }
             "msg_ack" => {
                 let _: Value = local::call(
                     socket,
@@ -686,6 +714,60 @@ fn check_questions(questions: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The answer `ask_answer` was given: exactly one of `reply`, `answers` or
+/// `dismissed`. The bus checks it against the ask.
+fn answer_of(args: &Value) -> Result<RunAnswer> {
+    let answers = match &args["answers"] {
+        Value::Null => None,
+        Value::Array(lists) => Some(
+            lists
+                .iter()
+                .map(|list| match list {
+                    // One answer on its own is a one-item list.
+                    Value::String(one) => Ok(vec![one.clone()]),
+                    Value::Array(many) => many
+                        .iter()
+                        .map(|a| a.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| anyhow!("each answer is text")),
+                    _ => bail!("`answers` has one list of answers per question"),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        _ => bail!("`answers` has one list of answers per question"),
+    };
+    let answer = RunAnswer {
+        reply: args["reply"].as_str().map(str::to_string),
+        answers,
+        dismissed: args["dismissed"].as_bool() == Some(true),
+    };
+    let given = [
+        answer.reply.is_some(),
+        answer.answers.is_some(),
+        answer.dismissed,
+    ];
+    if given.iter().filter(|g| **g).count() != 1 {
+        bail!("ask_answer takes exactly one of reply, answers or dismissed");
+    }
+    Ok(answer)
+}
+
+/// An answer's text, beside the answer itself.
+fn answer_text(answer: &RunAnswer) -> String {
+    match (&answer.reply, &answer.answers) {
+        (Some(r), _) if r == "once" => "Allowed once.".into(),
+        (Some(r), _) if r == "reject" => "Rejected.".into(),
+        (Some(r), _) => format!("Replied {r}."),
+        (None, Some(lists)) => lists
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("{}. {}", i + 1, a.join("; ")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (None, None) => "Dismissed.".into(),
+    }
 }
 
 /// What `msg_send` carries beside its text, if anything.
@@ -913,6 +995,21 @@ fn tools() -> Value {
             "annotations": acts
         },
         {
+            "name": "ask_answer",
+            "description": "Send your user's answer to an ask (kind=\"ask\"): a headless run you started asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as two options, Allow once (reply \"once\") or Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reply_to": {"type": "string", "description": "The id of the ask"},
+                    "reply": {"type": "string", "enum": ["once", "reject"], "description": "For a permission: once for Allow once, reject for Reject"},
+                    "answers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "For questions: one list per question, in order, each with the labels your user chose, or their own words as a one-item list"},
+                    "dismissed": {"type": "boolean", "description": "True if your user dismissed it without answering"}
+                },
+                "required": ["reply_to"]
+            },
+            "annotations": acts
+        },
+        {
             "name": "msg_ack",
             "description": "Mark a request handled without answering it. Responses and notices are marked handled for you.",
             "inputSchema": {"type": "object", "properties": {"id": id}, "required": ["id"]},
@@ -986,6 +1083,32 @@ mod tests {
     }
 
     #[test]
+    fn ask_answer_takes_exactly_one_answer() {
+        let once = answer_of(&json!({"reply_to": "x", "reply": "once"})).unwrap();
+        assert_eq!(once.reply.as_deref(), Some("once"));
+        assert_eq!(answer_text(&once), "Allowed once.");
+        let lists = answer_of(&json!({"answers": [["main", "release"], "my own words"]})).unwrap();
+        assert_eq!(
+            lists.answers.unwrap(),
+            vec![
+                vec!["main".to_string(), "release".into()],
+                vec!["my own words".into()]
+            ]
+        );
+        assert!(answer_of(&json!({"dismissed": true})).unwrap().dismissed);
+        assert!(answer_of(&json!({})).is_err());
+        assert!(answer_of(&json!({"reply": "once", "dismissed": true})).is_err());
+        assert!(answer_of(&json!({"answers": [[1]]})).is_err());
+        assert!(
+            tools()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "ask_answer")
+        );
+    }
+
+    #[test]
     fn every_session_is_told_its_role() {
         let server = |client: Option<&str>| Server {
             agent: "work".into(),
@@ -1006,5 +1129,6 @@ mod tests {
         let hub = server(None).instructions();
         assert!(hub.contains("You are a hub") && hub.contains("/pipe"));
         assert!(hub.len() < 4096 && worker.len() < 4096);
+        assert!(hub.contains("ask_answer") && hub.contains("never answer it yourself"));
     }
 }

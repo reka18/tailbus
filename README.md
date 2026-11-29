@@ -175,6 +175,7 @@ The plugin gives each session these tools:
 | `msg_inbox` | List messages not yet handled, and your own still open. |
 | `msg_thread` | Show a whole conversation. |
 | `peer_list` | List the agents you can reach. |
+| `ask_answer` | Send your user's answer to an ask from a headless run you started (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
 | `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
 
 Messages also arrive on their own. A background hook, armed when the session
@@ -364,6 +365,8 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 | `options` | What a request may ask for, as a table. Left out, it may ask for nothing. See [Per-request options](#per-request-options). |
 | `env` | More environment variables, as a table. A value can name the run's places, such as `{SESSION_DIR}` or `{RUN_DIR}`, but never the message. |
 | `secrets` | Environment variables read from files, as a table, such as `GH_TOKEN = "/path/to/token"`. Each file must be yours, readable only by you (`chmod 600`). They're read for each run, so a new token needs no restart. |
+| `relay_asks` | `true` serves each run an ask channel, which passes its permission prompts, questions and progress notes to whoever sent the request. Default `false`. See [When a run needs to ask](#when-a-run-needs-to-ask). |
+| `ask_timeout_secs` | How long an ask waits for its answer, never past the run's timeout. Default 600. |
 
 | Placeholder | In | Is |
 | --- | --- | --- |
@@ -482,6 +485,39 @@ Every reply from a bridge carries its result beside the text: `status` (`ok`,
 request's message ID, so a sender knows it from the start. Each run's full
 stdout and stderr, its options and its result are kept in
 `~/.local/state/tailbus/bridge/<agent>/log/<run id>/`, with secrets out.
+
+### When a run needs to ask
+
+A headless run has nobody at its terminal, so it can't ask for permission or
+ask a question. With `relay_asks = true`, a bridge serves each run an ask
+channel, the one CodeSmith's ask protocol defines, and passes what the run
+asks to the person behind the request. CodeSmith's side of the protocol
+isn't released yet.
+
+- **The channel.** `CODESMITH_ASK` is the path of a Unix socket in a folder
+  only you can open, and `CODESMITH_ASK_TOKEN` is the token a connection
+  needs. A connection from another user, or without the token, is refused.
+  The folder is deleted when the run ends.
+- **Who's asked:** the request's sender. The ask goes to it threaded under
+  the request, which stays open. Its session shows the ask to its user with
+  its question UI, and sends the answer with `ask_answer`. Only that
+  agent's answer counts. When the sender has nobody behind it, such as
+  another bridge, a script, or a session that isn't live, the ask is
+  refused at once.
+- **What's asked:** a permission, which can be allowed once, for this run
+  only, or rejected; or questions in the `/pipe` shape: headers of up to 12
+  characters, and 2 to 4 options, or none for an answer in the user's own
+  words.
+- **One at a time,** and at most 20 per run.
+- **Timing.** An ask waits up to `ask_timeout_secs`, never past the run's
+  timeout. Then the run is told nobody answered, and a later answer is
+  refused, so the session can tell its user it expired. The idle watchdog
+  pauses while an ask is open. The run's timeout doesn't.
+- **Progress notes** the run sends on the channel show under the request,
+  as a session's do.
+- **Secrets' values** are taken out of everything relayed, as they are from
+  replies. The bridge's log records each ask, who was asked and how long
+  it waited, but not what it asked.
 
 ### What a run used
 

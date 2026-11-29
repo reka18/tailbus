@@ -29,6 +29,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `env`, `secrets` | More environment, and variables read from files only you can read. |
 | `attachments` | `"path"`, the default, tells the agent where each attachment is. `"inline"` puts each one's text in its message, for an agent that can read only its working directory, since attachments are kept outside it. |
 | `options.no_tools_args` | The arguments that run the agent with no tools at all, in place of `tools_args`, when a request asks for none. pi's are `--no-tools --no-mcp`, and Claude Code's `--tools ""`. Left out, a request for no tools is refused. |
+| `relay_asks`, `ask_timeout_secs` | `relay_asks = true` serves each run an ask channel (`CODESMITH_ASK`), which passes its permission prompts, questions and progress notes to whoever sent the request, and `ask_timeout_secs` (default 600, never past the run's timeout) is how long an ask waits. See the README, "When a run needs to ask". |
 | `log_retention_days` | How long each run's archive is kept. Default 30. See [What's kept](#whats-kept). |
 
 | Placeholder | Is |

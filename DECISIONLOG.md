@@ -14,6 +14,40 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-29: a bridge can relay a run's asks to whoever sent the request
+
+- **Decision:** a bridge with `relay_asks = true` serves each run the ask
+  channel that CodeSmith's design defines (a socket named by
+  `CODESMITH_ASK`, with `CODESMITH_ASK_TOKEN`). A permission or a set of
+  questions from the run goes to the request's sender as a new kind of
+  message, an ask, threaded under the request, and the sender's session
+  answers with the new `ask_answer` tool. Progress notes from the run go
+  on the request as progress notes. It's off by default.
+- **Why:** a headless run can't ask anything, so every permission prompt in
+  it is refused, and it can't ask when a task is unclear. Its sender's
+  session usually has a person at it, who can answer. The channel is
+  CodeSmith's protocol, so any program that starts a run can serve it, and
+  tailbus is one of them.
+- **Choices the design left open:**
+  - The socket is `run.sock` in a new 0700 folder in the system's
+    temporary directory, not in the run's folder: a socket's path is
+    limited to 104 bytes on macOS, and a run's folder under
+    `~/.local/state/tailbus/bridge/<agent>/runs/` is already past that.
+  - A sender has someone to ask when it holds its name as a live session
+    of an agent app other than a bridge. A script (`tailbus call`) or a
+    session that isn't live is refused at once.
+  - A relayed permission may offer only `once` and `reject`, and questions
+    have to fit the `/pipe` shape; anything else is refused, not changed.
+  - The bus refuses an answer that doesn't fit its ask, comes from anyone
+    but the agent asked, or comes after the ask expired, so the session
+    hears why at once. The bridge checks the same again.
+  - An ask that expires is answered to the run with `refused`.
+- **Cost:** a session can't withdraw an ask that expired: it stays in its
+  inbox until it's acknowledged or goes stale. An old bus refuses asks and
+  answers rather than dropping what they carry. CodeSmith's client isn't
+  built yet, so nothing uses the channel until it is, and nothing tests it
+  end to end.
+
 ## 2026-11-29: tailbus is published on crates.io, by hand, from the tag
 
 - **Decision:** `Cargo.toml` drops `publish = false` and gains the
