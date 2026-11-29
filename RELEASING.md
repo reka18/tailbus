@@ -56,6 +56,9 @@ softwareupdate --install-rosetta   # optional: runs the x86_64 macOS binary
 gh auth login                      # with write access to reka18/tailbus
 ```
 
+For the crates.io step, the maintainer's crates.io API token, saved once
+with `cargo login` (it asks for the token; never put it in the repository).
+
 Docker Desktop is optional. With it, each Linux binary is also run in Alpine
 and Debian containers of its own architecture.
 
@@ -127,7 +130,21 @@ disk-image steps.
       to that repository's `stable` release. Step 1 already ran
       `publish.sh --check`, which signs a test message, so a wrong apt
       passphrase stops the release before it's public.
-6. **Check the install:**
+6. **Publish to crates.io** once the GitHub release is out, from a clean
+   checkout of the tag:
+
+   ```sh
+   git switch --detach v0.3.0
+   cargo publish --dry-run
+   cargo publish
+   git switch main
+   ```
+
+   crates.io builds from source: `cargo install tailbus` compiles this tag's
+   code on the user's machine, so it isn't the signed, notarized binary
+   from the release page. A published version can't be replaced or deleted,
+   only yanked, so publish only after the release itself has shipped.
+7. **Check the install:**
 
    ```sh
    brew update && brew upgrade reka18/tap/tailbus || brew install reka18/tap/tailbus
@@ -137,7 +154,8 @@ disk-image steps.
 
    and on a Debian or Ubuntu machine with the apt repository set up
    (README, "Install"): `sudo apt update && sudo apt install tailbus`, then
-   `tailbus --version`.
+   `tailbus --version`. On any machine with Rust,
+   `cargo install --locked tailbus` should build the new version.
 
 ## The signing scripts on their own
 
