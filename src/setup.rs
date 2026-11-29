@@ -42,6 +42,31 @@ pub(crate) fn is_installed(path: &Path) -> bool {
         && !path.components().any(|c| c.as_os_str() == "target")
 }
 
+/// A Homebrew install's binary by the path that survives upgrades. A binary
+/// run from `<prefix>/bin`, which links into the version's own folder
+/// (`<prefix>/Cellar/<name>/<version>/bin/<name>`), is reported by that
+/// folder, which `brew upgrade` and `brew cleanup` remove. The services and
+/// the plugin must run `<prefix>/opt/<name>/bin/<name>` instead, the link
+/// Homebrew keeps pointed at the current version.
+pub(crate) fn homebrew_stable(exe: PathBuf) -> PathBuf {
+    let name = app().name;
+    let parts: Vec<_> = exe.components().collect();
+    let n = parts.len();
+    if n >= 5
+        && parts[n - 1].as_os_str() == name
+        && parts[n - 2].as_os_str() == "bin"
+        && parts[n - 4].as_os_str() == name
+        && parts[n - 5].as_os_str() == "Cellar"
+    {
+        let prefix: PathBuf = parts[..n - 5].iter().collect();
+        let stable = prefix.join("opt").join(name).join("bin").join(name);
+        if stable.is_file() {
+            return stable;
+        }
+    }
+    exe
+}
+
 /// The binary the daemon's service runs, from its systemd unit or launchd
 /// plist, if one is installed.
 fn service_exe(paths: &Paths) -> Option<PathBuf> {
@@ -90,7 +115,7 @@ fn plist_exe(text: &str) -> Option<PathBuf> {
 /// a binary run from where it waits or is built writes the one in place.
 pub fn installed_exe(paths: &Paths) -> Result<PathBuf> {
     let exe = env::current_exe()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = homebrew_stable(exe.canonicalize().unwrap_or(exe));
     let home = home().ok();
     installed_from(&exe, service_exe(paths), home.as_deref())
 }
@@ -942,6 +967,31 @@ mod tests {
         // With none installed, it says so rather than write a path that moves.
         let e = installed_from(&waiting, None, Some(&dir.join("elsewhere"))).unwrap_err();
         assert!(format!("{e:#}").contains("isn't an installed"), "{e:#}");
+    }
+
+    #[test]
+    fn a_homebrew_install_runs_the_link_that_survives_upgrades() {
+        let name = app().name;
+        let prefix = std::env::temp_dir().join(format!("tb-brew-{}", crate::util::new_id()));
+        let keg = prefix.join(format!("Cellar/{name}/0.2.3/bin/{name}"));
+        fs::create_dir_all(keg.parent().unwrap()).unwrap();
+        fs::write(&keg, "").unwrap();
+        // Without the opt link (not Homebrew after all), the path stays.
+        assert_eq!(homebrew_stable(keg.clone()), keg);
+        let opt = prefix.join(format!("opt/{name}"));
+        fs::create_dir_all(opt.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(prefix.join(format!("Cellar/{name}/0.2.3")), &opt).unwrap();
+        let stable = opt.join("bin").join(name);
+        assert_eq!(homebrew_stable(keg.clone()), stable);
+        // And what setup writes is that link, not the version's folder.
+        assert_eq!(
+            installed_from(&homebrew_stable(keg), None, None).unwrap(),
+            stable
+        );
+        // Anything else is left alone.
+        let other = prefix.join(format!("bin/{name}"));
+        assert_eq!(homebrew_stable(other.clone()), other);
+        fs::remove_dir_all(&prefix).unwrap();
     }
 
     #[test]
