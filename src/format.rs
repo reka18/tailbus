@@ -44,7 +44,7 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
     };
     pipe_wrappers(&mut out, stage);
     let items_plain: Vec<&Item> = items.iter().filter(|i| i.msg.pipe.is_none()).collect();
-    if items_plain.iter().any(|i| i.msg.expects_reply) {
+    if items_plain.iter().any(|i| i.msg.kind() == "request") {
         let _ = writeln!(
             out,
             "\nA request (kind=\"request\") is another agent asking you for something. Act \
@@ -76,6 +76,9 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
              your user what it says. {after}"
         );
     }
+    if items_plain.iter().any(|i| i.msg.kind() == "ask") {
+        let _ = writeln!(out, "\n{ASK_WRAPPER}");
+    }
     if items_plain.iter().any(|i| i.msg.kind() == "notice") {
         let _ = writeln!(
             out,
@@ -87,6 +90,68 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
         out.push('\n');
         out.push_str(&tagged(item));
     }
+    out
+}
+
+/// What a session does with an ask from a headless run it started: the
+/// plugin's instruction to requesters.
+pub const ASK_WRAPPER: &str = "An ask (kind=\"ask\") is a headless run you started asking \
+     your user. Show it to them exactly, with your question UI (AskUserQuestion): a \
+     permission as a two-option question, Allow once or Reject, with the command and \
+     resource verbatim; questions as given, with their options and a free-text answer. Send \
+     their answer with ask_answer (reply_to: the ask's id): reply \"once\" or \"reject\" for \
+     a permission, answers (one list per question, in order) for questions, or dismissed if \
+     they dismiss it. Never answer it yourself. If your user isn't there, leave it; it \
+     expires.";
+
+/// An ask's text, for the requester and its user. The ask itself travels
+/// beside it, which is what `ask_answer` checks an answer against.
+pub fn ask(agent: &str, request: &str, ask: &crate::proto::RunAsk) -> String {
+    let mut out = String::new();
+    if let Some(p) = &ask.permission {
+        let _ = writeln!(
+            out,
+            "{agent}'s run on your request {request} asks your user's permission, for this \
+             run only.\n"
+        );
+        let _ = writeln!(out, "Action: {}", p.action);
+        if let Some(access) = &p.access {
+            let _ = writeln!(out, "Access: {access}");
+        }
+        if let Some(command) = &p.command {
+            let _ = writeln!(out, "Command: {command}");
+        }
+        if let Some(resource) = &p.resource {
+            let _ = writeln!(out, "Resource: {resource}");
+        }
+        let _ = write!(out, "Replies: {}", p.offer.join(", "));
+    } else {
+        let n = ask.questions.len();
+        let _ = writeln!(
+            out,
+            "{agent}'s run on your request {request} asks your user {}:",
+            if n == 1 {
+                "a question".to_string()
+            } else {
+                format!("{n} questions")
+            }
+        );
+        for (i, q) in ask.questions.iter().enumerate() {
+            let how = match (q.options.is_empty(), q.multi_select) {
+                (true, _) => "in their own words",
+                (false, true) => "any of these, or their own words",
+                (false, false) => "one of these, or their own words",
+            };
+            let _ = write!(out, "\n{}. [{}] {} ({how})", i + 1, q.header, q.question);
+            for o in &q.options {
+                let _ = write!(out, "\n   - {}", o.label);
+                if !o.description.is_empty() {
+                    let _ = write!(out, ": {}", o.description);
+                }
+            }
+        }
+    }
+    let _ = write!(out, "\n\nIt expires at {}.", rfc3339(ask.expires_at));
     out
 }
 
@@ -234,6 +299,9 @@ pub fn tagged_as(item: &Item, inline: bool) -> String {
         }
     }
     let _ = write!(attrs, " sent=\"{}\"", rfc3339(m.created_at));
+    if let Some(a) = m.ask() {
+        let _ = write!(attrs, " expires=\"{}\"", rfc3339(a.expires_at));
+    }
     if let Some(r) = &m.reply_to {
         let _ = write!(attrs, " reply-to=\"{r}\"");
     }
@@ -378,6 +446,7 @@ pub fn sent(s: &Sent) -> String {
         "progress" => out.push_str(
             " It's a progress note: the request stays open until you answer it with a reply.",
         ),
+        "answer" => out.push_str(" It's your user's answer to the ask, and nothing comes back."),
         _ => {}
     }
     if let Some(w) = &s.warning {
@@ -608,6 +677,38 @@ mod tests {
         assert!(progress.contains("kind=\"progress\""));
         assert!(progress.contains("which is still open: its answer comes later"));
         assert!(!progress.contains("A response"));
+    }
+
+    #[test]
+    fn an_ask_says_how_to_show_it_and_answer_it() {
+        use crate::proto::{AskPermission, Extras, RunAsk};
+        let ask = RunAsk {
+            expires_at: 1_800_000_000_000,
+            permission: Some(AskPermission {
+                action: "external_directory".into(),
+                access: Some("read".into()),
+                resource: Some("/src/xyz/*".into()),
+                command: Some("git -C ../xyz log -5".into()),
+                offer: vec!["once".into(), "reject".into()],
+            }),
+            questions: Vec::new(),
+        };
+        let mut asked = item(&super::ask("api", "01K0000000000000000000000B", &ask));
+        asked.msg.reply_to = Some("01K0000000000000000000000B".into());
+        asked.msg.ext = Some(Box::new(Extras {
+            ask: Some(Box::new(ask)),
+            ..Default::default()
+        }));
+        let text = messages_for_agent(&[asked], Tools::Mcp);
+        assert!(text.contains("kind=\"ask\""), "{text}");
+        assert!(text.contains("expires=\"2027-01-15T08:00:00Z\""), "{text}");
+        assert!(text.contains("Allow once or Reject"), "{text}");
+        assert!(text.contains("ask_answer") && text.contains("Never answer it yourself"));
+        assert!(text.contains("Command: git -C ../xyz log -5"), "{text}");
+        assert!(
+            !text.contains("A request (kind"),
+            "an ask isn't a request: {text}"
+        );
     }
 
     #[test]

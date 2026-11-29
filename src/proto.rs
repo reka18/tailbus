@@ -56,6 +56,165 @@ pub struct Extras {
     /// shows under the request, and doesn't answer it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub progress: bool,
+    /// A bridge's run asking the human behind its request, on the request:
+    /// like a progress note, it doesn't answer the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Box<RunAsk>>,
+    /// The human's answer to an ask, from the agent it was sent to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<RunAnswer>,
+}
+
+/// What a headless run asks the human behind its request: a permission, or
+/// a set of questions. Its bridge relays it from the run's ask channel to
+/// the request's sender, whose session shows it to its user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAsk {
+    /// Unix milliseconds. An answer after it is dropped.
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<AskPermission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskQuestion>,
+}
+
+/// A permission a run asks for, with exactly what it would run or touch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskPermission {
+    /// What kind of thing it is, such as `external_directory`.
+    pub action: String,
+    /// `read` or `write`, for a folder outside the run's project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The replies offered: `once` and `reject`, never more.
+    pub offer: Vec<String>,
+}
+
+/// One question, in the shape a question carousel takes. The ask channel
+/// calls `multiSelect` `multiple`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskQuestion {
+    pub question: String,
+    pub header: String,
+    /// None means an answer in the user's own words only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<AskOption>,
+    #[serde(default, rename = "multiSelect", alias = "multiple")]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// The replies a relayed permission may offer: a relayed answer grants
+/// this run once, never more.
+pub const ASK_OFFERS: [&str; 2] = ["once", "reject"];
+/// The /pipe question shape: a header of at most 12 characters, and 2 to 4
+/// options.
+pub const ASK_HEADER_MAX: usize = 12;
+pub const ASK_OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
+
+impl RunAsk {
+    /// Whether it can be shown as it is: one permission offering only
+    /// `once` and `reject`, or questions in the /pipe shape.
+    pub fn check(&self) -> Result<(), String> {
+        match (&self.permission, self.questions.is_empty()) {
+            (Some(p), true) => {
+                if p.action.trim().is_empty() {
+                    return Err("a permission needs its action".into());
+                }
+                if p.offer.is_empty() || p.offer.iter().any(|o| !ASK_OFFERS.contains(&o.as_str())) {
+                    return Err(
+                        "a relayed permission offers once and reject, and nothing else".into(),
+                    );
+                }
+                Ok(())
+            }
+            (None, false) => {
+                for (i, q) in self.questions.iter().enumerate() {
+                    let n = i + 1;
+                    if q.question.trim().is_empty() {
+                        return Err(format!("question {n} has no text"));
+                    }
+                    if q.header.trim().is_empty() || q.header.chars().count() > ASK_HEADER_MAX {
+                        return Err(format!(
+                            "question {n} needs a header of 1 to {ASK_HEADER_MAX} characters"
+                        ));
+                    }
+                    if !q.options.is_empty() && !ASK_OPTIONS.contains(&q.options.len()) {
+                        return Err(format!("question {n} needs 2 to 4 options, or none"));
+                    }
+                    if q.options.iter().any(|o| o.label.trim().is_empty()) {
+                        return Err(format!("an option of question {n} has no label"));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("an ask is a permission or questions, one or the other".into()),
+        }
+    }
+}
+
+/// The human's answer to an ask: exactly one of a permission's reply, an
+/// answer to each question, or dismissed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAnswer {
+    /// For a permission: one of its offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    /// For questions: one list per question, in order. An answer in the
+    /// user's own words is a one-item list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
+}
+
+impl RunAnswer {
+    /// Whether it answers `ask`.
+    pub fn check(&self, ask: &RunAsk) -> Result<(), String> {
+        match (&self.reply, &self.answers, self.dismissed) {
+            (None, None, true) => Ok(()),
+            (Some(reply), None, false) => match &ask.permission {
+                Some(p) if p.offer.contains(reply) => Ok(()),
+                Some(p) => Err(format!(
+                    "the reply is one of {}, not {reply:?}",
+                    p.offer.join(" or ")
+                )),
+                None => Err("it asks questions, so it takes answers, not a reply".into()),
+            },
+            (None, Some(answers), false) => {
+                if ask.permission.is_some() {
+                    return Err("it asks a permission, so it takes a reply: once or reject".into());
+                }
+                if answers.len() != ask.questions.len() {
+                    return Err(format!(
+                        "it asks {} questions, so it takes {} lists of answers, one per question",
+                        ask.questions.len(),
+                        ask.questions.len()
+                    ));
+                }
+                for (i, (a, q)) in answers.iter().zip(&ask.questions).enumerate() {
+                    if a.is_empty() || a.iter().any(|t| t.trim().is_empty()) {
+                        return Err(format!("question {}'s answer is empty", i + 1));
+                    }
+                    if a.len() > 1 && !q.multi_select {
+                        return Err(format!("question {} takes one answer", i + 1));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("an answer is a reply, answers, or dismissed: exactly one".into()),
+        }
+    }
 }
 
 /// What a request asks of its run. These can only narrow what the agent's
@@ -375,8 +534,29 @@ impl Message {
     /// only extra detail, and goes the old way.
     pub fn needs_new_bus(&self) -> bool {
         self.ext.as_ref().is_some_and(|e| {
-            e.options.is_some() || e.cancel.is_some() || !e.attachments.is_empty() || e.progress
+            e.options.is_some()
+                || e.cancel.is_some()
+                || !e.attachments.is_empty()
+                || e.progress
+                || e.ask.is_some()
+                || e.answer.is_some()
         })
+    }
+
+    /// A run's ask to the human behind a request.
+    pub fn ask(&self) -> Option<&RunAsk> {
+        self.ext.as_ref().and_then(|e| e.ask.as_deref())
+    }
+
+    /// An answer to an ask.
+    pub fn answer(&self) -> Option<&RunAnswer> {
+        self.ext.as_ref().and_then(|e| e.answer.as_ref())
+    }
+
+    /// Shows under a request without answering it: a progress note, or an
+    /// ask.
+    pub fn is_update(&self) -> bool {
+        self.is_progress() || self.ask().is_some()
     }
 
     /// An update on a request, which doesn't answer it.
@@ -384,12 +564,17 @@ impl Message {
         self.ext.as_ref().is_some_and(|e| e.progress)
     }
 
-    /// What it is to its recipient: a request asks for an answer, while a
-    /// response (to one of the recipient's messages), a progress note on
-    /// one of its requests, or a notice needs nothing back.
+    /// What it is to its recipient: a request asks for an answer, and an
+    /// ask on one of its requests asks for its user's, while a response (to
+    /// one of the recipient's messages), a progress note on one of its
+    /// requests, an answer to an ask, or a notice needs nothing back.
     pub fn kind(&self) -> &'static str {
         if self.is_progress() {
             "progress"
+        } else if self.ask().is_some() {
+            "ask"
+        } else if self.answer().is_some() {
+            "answer"
         } else if self.expects_reply {
             "request"
         } else if self.reply_to.is_some() {
@@ -583,4 +768,123 @@ pub struct AskAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskClose {
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn permission(offer: &[&str]) -> RunAsk {
+        RunAsk {
+            expires_at: 0,
+            permission: Some(AskPermission {
+                action: "external_directory".into(),
+                access: Some("read".into()),
+                resource: Some("/src/xyz/*".into()),
+                command: Some("git -C ../xyz log -5".into()),
+                offer: offer.iter().map(|o| o.to_string()).collect(),
+            }),
+            questions: Vec::new(),
+        }
+    }
+
+    fn question(options: usize, multiple: bool) -> AskQuestion {
+        AskQuestion {
+            question: "Which branch?".into(),
+            header: "Branch".into(),
+            options: (0..options)
+                .map(|i| AskOption {
+                    label: format!("option {i}"),
+                    description: String::new(),
+                })
+                .collect(),
+            multi_select: multiple,
+        }
+    }
+
+    #[test]
+    fn an_ask_is_a_permission_for_this_run_or_questions_in_the_pipe_shape() {
+        assert!(permission(&["once", "reject"]).check().is_ok());
+        assert!(permission(&["once", "always"]).check().is_err());
+        assert!(permission(&[]).check().is_err());
+        let questions = |qs: Vec<AskQuestion>| RunAsk {
+            expires_at: 0,
+            permission: None,
+            questions: qs,
+        };
+        assert!(
+            questions(vec![question(2, false), question(0, false)])
+                .check()
+                .is_ok()
+        );
+        assert!(questions(vec![question(1, false)]).check().is_err());
+        assert!(questions(vec![question(5, false)]).check().is_err());
+        let mut long = question(2, false);
+        long.header = "Far too long a header".into();
+        assert!(questions(vec![long]).check().is_err());
+        assert!(questions(Vec::new()).check().is_err());
+        let mut both = permission(&["once"]);
+        both.questions.push(question(2, false));
+        assert!(both.check().is_err());
+        // The channel says `multiple`; the bus, like a carousel, `multiSelect`.
+        let q: AskQuestion =
+            serde_json::from_str(r#"{"question": "Which?", "header": "Pick", "multiple": true}"#)
+                .unwrap();
+        assert!(q.multi_select);
+        assert!(
+            serde_json::to_string(&q)
+                .unwrap()
+                .contains("\"multiSelect\":true")
+        );
+    }
+
+    #[test]
+    fn an_answer_has_to_fit_its_ask() {
+        let ask = permission(&["once", "reject"]);
+        let reply = |r: &str| RunAnswer {
+            reply: Some(r.into()),
+            ..RunAnswer::default()
+        };
+        assert!(reply("once").check(&ask).is_ok());
+        assert!(reply("always").check(&ask).is_err());
+        let dismissed = RunAnswer {
+            dismissed: true,
+            ..RunAnswer::default()
+        };
+        assert!(dismissed.check(&ask).is_ok());
+        assert!(RunAnswer::default().check(&ask).is_err(), "nothing at all");
+        let two = RunAnswer {
+            dismissed: true,
+            ..reply("once")
+        };
+        assert!(two.check(&ask).is_err(), "more than one");
+
+        let questions = RunAsk {
+            expires_at: 0,
+            permission: None,
+            questions: vec![question(2, false), question(2, true)],
+        };
+        let answers = |a: Vec<Vec<&str>>| RunAnswer {
+            answers: Some(
+                a.into_iter()
+                    .map(|l| l.into_iter().map(str::to_string).collect())
+                    .collect(),
+            ),
+            ..RunAnswer::default()
+        };
+        assert!(
+            answers(vec![vec!["option 0"], vec!["option 0", "mine"]])
+                .check(&questions)
+                .is_ok()
+        );
+        assert!(
+            answers(vec![vec!["a", "b"], vec!["c"]])
+                .check(&questions)
+                .is_err()
+        );
+        assert!(answers(vec![vec!["a"]]).check(&questions).is_err());
+        assert!(answers(vec![vec!["a"], vec![]]).check(&questions).is_err());
+        assert!(reply("once").check(&questions).is_err());
+        assert!(answers(vec![vec!["a"]]).check(&ask).is_err());
+    }
 }

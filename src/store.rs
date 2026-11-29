@@ -589,12 +589,12 @@ impl Store {
     }
 
     /// The answer `agent` got to its message `id`, if it has one. A
-    /// progress note on it isn't one.
+    /// progress note or an ask on it isn't one.
     pub fn reply_for(&self, agent: &str, id: &str) -> Result<Option<Incoming>> {
         Ok(self
             .replies(agent, id)?
             .into_iter()
-            .find(|m| !m.msg.is_progress()))
+            .find(|m| !m.msg.is_update()))
     }
 
     /// The latest progress note `agent` got on its message `id`.

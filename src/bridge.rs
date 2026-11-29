@@ -17,12 +17,12 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,10 +36,12 @@ use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::format;
 use crate::local::{
-    self, BRIDGE_SESSION, Client, Held, Inbox, Item, Messages, Refused, Request, Sent, Status,
+    self, BRIDGE_SESSION, Client, Held, Inbox, Item, Messages, Peers, Refused, Request, Sent,
+    Status,
 };
 use crate::proto::{
-    Applied, Attachment, Extras, MAX_BODY, Message, RunOptions, RunResult, RunStatus, RunUsage,
+    AgentList, Applied, AskOption, AskPermission, AskQuestion, Attachment, Extras, MAX_BODY,
+    Message, RunAnswer, RunAsk, RunOptions, RunResult, RunStatus, RunUsage,
 };
 use crate::run_usage::UsageFrom;
 use crate::setup;
@@ -84,6 +86,13 @@ const REPLY_PATIENCE: Duration = Duration::from_secs(600);
 const INHERITED: [&str; 4] = ["USER", "LOGNAME", "SHELL", "LANG"];
 /// Set by the bridge, so not by the config.
 const RESERVED: [&str; 3] = ["HOME", "PATH", "TMPDIR"];
+/// Where a run finds its ask channel, and the token that proves it's the
+/// run: the names CodeSmith's ask protocol gives them.
+const ASK_ENV: [&str; 2] = ["CODESMITH_ASK", "CODESMITH_ASK_TOKEN"];
+/// The ask channel's protocol version.
+const ASK_VERSION: u64 = 1;
+/// The most asks one run may make.
+const MAX_ASKS: usize = 20;
 
 /// One `[bridges.<agent>]` table of the config.
 #[derive(Debug, Clone, Deserialize)]
@@ -167,6 +176,15 @@ pub struct Settings {
     /// Where the agent records what its model calls used, for results that
     /// carry real usage.
     pub usage: Option<UsageFrom>,
+    /// Serves each run an ask channel (`CODESMITH_ASK`), which relays its
+    /// permission prompts and questions to the human behind the request,
+    /// and its progress notes to the request. Off by default.
+    #[serde(default)]
+    pub relay_asks: bool,
+    /// How long an ask waits for its answer. Never beyond what's left of
+    /// the run's timeout.
+    #[serde(default = "default_ask_timeout")]
+    pub ask_timeout_secs: u64,
 }
 
 /// How a run sees its message's attachments.
@@ -299,6 +317,10 @@ fn default_grace() -> u64 {
 
 fn default_idle() -> u64 {
     20 * 60
+}
+
+fn default_ask_timeout() -> u64 {
+    600
 }
 
 fn default_stderr_tail() -> usize {
@@ -440,6 +462,18 @@ impl Settings {
         }
         if self.timeout_secs == 0 {
             bail!("timeout_secs must be at least 1");
+        }
+        if self.ask_timeout_secs == 0 {
+            bail!("ask_timeout_secs must be at least 1");
+        }
+        if self.relay_asks
+            && let Some(name) = self
+                .env
+                .keys()
+                .chain(self.secrets.keys())
+                .find(|n| ASK_ENV.contains(&n.as_str()))
+        {
+            bail!("{name} is set by the bridge when relay_asks is on");
         }
         for name in self.env.keys().chain(self.secrets.keys()) {
             if RESERVED.contains(&name.as_str()) {
@@ -1184,6 +1218,13 @@ impl Quiet {
         }
     }
 
+    /// The run is waiting on an answer to an ask: it's not quiet, however
+    /// still it is.
+    fn waiting(&mut self) {
+        self.since = Instant::now();
+        self.shaking = None;
+    }
+
     /// What the shake found, once the run is abandoned.
     /// Activity is watched whether or not quiet ends a run, for status.
     fn check(&mut self, pid: i32, dirs: &[&Path]) -> Option<String> {
@@ -1728,6 +1769,19 @@ struct State {
     busy: HashSet<String>,
     /// Every run queued or going, by ID.
     runs: HashMap<String, Tracked>,
+    /// Runs' asks open on the bus, by the ask message's ID.
+    asks: HashMap<String, OpenAsk>,
+}
+
+/// A run's ask, sent to the human behind its request and not yet over.
+struct OpenAsk {
+    /// The request whose run asked.
+    run: String,
+    /// Who was asked: the request's sender, and the only one whose answer
+    /// counts.
+    asked: String,
+    ask: RunAsk,
+    answer: Option<RunAnswer>,
 }
 
 /// How a request came out, for its sender.
@@ -1799,6 +1853,9 @@ struct Bridge {
     /// Every secret value seen, to keep out of logs and replies.
     secrets: Mutex<Vec<String>>,
     out: Mutex<Box<dyn Write + Send>>,
+    /// Held while an ask goes out, until it's open, so an answer can't
+    /// arrive before the bridge knows its ask.
+    sending_ask: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1866,6 +1923,7 @@ impl Bridge {
             helpers: Mutex::default(),
             secrets: Mutex::new(secrets),
             out: Mutex::new(out),
+            sending_ask: Mutex::new(()),
         })
     }
 
@@ -2195,7 +2253,8 @@ impl Bridge {
             return;
         }
         let owner = item.owner.as_deref().unwrap_or("unknown");
-        if owner != self.cfg.owner || !msg.expects_reply {
+        let answer = msg.answer().cloned();
+        if owner != self.cfg.owner || (!msg.expects_reply && answer.is_none()) {
             self.log(format!(
                 "ack without answering {} from {} (owner {owner}, {})",
                 msg.id,
@@ -2204,6 +2263,10 @@ impl Bridge {
             ));
             self.report(|r| r.ignored += 1);
             self.ack(&msg.id);
+            return;
+        }
+        if let Some(answer) = answer {
+            self.answered(msg, answer);
             return;
         }
         if let Some(run) = msg.ext.as_ref().and_then(|e| e.cancel.clone()) {
@@ -2249,6 +2312,62 @@ impl Bridge {
         let bridge = self.clone();
         let helper = thread::spawn(move || work(&bridge));
         lock(&self.helpers).push(helper);
+    }
+
+    /// Takes an answer to one of its runs' asks, from the agent asked, while
+    /// it's open. Any other is dropped, and its sender told why.
+    fn answered(self: &Arc<Self>, msg: &Message, answer: RunAnswer) {
+        // An ask still going out is open once it's sent.
+        drop(lock(&self.sending_ask));
+        let ask = msg.reply_to.clone().unwrap_or_default();
+        let mut state = self.lock_state();
+        let taken = match state.asks.get_mut(&ask) {
+            None => Err("it's no longer open: it expired, or its run ended".to_string()),
+            Some(open) if open.asked != msg.from => {
+                Err(format!("only {} can answer it", open.asked))
+            }
+            Some(open) if now_ms() > open.ask.expires_at => Err(format!(
+                "it expired at {}",
+                crate::util::rfc3339(open.ask.expires_at)
+            )),
+            Some(open) => answer.check(&open.ask).map(|()| {
+                open.answer = Some(answer);
+            }),
+        };
+        drop(state);
+        self.changed.notify_all();
+        self.ack(&msg.id);
+        match taken {
+            Ok(()) => self.log(format!("answer {} to ask {ask} from {}", msg.id, msg.from)),
+            Err(why) => {
+                self.log(format!(
+                    "dropped answer {} to ask {ask} from {}: {why}",
+                    msg.id, msg.from
+                ));
+                let (to, id) = (msg.from.clone(), msg.id.clone());
+                self.in_background(move |bridge| {
+                    let told = local::call::<Sent>(
+                        &bridge.socket,
+                        &Request::Send {
+                            agent: bridge.agent.clone(),
+                            to,
+                            body: format!(
+                                "{} didn't use your answer {id} to ask {ask}: {why}. Tell your \
+                                 user their answer didn't reach the run.",
+                                bridge.agent
+                            ),
+                            reply_to: None,
+                            expects_reply: Some(false),
+                            pipe: None,
+                            ext: None,
+                        },
+                    );
+                    if let Err(e) = told {
+                        bridge.log(format!("couldn't say answer {id} was dropped: {e:#}"));
+                    }
+                });
+            }
+        }
     }
 
     /// Cancels a run for the sender it belongs to. Queued, it's over at
@@ -2679,6 +2798,14 @@ impl Bridge {
             plan.session == SessionMode::PerSender && fs::read_dir(&session_dir)?.next().is_some();
         let (stdout, stderr) = (run_dir.join("stdout"), run_dir.join("stderr"));
         let mut command = self.command(&item, plan, run_dir, &session_dir, continuing)?;
+        // Removed with its folder when the run's over, however it ends.
+        let channel = match self.cfg.relay_asks {
+            true => Some(Channel::open()?),
+            false => None,
+        };
+        if let Some(c) = &channel {
+            command.env(ASK_ENV[0], &c.socket).env(ASK_ENV[1], &c.token);
+        }
         let before = self.cfg.usage.as_ref().map(|u| u.before(&session_dir));
         command
             .stdout(create_private(&stdout)?)
@@ -2708,7 +2835,24 @@ impl Bridge {
             .as_ref()
             .zip(before.as_ref())
             .map(|(from, before)| (from, session_dir.as_path(), before));
-        let end = self.wait_for(&mut child, msg, plan, &[run_dir, &session_dir], so_far)?;
+        let serving = channel.as_ref().map(|channel| Serving {
+            channel,
+            msg,
+            deadline: Instant::now() + Duration::from_secs(plan.timeout),
+            done: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+        });
+        let end = thread::scope(|scope| {
+            if let Some(serving) = &serving {
+                scope.spawn(|| self.serve_channel(scope, serving));
+            }
+            let end = self.wait_for(&mut child, msg, plan, &[run_dir, &session_dir], so_far);
+            if let Some(serving) = &serving {
+                serving.done.store(true, Ordering::SeqCst);
+                self.changed.notify_all();
+            }
+            end
+        })?;
 
         // Kept whatever happened, with secrets out, and it's what everything
         // after this reads.
@@ -2996,6 +3140,11 @@ impl Bridge {
             if Instant::now() >= deadline {
                 break Some(End::TimedOut);
             }
+            // Waiting on a person isn't going quiet. The run's own timeout
+            // keeps counting.
+            if self.asking(&msg.id) {
+                quiet.waiting();
+            }
             if let Some(shaken) = quiet.check(pid, dirs) {
                 self.log(format!("{}: abandoned, so ended: {shaken}", msg.id));
                 break Some(End::Quiet(shaken));
@@ -3039,6 +3188,400 @@ impl Bridge {
                 signal_tree(pid, &[], libc::SIGKILL);
                 Ok(End::Exited(child.wait()?))
             }
+        }
+    }
+}
+
+// The ask channel.
+
+/// A run's ask channel, as CodeSmith's ask protocol defines it: a Unix
+/// socket the run finds in `CODESMITH_ASK`, which takes one JSON object per
+/// line each way. It's in a folder of its own that only this user can
+/// open, and a connection counts only from this user with the run's token.
+///
+/// The folder is in the system's temporary directory, not the run's: a
+/// socket's path is limited to 104 bytes on macOS, which a run's folder
+/// under the state directory is past.
+struct Channel {
+    dir: PathBuf,
+    socket: PathBuf,
+    token: String,
+    listener: UnixListener,
+}
+
+impl Channel {
+    fn open() -> Result<Channel> {
+        let dir = loop {
+            let dir = env::temp_dir().join(format!("tb-ask-{}", &new_id()[14..]));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating {}", dir.display()));
+                }
+            }
+        };
+        let socket = dir.join("run.sock");
+        let channel = Channel {
+            listener: UnixListener::bind(&socket)
+                .with_context(|| format!("serving {}", socket.display()))?,
+            dir,
+            socket,
+            token: format!("{}{}", new_id(), new_id()),
+        };
+        channel.listener.set_nonblocking(true)?;
+        Ok(channel)
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A channel being served for a run, until `done`.
+struct Serving<'a> {
+    channel: &'a Channel,
+    /// The request whose run it is.
+    msg: &'a Message,
+    /// When the run's timeout ends.
+    deadline: Instant,
+    done: AtomicBool,
+    /// The asks it has made.
+    asked: AtomicUsize,
+}
+
+impl Serving<'_> {
+    fn done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    /// Whole seconds left of the run's timeout.
+    fn left(&self) -> u64 {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+    }
+}
+
+impl Bridge {
+    /// Whether a run has an ask open.
+    fn asking(&self, run: &str) -> bool {
+        self.lock_state().asks.values().any(|a| a.run == run)
+    }
+
+    /// Takes the run's connections until it's over, each on a thread of its
+    /// own, and then closes them.
+    fn serve_channel<'s, 'e: 's>(&'e self, scope: &'s thread::Scope<'s, 'e>, serving: &'e Serving) {
+        let me = unsafe { libc::getuid() };
+        let mut conns = Vec::new();
+        while !serving.done() {
+            match serving.channel.listener.accept() {
+                Ok((stream, _)) => {
+                    // Anyone else's connection is closed unanswered.
+                    if crate::daemon::peer_uid(&stream).ok() != Some(me) {
+                        continue;
+                    }
+                    let (Ok(()), Ok(conn)) = (stream.set_nonblocking(false), stream.try_clone())
+                    else {
+                        continue;
+                    };
+                    conns.push(conn);
+                    scope.spawn(move || self.converse(stream, serving));
+                }
+                Err(_) => thread::sleep(POLL),
+            }
+        }
+        for conn in conns {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// One connection: a hello, then progress notes and asks, one at a time.
+    fn converse(&self, stream: UnixStream, serving: &Serving) {
+        let id = &serving.msg.id;
+        let Ok(reading) = stream.try_clone() else {
+            return;
+        };
+        let mut lines = BufReader::new(reading).lines();
+        let mut out = stream;
+        let mut write =
+            |line: serde_json::Value| writeln!(out, "{line}").and_then(|()| out.flush());
+        let Some(Ok(first)) = lines.next() else {
+            return;
+        };
+        let hello: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+        let refused = if hello["op"] != "hello" {
+            Some("the first line is a hello".to_string())
+        } else if hello["v"].as_u64() != Some(ASK_VERSION) {
+            Some(format!("this bridge speaks version {ASK_VERSION} only"))
+        } else if hello["token"].as_str() != Some(serving.channel.token.as_str()) {
+            Some("the token isn't this run's".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            self.log(format!("{id}: refused an ask channel connection: {why}"));
+            let _ = write(serde_json::json!({
+                "op": "hello", "v": ASK_VERSION, "ok": false, "error": why,
+            }));
+            return;
+        }
+        let said = write(serde_json::json!({
+            "op": "hello", "v": ASK_VERSION, "ok": true, "ask": true, "progress": true,
+            "questions": {
+                "header_max": crate::proto::ASK_HEADER_MAX,
+                "options_min": crate::proto::ASK_OPTIONS.start(),
+                "options_max": crate::proto::ASK_OPTIONS.end(),
+                "multiple": true,
+                "free_text": true,
+            },
+            "timeout_secs": self.cfg.ask_timeout_secs.min(serving.left()),
+        }));
+        if said.is_err() {
+            return;
+        }
+        for line in lines {
+            let Ok(line) = line else {
+                return;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            match value["op"].as_str() {
+                Some("progress") => self.relay_progress(serving.msg, &value),
+                Some("ask") => {
+                    let answer = self.relay_ask(serving, &value);
+                    if write(answer).is_err() {
+                        return;
+                    }
+                }
+                _ => self.log(format!("{id}: the run sent something that isn't an ask")),
+            }
+        }
+    }
+
+    /// Passes a run's progress note on to its request.
+    fn relay_progress(&self, msg: &Message, value: &serde_json::Value) {
+        let text = value["text"].as_str().unwrap_or_default().trim();
+        if text.is_empty() {
+            return;
+        }
+        let body = fit(
+            &self.redact(text),
+            &format!("\n\n[Cut here: a {APP_NAME} message can't hold any more.]"),
+        );
+        let sent = local::call::<Sent>(
+            &self.socket,
+            &Request::Progress {
+                agent: self.agent.clone(),
+                reply_to: msg.id.clone(),
+                body,
+            },
+        );
+        if let Err(e) = sent {
+            self.log(format!(
+                "{}: couldn't pass on a progress note: {e:#}",
+                msg.id
+            ));
+        }
+    }
+
+    /// Relays an ask to the request's sender, and waits for the answer
+    /// until it expires. Returns the answer line for the run.
+    fn relay_ask(&self, serving: &Serving, value: &serde_json::Value) -> serde_json::Value {
+        let msg = serving.msg;
+        let id = value["id"].clone();
+        let refuse = |why: String| {
+            self.log(format!("{}: refused an ask: {why}", msg.id));
+            serde_json::json!({"op": "answer", "id": id, "refused": why})
+        };
+        if serving.asked.fetch_add(1, Ordering::SeqCst) >= MAX_ASKS {
+            return refuse(format!("this run has made its {MAX_ASKS} asks"));
+        }
+        let secs = value["expires_in"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            .min(self.cfg.ask_timeout_secs)
+            .min(serving.left());
+        if secs == 0 {
+            return refuse("the run has no time left to wait for an answer".into());
+        }
+        let redacted = |text: String| self.redact(&text);
+        let ask = match value["kind"].as_str() {
+            Some("permission") => {
+                serde_json::from_value::<AskPermission>(value["permission"].clone()).map(|p| {
+                    RunAsk {
+                        expires_at: 0,
+                        permission: Some(AskPermission {
+                            action: redacted(p.action),
+                            access: p.access.map(redacted),
+                            resource: p.resource.map(redacted),
+                            command: p.command.map(redacted),
+                            offer: p.offer,
+                        }),
+                        questions: Vec::new(),
+                    }
+                })
+            }
+            Some("questions") => {
+                serde_json::from_value::<Vec<AskQuestion>>(value["questions"].clone()).map(|qs| {
+                    RunAsk {
+                        expires_at: 0,
+                        permission: None,
+                        questions: qs
+                            .into_iter()
+                            .map(|q| AskQuestion {
+                                question: redacted(q.question),
+                                header: redacted(q.header),
+                                options: q
+                                    .options
+                                    .into_iter()
+                                    .map(|o| AskOption {
+                                        label: redacted(o.label),
+                                        description: redacted(o.description),
+                                    })
+                                    .collect(),
+                                multi_select: q.multi_select,
+                            })
+                            .collect(),
+                    }
+                })
+            }
+            _ => return refuse("its kind is permission or questions".into()),
+        };
+        let mut ask = match ask {
+            Ok(ask) => ask,
+            Err(e) => return refuse(format!("it isn't an ask this bridge can read: {e}")),
+        };
+        if let Err(why) = ask.check() {
+            return refuse(why);
+        }
+        if let Some(why) = self.no_human(&msg.from) {
+            return refuse(why);
+        }
+        ask.expires_at = now_ms() + (secs * 1000) as i64;
+        let kind = if ask.permission.is_some() {
+            "a permission"
+        } else {
+            "questions"
+        };
+        // One at a time, and open before an answer can arrive.
+        let sending = lock(&self.sending_ask);
+        if self.asking(&msg.id) {
+            return refuse("another ask from this run is open".into());
+        }
+        let sent = local::call::<Sent>(
+            &self.socket,
+            &Request::Send {
+                agent: self.agent.clone(),
+                to: msg.from.clone(),
+                body: fit(
+                    &format::ask(&self.agent, &msg.id, &ask),
+                    "\n\n[Cut here: the whole ask is beside this text.]",
+                ),
+                reply_to: Some(msg.id.clone()),
+                expects_reply: Some(true),
+                pipe: None,
+                ext: Some(Box::new(Extras {
+                    ask: Some(Box::new(ask.clone())),
+                    ..Extras::default()
+                })),
+            },
+        );
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(e) => return refuse(format!("it couldn't reach {}: {e:#}", msg.from)),
+        };
+        self.lock_state().asks.insert(
+            sent.id.clone(),
+            OpenAsk {
+                run: msg.id.clone(),
+                asked: msg.from.clone(),
+                ask,
+                answer: None,
+            },
+        );
+        drop(sending);
+        self.log(format!(
+            "{}: asked {} for {kind} (ask {}, expires in {secs}s)",
+            msg.id, msg.from, sent.id
+        ));
+        let asked_at = Instant::now();
+        let expires = asked_at + Duration::from_secs(secs);
+        let mut state = self.lock_state();
+        let answer = loop {
+            if let Some(answer) = state.asks.get(&sent.id).and_then(|a| a.answer.clone()) {
+                break Some(answer);
+            }
+            let now = Instant::now();
+            if now >= expires || serving.done() {
+                break None;
+            }
+            let wait = (expires - now).min(Duration::from_millis(200));
+            state = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        state.asks.remove(&sent.id);
+        drop(state);
+        let waited = asked_at.elapsed().as_secs();
+        let Some(answer) = answer else {
+            self.log(format!(
+                "{}: ask {} got no answer in {waited}s",
+                msg.id, sent.id
+            ));
+            return serde_json::json!({
+                "op": "answer", "id": id,
+                "refused": format!("{} didn't answer in time", msg.from),
+            });
+        };
+        self.log(format!(
+            "{}: ask {} answered after {waited}s",
+            msg.id, sent.id
+        ));
+        let mut line = serde_json::to_value(&answer).unwrap_or_default();
+        line["op"] = "answer".into();
+        line["id"] = id;
+        line
+    }
+
+    /// Why the human behind `sender` can't be asked, if they can't: it isn't
+    /// a live session of an agent app, such as another bridge, or a script.
+    fn no_human(&self, sender: &str) -> Option<String> {
+        let none = Some(format!("{sender} has no human to ask"));
+        let Some((name, machine)) = sender.split_once('@') else {
+            return none;
+        };
+        // This machine's agents first, and only for another machine's sender,
+        // every machine's.
+        let found = local::call::<AgentList>(&self.socket, &Request::Agents).and_then(|here| {
+            if here.machine == machine {
+                return Ok(Some(here));
+            }
+            let peers = local::call::<Peers>(&self.socket, &Request::Peers)?;
+            Ok(peers
+                .machines
+                .into_iter()
+                .find(|m| m.machine == machine)
+                .and_then(|m| m.agents))
+        });
+        let list = match found {
+            Ok(list) => list,
+            Err(e) => return Some(format!("it couldn't see whether {sender} is live: {e:#}")),
+        };
+        let agent = list
+            .as_ref()
+            .and_then(|l| l.agents.iter().find(|a| a.name == name));
+        match agent {
+            Some(a) if !a.live => Some(format!("{sender} isn't live, so there's no one to ask")),
+            Some(a) if a.app.is_none() || a.app.as_deref() == Some(bridge_app().as_str()) => none,
+            Some(_) => None,
+            None => none,
         }
     }
 }
@@ -5564,6 +6107,389 @@ mod tests {
         assert_eq!(fit("short", " [cut]"), "short");
     }
 
+    // The ask channel.
+
+    /// An agent that serves as a run with an ask channel: it says where the
+    /// channel is and its token, and finishes once the test says "go".
+    const ASKING: &str = r#"printf '%s\n%s\n' "$CODESMITH_ASK" "$CODESMITH_ASK_TOKEN" > "$HOME/ch.tmp"
+        mv "$HOME/ch.tmp" "$HOME/ch"
+        while [ ! -e "$HOME/go" ]; do sleep 0.05; done
+        echo finished"#;
+
+    /// The run's end of its channel, as CodeSmith's client holds it.
+    struct RunSide {
+        lines: io::Lines<BufReader<UnixStream>>,
+        out: UnixStream,
+    }
+
+    impl RunSide {
+        /// The channel's socket and token, as the run got them.
+        fn channel(rig: &Rig) -> (PathBuf, String) {
+            let text = until("the run's ask channel", || {
+                fs::read_to_string(rig.home("ch")).ok()
+            });
+            let mut parts = text.lines().map(str::to_string);
+            (parts.next().unwrap().into(), parts.next().unwrap())
+        }
+
+        fn connect(rig: &Rig) -> RunSide {
+            let out = UnixStream::connect(RunSide::channel(rig).0).unwrap();
+            out.set_read_timeout(Some(WAIT)).unwrap();
+            let lines = BufReader::new(out.try_clone().unwrap()).lines();
+            RunSide { lines, out }
+        }
+
+        /// Connected, with `token` in the hello, and the hello's reply.
+        fn hello_with(rig: &Rig, token: &str, v: u64) -> (RunSide, serde_json::Value) {
+            let mut run = RunSide::connect(rig);
+            run.send(serde_json::json!({
+                "op": "hello", "v": v, "token": token, "run": "r1", "session": "s1",
+                "cwd": "/src/app", "agent": "build", "model": "some/model",
+            }));
+            let hello = run.line();
+            (run, hello)
+        }
+
+        fn hello(rig: &Rig) -> RunSide {
+            let token = RunSide::channel(rig).1;
+            let (run, hello) = RunSide::hello_with(rig, &token, 1);
+            assert_eq!(hello["ok"], true, "{hello}");
+            run
+        }
+
+        fn send(&mut self, line: serde_json::Value) {
+            writeln!(self.out, "{line}").unwrap();
+        }
+
+        fn line(&mut self) -> serde_json::Value {
+            let line = self.lines.next().expect("a line").unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+    }
+
+    /// Holds `agent`'s name as a live session of `app`, until it's dropped.
+    fn live_as(rig: &Rig, agent: &str, app: &str) -> Client {
+        let mut client = Client::connect(&rig.socket).unwrap();
+        let held: Held = client
+            .call(&Request::Hold {
+                agent: agent.into(),
+                session: format!("{agent}-session"),
+                app: Some(app.into()),
+                client_pid: process::id(),
+                client: None,
+                billing: None,
+            })
+            .unwrap();
+        assert!(held.held, "{:?}", held.reason);
+        client
+    }
+
+    /// The ask that's reached `sim`, open.
+    fn the_ask(rig: &Rig) -> Incoming {
+        until("the ask to reach its requester", || {
+            rig.received().into_iter().find(|m| m.msg.ask().is_some())
+        })
+    }
+
+    /// `sim` answers ask `id`, as `ask_answer` does.
+    fn answer_as(rig: &Rig, from: &str, id: &str, answer: RunAnswer) -> Result<Sent> {
+        let draft = Draft {
+            reply_to: Some(id.into()),
+            expects_reply: Some(false),
+            ext: Some(Box::new(Extras {
+                answer: Some(answer),
+                ..Extras::default()
+            })),
+            ..Draft::default()
+        };
+        rig.bus.send_draft(from, "", "an answer".into(), draft)
+    }
+
+    fn reply(text: &str) -> RunAnswer {
+        RunAnswer {
+            reply: Some(text.into()),
+            ..RunAnswer::default()
+        }
+    }
+
+    #[test]
+    fn a_permission_goes_to_the_requester_and_its_answer_back_to_the_run() {
+        let rig = Rig::new();
+        let secret = rig.dir.join("secret");
+        fs::write(&secret, "s3cret-value\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let extra = format!(
+            "relay_asks = true\nask_timeout_secs = 30\n[secrets]\nGH_TOKEN = \"{}\"",
+            secret.display()
+        );
+        let _sim = live_as(&rig, "sim", "claude-code");
+        let bridge = rig.start(rig.settings(ASKING, &extra));
+        let id = rig.ask("follow the pattern in xyz");
+
+        let (socket, token) = RunSide::channel(&rig);
+        let dir = socket.parent().unwrap();
+        assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+        assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+        let (mut run, hello) = RunSide::hello_with(&rig, &token, 1);
+        assert_eq!(hello["ok"], true, "{hello}");
+        assert_eq!(hello["ask"], true);
+        assert_eq!(hello["progress"], true);
+        assert_eq!(hello["questions"]["header_max"], 12);
+        assert_eq!(hello["questions"]["options_min"], 2);
+        assert_eq!(hello["questions"]["options_max"], 4);
+        let timeout = hello["timeout_secs"].as_u64().unwrap();
+        assert!((1..=30).contains(&timeout), "{hello}");
+
+        run.send(serde_json::json!({
+            "op": "ask", "id": "a1", "kind": "permission", "expires_in": 600,
+            "permission": {
+                "action": "external_directory", "access": "read", "resource": "/src/xyz/*",
+                "command": "git -C ../xyz log -5 s3cret-value", "offer": ["once", "reject"],
+            },
+        }));
+        let ask = the_ask(&rig);
+        assert_eq!(ask.msg.kind(), "ask");
+        assert_eq!(ask.msg.reply_to.as_deref(), Some(id.as_str()));
+        assert_eq!(ask.msg.from, "api@here");
+        let relayed = ask.msg.ask().unwrap();
+        let p = relayed.permission.as_ref().unwrap();
+        assert_eq!(p.command.as_deref(), Some("git -C ../xyz log -5 [secret]"));
+        assert_eq!(p.resource.as_deref(), Some("/src/xyz/*"));
+        assert!(
+            relayed.expires_at <= now_ms() + 30_000,
+            "never past ask_timeout_secs"
+        );
+        assert!(
+            ask.msg
+                .body
+                .contains("Command: git -C ../xyz log -5 [secret]")
+        );
+        assert!(!ask.msg.body.contains("s3cret-value"));
+        // An ask doesn't answer the request, which is still open.
+        assert!(rig.open().iter().any(|m| m.msg.id == id));
+        assert!(rig.bus.db().reply_for("sim", &id).unwrap().is_none());
+
+        let wrong = answer_as(&rig, "sim", &ask.msg.id, reply("always")).unwrap_err();
+        assert!(format!("{wrong:#}").contains("once or reject"), "{wrong:#}");
+        answer_as(&rig, "sim", &ask.msg.id, reply("once")).unwrap();
+        assert_eq!(
+            run.line(),
+            serde_json::json!({"op": "answer", "id": "a1", "reply": "once"})
+        );
+        let again = answer_as(&rig, "sim", &ask.msg.id, reply("reject")).unwrap_err();
+        assert!(
+            format!("{again:#}").contains("already answered"),
+            "{again:#}"
+        );
+
+        fs::write(rig.home("go"), "").unwrap();
+        assert_eq!(rig.reply_item(&id).msg.body, "finished");
+        bridge.stop().unwrap();
+        assert!(!dir.exists(), "the channel goes with its run");
+        let log = rig.log.text();
+        assert!(
+            log.contains(&format!("{id}: asked sim@here for a permission")),
+            "{log}"
+        );
+        assert!(log.contains("answered after"), "{log}");
+        assert!(
+            !log.contains("s3cret-value") && !log.contains("xyz log"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn questions_and_progress_notes_go_to_the_requester() {
+        let rig = Rig::new();
+        let _sim = live_as(&rig, "sim", "claude-code");
+        let bridge = rig.start(rig.settings(ASKING, "relay_asks = true"));
+        let id = rig.ask("fix it");
+        let mut run = RunSide::hello(&rig);
+
+        run.send(serde_json::json!({"op": "progress", "text": "Running the test suite"}));
+        let note = until("the progress note", || {
+            rig.received().into_iter().find(|m| m.msg.is_progress())
+        });
+        assert_eq!(note.msg.body, "Running the test suite");
+        assert_eq!(note.msg.reply_to.as_deref(), Some(id.as_str()));
+
+        run.send(serde_json::json!({
+            "op": "ask", "id": "q1", "kind": "questions", "expires_in": 600,
+            "questions": [
+                {"question": "Which branches should the fix target?", "header": "Branch",
+                 "options": [{"label": "main", "description": "the default"},
+                             {"label": "release/2.x", "description": "the old one"}],
+                 "multiple": true},
+                {"question": "Anything else?", "header": "Notes"},
+            ],
+        }));
+        let ask = the_ask(&rig);
+        let questions = &ask.msg.ask().unwrap().questions;
+        assert!(questions[0].multi_select && !questions[1].multi_select);
+        assert!(questions[1].options.is_empty(), "free text only");
+        let wire = serde_json::to_string(&ask.msg.ext).unwrap();
+        assert!(
+            wire.contains("\"multiSelect\":true"),
+            "the /pipe shape: {wire}"
+        );
+        assert!(
+            ask.msg.body.contains("1. [Branch] Which branches"),
+            "{}",
+            ask.msg.body
+        );
+
+        let short = RunAnswer {
+            answers: Some(vec![vec!["main".into()]]),
+            ..RunAnswer::default()
+        };
+        let err = answer_as(&rig, "sim", &ask.msg.id, short).unwrap_err();
+        assert!(format!("{err:#}").contains("one per question"), "{err:#}");
+        let answers = vec![
+            vec!["main".to_string(), "release/2.x".to_string()],
+            vec!["ship it today".to_string()],
+        ];
+        let full = RunAnswer {
+            answers: Some(answers.clone()),
+            ..RunAnswer::default()
+        };
+        answer_as(&rig, "sim", &ask.msg.id, full).unwrap();
+        assert_eq!(
+            run.line(),
+            serde_json::json!({"op": "answer", "id": "q1", "answers": answers})
+        );
+
+        fs::write(rig.home("go"), "").unwrap();
+        assert_eq!(rig.reply_item(&id).msg.body, "finished");
+        bridge.stop().unwrap();
+    }
+
+    #[test]
+    fn the_channel_refuses_what_it_cant_relay() {
+        let rig = Rig::new();
+        // A bridge's session has no human behind it.
+        let _sim = live_as(&rig, "sim", &bridge_app());
+        let bridge = rig.start(rig.settings(ASKING, "relay_asks = true"));
+        let id = rig.ask("fix it");
+
+        let (_, hello) = RunSide::hello_with(&rig, "not-the-token", 1);
+        assert_eq!(hello["ok"], false, "{hello}");
+        let token = RunSide::channel(&rig).1;
+        let (_, hello) = RunSide::hello_with(&rig, &token, 2);
+        assert_eq!(hello["ok"], false, "{hello}");
+
+        let mut run = RunSide::hello(&rig);
+        let ask = |run: &mut RunSide, permission: serde_json::Value| {
+            run.send(serde_json::json!({
+                "op": "ask", "id": "p", "kind": "permission", "expires_in": 600,
+                "permission": permission,
+            }));
+            run.line()["refused"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let always =
+            serde_json::json!({"action": "bash", "command": "ls", "offer": ["once", "always"]});
+        assert!(ask(&mut run, always).contains("once and reject"));
+        let fine =
+            serde_json::json!({"action": "bash", "command": "ls", "offer": ["once", "reject"]});
+        let why = ask(&mut run, fine.clone());
+        assert!(why.contains("sim@here has no human to ask"), "{why}");
+        run.send(serde_json::json!({
+            "op": "ask", "id": "q", "kind": "questions",
+            "questions": [{"question": "Which?", "header": "Far too long a header"}],
+        }));
+        assert!(run.line()["refused"].as_str().unwrap().contains("header"));
+        for _ in 3..MAX_ASKS {
+            run.send(serde_json::json!({"op": "ask", "id": "x", "kind": "neither"}));
+            assert!(run.line()["refused"].is_string());
+        }
+        let why = ask(&mut run, fine);
+        assert!(why.contains("made its 20 asks"), "{why}");
+        assert!(!rig.received().iter().any(|m| m.msg.ask().is_some()));
+
+        fs::write(rig.home("go"), "").unwrap();
+        assert_eq!(rig.reply_item(&id).msg.body, "finished");
+        bridge.stop().unwrap();
+        let log = rig.log.text();
+        assert!(log.contains("refused an ask channel connection"), "{log}");
+    }
+
+    #[test]
+    fn an_ask_nobody_answers_expires_and_a_late_answer_is_refused() {
+        let rig = Rig::new();
+        let bridge = rig.start(rig.settings(ASKING, "relay_asks = true"));
+        let id = rig.ask("fix it");
+        let mut run = RunSide::hello(&rig);
+        let ask = serde_json::json!({
+            "op": "ask", "id": "p", "kind": "permission", "expires_in": 1,
+            "permission": {"action": "bash", "command": "ls", "offer": ["once", "reject"]},
+        });
+        // Nobody's at sim's session: refused at once.
+        run.send(ask.clone());
+        let why = run.line()["refused"].as_str().unwrap().to_string();
+        assert!(why.contains("isn't live"), "{why}");
+
+        let _sim = live_as(&rig, "sim", "claude-code");
+        run.send(ask);
+        let open = the_ask(&rig);
+        // Only the agent asked can answer.
+        let other = answer_as(&rig, "mallory", &open.msg.id, reply("once")).unwrap_err();
+        assert!(format!("{other:#}").contains("no ask"), "{other:#}");
+        let line = run.line();
+        assert_eq!(line["id"], "p");
+        assert!(
+            line["refused"]
+                .as_str()
+                .unwrap()
+                .contains("didn't answer in time"),
+            "{line}"
+        );
+        until("the ask to expire", || {
+            (now_ms() > open.msg.ask().unwrap().expires_at).then_some(())
+        });
+        let late = answer_as(&rig, "sim", &open.msg.id, reply("once")).unwrap_err();
+        assert!(format!("{late:#}").contains("expired"), "{late:#}");
+
+        fs::write(rig.home("go"), "").unwrap();
+        assert_eq!(rig.reply_item(&id).msg.body, "finished");
+        bridge.stop().unwrap();
+    }
+
+    #[test]
+    fn a_run_waiting_on_an_ask_isnt_quiet() {
+        let rig = Rig::new();
+        let _sim = live_as(&rig, "sim", "claude-code");
+        // Asleep for 4 seconds, which idle_secs of 1 would abandon.
+        let script = r#"printf '%s\n%s\n' "$CODESMITH_ASK" "$CODESMITH_ASK_TOKEN" > "$HOME/ch.tmp"
+            mv "$HOME/ch.tmp" "$HOME/ch"
+            sleep 4
+            echo finished"#;
+        let bridge = rig.start(rig.settings(script, "relay_asks = true\nidle_secs = 1"));
+        let id = rig.ask("fix it");
+        let mut run = RunSide::hello(&rig);
+        run.send(serde_json::json!({
+            "op": "ask", "id": "p", "kind": "permission", "expires_in": 60,
+            "permission": {"action": "bash", "command": "ls", "offer": ["once", "reject"]},
+        }));
+        the_ask(&rig);
+        let reply = rig.reply_item(&id);
+        assert_eq!(reply.msg.body, "finished");
+        assert_eq!(reply.msg.result().unwrap().status, RunStatus::Ok);
+        bridge.stop().unwrap();
+        let log = rig.log.text();
+        assert!(!log.contains("abandoned"), "{log}");
+    }
+
+    #[test]
+    fn without_relay_asks_a_run_gets_no_channel() {
+        let rig = Rig::new();
+        let bridge = rig.start(rig.settings(r#"echo "[$CODESMITH_ASK$CODESMITH_ASK_TOKEN]""#, ""));
+        let id = rig.ask("hello");
+        assert_eq!(rig.reply_to(&id), "[]");
+        bridge.stop().unwrap();
+    }
+
     #[test]
     fn settings_are_checked() {
         let rig = Rig::new();
@@ -5595,6 +6521,15 @@ mod tests {
         refused(|c| c.home = "/no/such/home".into(), "doesn't exist");
         refused(|c| c.home = env::var_os("HOME").unwrap().into(), "own HOME");
         refused(|c| c.max_concurrent = 0, "max_concurrent");
+        refused(|c| c.ask_timeout_secs = 0, "ask_timeout_secs");
+        refused(
+            |c| {
+                c.relay_asks = true;
+                c.env
+                    .insert("CODESMITH_ASK".into(), "/tmp/elsewhere".into());
+            },
+            "set by the bridge when relay_asks is on",
+        );
         refused(|c| c.timeout_secs = 0, "timeout_secs");
         refused(
             |c| {
