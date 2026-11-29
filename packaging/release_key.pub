@@ -9,6 +9,5 @@
 #
 # The tailbus release key: ~/.minisign/tailbus.pub on Skeptic-Mac, the Mac
 # that holds its secret key (~/.minisign/tailbus.key) and signs every
-# release's SHA256SUMS with scripts/sign-release.sh. While this file holds
-# only PLACEHOLDER, release.sh --draft-upload refuses.
-PLACEHOLDER
+# release's SHA256SUMS with scripts/sign-release.sh. Made 2026-11-28.
+RWQu2Y0AD+uobacnNzYtUwYGWlZaiUFv82cFTV2OD6e4B4ICnLqYGvaF
