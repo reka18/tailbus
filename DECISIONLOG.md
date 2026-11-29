@@ -14,6 +14,28 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-29: tailbus is published on crates.io, by hand, from the tag
+
+- **Decision:** `Cargo.toml` drops `publish = false` and gains the
+  metadata crates.io shows (readme, keywords, categories) and an `include`
+  list, so the package holds only what the build needs and the README and
+  licenses. After each GitHub release, the maintainer runs `cargo publish`
+  from the tag (RELEASING.md, step 6). The README lists
+  `cargo install tailbus` after Homebrew and apt. tailhop does the same.
+- **Why:**
+  - `cargo install tailbus` is what Rust users try first, and before this it
+    needed `--git` and built whatever `main` was, not a release.
+  - Publishing from the tag, after the release is out, keeps crates.io on
+    the same code as the signed binaries. A crates.io version can only be
+    yanked, never replaced, so it goes last.
+  - By hand, because the token belongs to the maintainer and no CI system
+    holds a secret here.
+- **Cost:** crates.io builds from source. Users get an unsigned binary of
+  their own build, not the signed, notarized release binaries, and need a
+  Rust toolchain. The release scripts, tests and packaging files aren't in
+  the crate, so the crate's own `cargo test` runs only the unit tests.
+  Each release has one more manual step.
+
 ## 2026-11-29: apt packages are uploaded, not committed, and checked first
 
 - **Decision:** the apt repository keeps its packages as assets of a
