@@ -47,8 +47,8 @@ Each entry says what was decided, why, and what it costs or rules out.
   (RELEASING.md, "Checking a download").
 - **Its own minisign key.** tailbus is signed with its own key
   (`~/.minisign/tailbus.key`), not CodeSmith's, so each project's key can be
-  rotated or revoked without touching the other. Until its public key is
-  in `packaging/release_key.pub`, `release.sh --draft-upload` refuses.
+  rotated or revoked without touching the other. Its public key is in
+  `packaging/release_key.pub`.
 - **Built locally, not in CI.** The signing keys never leave the
   maintainer's Macs, and no CI system is given a secret. The repository has
   no CI workflow (see 2026-11-11); `cargo test` runs before each release,
