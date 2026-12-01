@@ -14,6 +14,42 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: a bridge tells each run which tailbus paths to keep away from
+
+- **Decision:** each bridge run gets the tailbus paths it has no need
+  for, in `TAILBUS_DENY_PATHS` (one per line) and through `{DENY_PATH}`
+  in an argument, which is repeated once for each path. The list comes
+  from the state directory in use: the store and its `-wal`, `-shm` and
+  `-journal` files, the attachment store, the bus socket, door sockets,
+  the daemon's log, everything else in the state directory, other
+  bridges' folders, this bridge's own records and, with `per-sender`
+  sessions, the other senders' sessions. The way to the run's own
+  folder, session, working directory and `home` is left out. The `claude`
+  kind passes each path to `--disallowedTools` as `Read` and `Edit` rules.
+- **Why:** a run runs as the same user as the daemon, and the agents it
+  runs can deny paths when they're told which. The run already has its
+  own copies of its attachments, in its own folder, so it needs nothing
+  in the shared attachment store.
+- **Choices:**
+  - Newlines, not colons, separate the paths in the variable: a path can
+    hold a colon, and a newline is the one character that can't be in
+    the list.
+  - A placeholder that repeats its argument, not one that joins the
+    list: agents take deny rules one per argument, each in their own
+    form, such as `Read(//path/**)`.
+  - The list names the entries it finds, and the store's files whether
+    they're there yet or not. Claude Code's deny rules always win over its
+    allow rules, so denying a folder and allowing the run's own part of
+    it can't be said. Listing what's beside the run's way through is.
+  - This bridge's other requests' folders under `runs/` aren't listed:
+    there's one for each request in the last 30 days, which would make
+    the list, and the command line, grow without end.
+- **Costs:** it's advice to the agent, not a boundary. Claude Code's rules
+  cover its file tools, not its Bash tool, and the `codesmith`, `omp` and
+  `pi` kinds have no flag for it yet. A path made after the run starts
+  isn't on its list. `setup refresh` doesn't count the new rules as a
+  change to a claude bridge's old args.
+
 ## 2026-11-29: a bridge can relay a run's asks to whoever sent the request
 
 - **Decision:** a bridge with `relay_asks = true` serves each run the ask
