@@ -987,7 +987,7 @@ fn push_each<A: AsRef<str>>(
 }
 
 /// The tailbus paths a run should keep away from: the store, the
-/// attachment store, the sockets and logs, other bridges' folders, and this
+/// attachment store, the bus's secret, the sockets and logs, other bridges' folders, and this
 /// bridge's own records. Not its other requests' folders under `runs`,
 /// which would make the list grow without end. tailbus doesn't enforce it:
 /// it tells the run, in `TAILBUS_DENY_PATHS` and `{DENY_PATH}`, so a
@@ -1015,7 +1015,12 @@ impl KeepOut {
                 PathBuf::from(path)
             })
             .collect();
-        fixed.extend([real.socket(), real.attachments(), real.log()]);
+        fixed.extend([
+            real.socket(),
+            crate::auth::secret_path(&real.state),
+            real.attachments(),
+            real.log(),
+        ]);
         fixed.extend(doors.into_iter().map(|d| real_path(d)));
         KeepOut {
             state: Some(real.state),
@@ -1820,6 +1825,9 @@ struct Report {
     #[serde(default)]
     cancelled: u64,
     last_failure: Option<Failure>,
+    /// The version of tailbus the bridge runs. Older bridges say none.
+    #[serde(default)]
+    version: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1969,6 +1977,16 @@ pub fn busy(paths: &Paths, agent: &str) -> usize {
     read_report(paths, agent)
         .filter(Report::alive)
         .map_or(0, |r| r.running.len())
+}
+
+/// Whether a running bridge is an older tailbus than this one, which
+/// the daemon may refuse: one from before the bridge said its version is.
+pub fn runs_older(paths: &Paths, agent: &str) -> bool {
+    read_report(paths, agent)
+        .filter(Report::alive)
+        .is_some_and(|r| {
+            r.version.is_empty() || crate::compat::later(env!("CARGO_PKG_VERSION"), &r.version)
+        })
 }
 
 /// Whether a bridge has come up since `since`, in Unix milliseconds.
@@ -2249,6 +2267,7 @@ impl Bridge {
         self.report(|r| {
             r.pid = process::id();
             r.started_at = now_ms();
+            r.version = env!("CARGO_PKG_VERSION").into();
         });
         let mode = match self.cfg.session {
             SessionMode::Fresh => "fresh sessions",
@@ -4234,14 +4253,15 @@ mod tests {
             let dir = dir.canonicalize().unwrap();
             let socket = dir.join("bus.sock");
             let listener = UnixListener::bind(&socket).unwrap();
+            let secret = Arc::new(crate::auth::Secret::load_or_make(&dir).unwrap());
             let bus = crate::bus::tests::bus();
             {
                 let bus = bus.clone();
                 thread::spawn(move || {
                     for stream in listener.incoming().flatten() {
-                        let bus = bus.clone();
+                        let (bus, secret) = (bus.clone(), secret.clone());
                         thread::spawn(move || {
-                            let _ = daemon::serve_conn(&bus, stream);
+                            let _ = daemon::serve_conn(&bus, stream, &secret);
                         });
                     }
                 });
@@ -6308,6 +6328,42 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_says_its_version_so_an_older_one_can_be_restarted() {
+        let rig = Rig::new();
+        let paths = Paths {
+            state: rig.dir.clone(),
+            config: rig.dir.join("config.toml"),
+        };
+        let status = state_dir(&paths, "api").join("status.json");
+        fs::create_dir_all(status.parent().unwrap()).unwrap();
+        let mut report = Report {
+            pid: process::id(),
+            ..Report::default()
+        };
+        // One from before bridges said their version.
+        write_json(&status, &report).unwrap();
+        assert!(runs_older(&paths, "api"));
+        report.version = "0.0.1".into();
+        write_json(&status, &report).unwrap();
+        assert!(runs_older(&paths, "api"));
+        report.version = env!("CARGO_PKG_VERSION").into();
+        write_json(&status, &report).unwrap();
+        assert!(!runs_older(&paths, "api"));
+        // A bridge that's stopped needs nothing.
+        report.version = String::new();
+        report.stopped_at = Some(now_ms());
+        write_json(&status, &report).unwrap();
+        assert!(!runs_older(&paths, "api"));
+        // And a bridge, once it's working, says this one's.
+        let bridge = rig.start(rig.settings("cat", ""));
+        let id = rig.ask("hello");
+        rig.reply_to(&id);
+        let said: Report = read_json(&rig.state().join("status.json")).unwrap();
+        assert_eq!(said.version, env!("CARGO_PKG_VERSION"));
+        bridge.stop().unwrap();
+    }
+
+    #[test]
     fn a_run_is_told_which_tailbus_paths_to_keep_away_from() {
         let rig = Rig::new();
         let script = r#"printf '%s\n' "$TAILBUS_DENY_PATHS"
@@ -6345,6 +6401,7 @@ mod tests {
             "bus.db-wal",
             "bus.db-shm",
             "bus.sock",
+            "bus.secret",
             "attachments",
             "daemon.log",
             "doors/door.sock",

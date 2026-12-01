@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::ask;
+use crate::auth::{self, Scope, Secret};
 use crate::bus::{Bus, Claim, Draft, Handoff, Waited};
 use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
@@ -95,6 +97,9 @@ pub fn run(paths: &Paths) -> Result<()> {
             }
         });
     }
+    // What every client's token is made from: before the socket opens, so
+    // no client finds a socket and no secret.
+    let secret = Arc::new(Secret::load_or_make(&paths.state)?);
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("listening on {}", socket.display()))?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
@@ -141,9 +146,9 @@ pub fn run(paths: &Paths) -> Result<()> {
         if peer_uid(&stream).ok() != Some(me) {
             continue;
         }
-        let bus = bus.clone();
+        let (bus, secret) = (bus.clone(), secret.clone());
         thread::spawn(move || {
-            let _ = serve_conn(&bus, stream);
+            let _ = serve_conn(&bus, stream, &secret);
         });
     }
     Ok(())
@@ -316,36 +321,66 @@ fn await_reply(bus: &Bus, conn: &mut Conn, agent: &str, id: &str, wait_secs: u64
     Ok(written?)
 }
 
-pub(crate) fn serve_conn(bus: &Bus, stream: UnixStream) -> Result<()> {
-    serve_conn_as(bus, stream, None)
+/// Serves a connection on the daemon's socket: each request as its token
+/// allows.
+pub(crate) fn serve_conn(bus: &Bus, stream: UnixStream, secret: &Secret) -> Result<()> {
+    serve_conn_as(bus, stream, Gate::Socket(secret))
 }
 
 /// Serves a connection through `door`'s door: only what the door allows,
 /// as its agent.
 pub(crate) fn serve_door(bus: &Bus, stream: UnixStream, door: &str) -> Result<()> {
-    serve_conn_as(bus, stream, Some(door))
+    serve_conn_as(bus, stream, Gate::Door(door))
 }
 
-fn serve_conn_as(bus: &Bus, stream: UnixStream, door: Option<&str>) -> Result<()> {
+/// How a connection came in, which says who it is.
+enum Gate<'a> {
+    /// The daemon's socket: its tokens say.
+    Socket(&'a Secret),
+    /// A door: it's the door's agent.
+    Door(&'a str),
+}
+
+/// A request line: the request, and the token it was signed with.
+fn parse(line: &str) -> Result<(Request, Option<String>)> {
+    let mut value: serde_json::Value = serde_json::from_str(line)?;
+    let token = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove("token"))
+        .and_then(|t| t.as_str().map(str::to_string));
+    Ok((serde_json::from_value(value)?, token))
+}
+
+fn serve_conn_as(bus: &Bus, stream: UnixStream, gate: Gate) -> Result<()> {
     let mut conn = Conn {
         reader: BufReader::new(stream.try_clone()?),
         out: stream,
     };
+    // Who this connection is, from its first token.
+    let mut bound = None;
     while let Some(line) = conn.read()? {
-        let req: Request = match serde_json::from_str(&line) {
+        let (req, token) = match parse(&line) {
             Ok(r) => r,
             Err(e) => {
                 conn.write_err(&anyhow::anyhow!("bad request: {e}"))?;
                 continue;
             }
         };
-        let served = match door {
-            None => {
-                crate::door::check_main(bus, &req).and_then(|()| serve_one(bus, &mut conn, req))
-            }
-            Some(door) => crate::door::check(bus, door, req).and_then(|req| match req {
+        let served = match gate {
+            Gate::Socket(secret) => auth::admit(secret, token.as_deref(), &req, &mut bound)
+                .and_then(|scope| crate::door::check_main(bus, &req).map(|()| scope))
+                .and_then(|scope| match (scope, req) {
+                    // An agent sees only its own part of a thread.
+                    (Some(Scope::Agent(agent)), Request::Thread { id }) => {
+                        Ok(conn.write(&Thread {
+                            entries: bus.thread_of(&agent, &id)?,
+                        })?)
+                    }
+                    (_, req) => serve_one(bus, &mut conn, req),
+                }),
+            Gate::Door(door) => crate::door::check(bus, door, req).and_then(|req| match req {
                 Request::Thread { id } => Ok(conn.write(&Thread {
-                    entries: crate::door::thread(bus, door, &id)?,
+                    entries: bus.thread_of(door, &id)?,
                 })?),
                 req => serve_one(bus, &mut conn, req),
             }),
@@ -477,6 +512,9 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             id,
             wait_secs,
         } => {
+            // Only its own message: waiting holds the reply back from its
+            // sessions.
+            bus.own_outgoing(&agent, &id)?;
             bus.start_awaiting(&id);
             await_reply(bus, conn, &agent, &id, wait_secs)?;
         }
@@ -820,4 +858,326 @@ fn status(bus: &Bus) -> Result<Status> {
         queued,
         version: VERSION.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::new_id;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+
+    /// A bus served on a socket of its own, with its secret beside it.
+    struct Rig {
+        bus: Arc<Bus>,
+        dir: PathBuf,
+        socket: PathBuf,
+        secret: Secret,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn rig() -> Rig {
+        let dir = std::env::temp_dir().join(format!("tb-auth-{}", &new_id()[16..]));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let socket = dir.join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let secret = Secret::load_or_make(&dir).unwrap();
+        let bus = crate::bus::tests::bus();
+        {
+            let (bus, secret) = (bus.clone(), Arc::new(secret.clone()));
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (bus, secret) = (bus.clone(), secret.clone());
+                    thread::spawn(move || {
+                        let _ = serve_conn(&bus, stream, &secret);
+                    });
+                }
+            });
+        }
+        Rig {
+            bus,
+            dir,
+            socket,
+            secret,
+        }
+    }
+
+    /// A raw connection, which signs nothing itself.
+    struct Raw {
+        out: UnixStream,
+        lines: std::io::Lines<BufReader<UnixStream>>,
+    }
+
+    impl Raw {
+        /// Sends `req` with `token`, if any, and reads the reply.
+        fn call(&mut self, mut req: Value, token: Option<&str>) -> Value {
+            if let Some(token) = token {
+                req["token"] = token.into();
+            }
+            writeln!(self.out, "{req}").unwrap();
+            let line = self.lines.next().expect("a reply").unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+    }
+
+    impl Rig {
+        fn raw(&self) -> Raw {
+            let out = UnixStream::connect(&self.socket).unwrap();
+            out.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            Raw {
+                lines: BufReader::new(out.try_clone().unwrap()).lines(),
+                out,
+            }
+        }
+
+        fn token(&self, agent: &str) -> String {
+            self.secret.token(&Scope::Agent(agent.into()))
+        }
+
+        fn owner(&self) -> String {
+            self.secret.token(&Scope::Owner)
+        }
+
+        /// One request on a fresh connection.
+        fn call(&self, req: Value, token: Option<&str>) -> Value {
+            self.raw().call(req, token)
+        }
+
+        /// A request from `from` to `to`, here.
+        fn ask(&self, from: &str, to: &str) -> String {
+            self.bus
+                .send(from, to, "hi".into(), None, None, None)
+                .unwrap()
+                .id
+        }
+    }
+
+    fn refused(reply: &Value, says: &str) {
+        assert_eq!(reply["ok"], false, "{reply}");
+        let e = reply["error"].as_str().unwrap_or_default();
+        assert!(e.contains(says), "{e}");
+    }
+
+    fn ok(reply: &Value) -> &Value {
+        assert_eq!(reply["ok"], true, "{reply}");
+        &reply["data"]
+    }
+
+    /// Every request that acts as `api`, or reads its messages, about
+    /// message `id`.
+    fn as_api(id: &str) -> Vec<Value> {
+        vec![
+            json!({ "op": "hold", "agent": "api", "session": "s", "app": null, "client_pid": 1 }),
+            json!({ "op": "send", "agent": "api", "to": "web", "body": "hi", "reply_to": null }),
+            json!({ "op": "call", "agent": "api", "to": "web", "body": "hi", "wait_secs": 1 }),
+            json!({ "op": "await", "agent": "api", "id": id, "wait_secs": 1 }),
+            json!({ "op": "cancel", "agent": "api", "run_id": id }),
+            json!({ "op": "recv", "agent": "api", "session": "s", "max": 5, "wait_secs": 0 }),
+            json!({ "op": "wait", "agent": "api", "session": "s", "client_pid": 1 }),
+            json!({ "op": "turn", "agent": "api", "session": "s", "client_pid": 1, "typed": true }),
+            json!({ "op": "permission", "agent": "api", "session": "s", "tool": "Bash", "input": {} }),
+            json!({ "op": "tool_done", "agent": "api", "tool": "Bash", "input": {} }),
+            json!({ "op": "subagent", "agent": "api", "transcript": "" }),
+            json!({ "op": "progress", "agent": "api", "reply_to": id, "body": "half" }),
+            json!({ "op": "ack", "agent": "api", "id": id }),
+            json!({ "op": "inbox", "agent": "api" }),
+        ]
+    }
+
+    #[test]
+    fn every_request_for_an_agent_needs_a_token_and_the_agents_own() {
+        let r = rig();
+        let id = r.ask("web", "api");
+        let eve = r.token("eve");
+        for req in as_api(&id) {
+            refused(&r.call(req.clone(), None), "sent no token");
+            refused(&r.call(req.clone(), Some(&eve)), "it can't act as api");
+            refused(
+                &r.call(req.clone(), Some("agent:api:00")),
+                "isn't this bus's",
+            );
+        }
+        // Nothing was taken or answered on api's behalf.
+        let inbox = r.bus.inbox("api").unwrap();
+        assert_eq!(inbox.incoming.len(), 1);
+        assert_eq!(inbox.incoming[0].state, "new");
+        assert!(inbox.outgoing.is_empty());
+    }
+
+    #[test]
+    fn a_token_made_with_another_secret_is_refused() {
+        let (r, other) = (rig(), rig());
+        let id = r.ask("web", "api");
+        let theirs = other.token("api");
+        for req in as_api(&id) {
+            refused(&r.call(req, Some(&theirs)), "isn't this bus's");
+        }
+        refused(
+            &r.call(json!({ "op": "agents" }), Some(&other.owner())),
+            "isn't this bus's",
+        );
+    }
+
+    #[test]
+    fn an_agent_takes_reads_and_answers_its_own_messages() {
+        let r = rig();
+        let id = r.ask("web", "api");
+        let api = r.token("api");
+        let inbox = ok(&r.call(json!({ "op": "inbox", "agent": "api" }), Some(&api))).clone();
+        assert_eq!(inbox["incoming"][0]["id"], id.as_str());
+        let mut c = r.raw();
+        let got = c.call(
+            json!({ "op": "recv", "agent": "api", "session": "s", "max": 5, "wait_secs": 0 }),
+            Some(&api),
+        );
+        assert_eq!(ok(&got)["messages"][0]["id"], id.as_str());
+        // The handoff's confirm needs no token of its own.
+        ok(&c.call(json!({ "op": "confirm" }), None));
+        let sent = ok(&r.call(
+            json!({ "op": "send", "agent": "api", "to": "", "body": "done", "reply_to": id }),
+            Some(&api),
+        ))
+        .clone();
+        assert_eq!(sent["kind"], "response");
+        assert_eq!(r.bus.inbox("api").unwrap().incoming.len(), 0);
+        // web's own token reads the answer.
+        let web = r.token("web");
+        let got = ok(&r.call(
+            json!({ "op": "recv", "agent": "web", "session": "w", "max": 5, "wait_secs": 0 }),
+            Some(&web),
+        ))
+        .clone();
+        assert_eq!(got["messages"][0]["body"], "done");
+    }
+
+    #[test]
+    fn an_agent_sees_only_its_own_part_of_a_thread() {
+        let r = rig();
+        let id = r.ask("web", "api");
+        let thread = json!({ "op": "thread", "id": id });
+        refused(&r.call(thread.clone(), None), "sent no token");
+        refused(
+            &r.call(thread.clone(), Some(&r.token("eve"))),
+            "eve has no message",
+        );
+        for who in ["api", "web"] {
+            let got = ok(&r.call(thread.clone(), Some(&r.token(who)))).clone();
+            assert_eq!(got["entries"].as_array().unwrap().len(), 1, "{got}");
+        }
+        ok(&r.call(thread, Some(&r.owner())));
+    }
+
+    #[test]
+    fn only_the_owner_changes_agents_or_reads_the_bus_events() {
+        let r = rig();
+        let api = r.token("api");
+        for req in [
+            json!({ "op": "agent_add", "name": "api" }),
+            json!({ "op": "agent_remove", "name": "web" }),
+            json!({ "op": "agent_move", "from": "web", "to": "api" }),
+            json!({ "op": "tail", "after": 0 }),
+        ] {
+            refused(&r.call(req.clone(), None), "sent no token");
+            refused(&r.call(req, Some(&api)), "only the bus's owner");
+        }
+        let added = ok(&r.call(
+            json!({ "op": "agent_add", "name": "web" }),
+            Some(&r.owner()),
+        ))
+        .clone();
+        assert_eq!(added["added"], true);
+        // The owner acts as any agent, as a person at the terminal does.
+        ok(&r.call(json!({ "op": "inbox", "agent": "web" }), Some(&r.owner())));
+        // Listing agents and machines reads no messages: any agent may.
+        for req in [json!({ "op": "agents" }), json!({ "op": "status" })] {
+            refused(&r.call(req.clone(), None), "sent no token");
+            ok(&r.call(req, Some(&api)));
+        }
+    }
+
+    #[test]
+    fn hello_needs_no_token() {
+        let r = rig();
+        let hello = ok(&r.call(json!({ "op": "hello" }), None)).clone();
+        assert_eq!(hello["version"], VERSION);
+    }
+
+    #[test]
+    fn a_connection_is_the_first_client_it_names() {
+        let r = rig();
+        let mut c = r.raw();
+        let (api, web) = (r.token("api"), r.token("web"));
+        ok(&c.call(json!({ "op": "inbox", "agent": "api" }), Some(&api)));
+        refused(
+            &c.call(json!({ "op": "inbox", "agent": "web" }), Some(&web)),
+            "this connection is api's",
+        );
+        refused(
+            &c.call(json!({ "op": "agents" }), Some(&r.owner())),
+            "this connection is api's",
+        );
+        ok(&c.call(json!({ "op": "inbox", "agent": "api" }), Some(&api)));
+    }
+
+    #[test]
+    fn an_agent_can_wait_only_on_its_own_messages() {
+        let r = rig();
+        // web asks api; api can't wait on, or cancel, web's message.
+        let id = r.ask("web", "api");
+        let api = r.token("api");
+        refused(
+            &r.call(
+                json!({ "op": "await", "agent": "api", "id": id, "wait_secs": 1 }),
+                Some(&api),
+            ),
+            "api sent no message",
+        );
+        refused(
+            &r.call(
+                json!({ "op": "cancel", "agent": "api", "run_id": id }),
+                Some(&api),
+            ),
+            "api has no run",
+        );
+        // web can wait on its own.
+        let got = ok(&r.call(
+            json!({ "op": "await", "agent": "web", "id": id, "wait_secs": 1 }),
+            Some(&r.token("web")),
+        ))
+        .clone();
+        assert_eq!(got["kind"], "timed_out", "{got}");
+    }
+
+    #[test]
+    fn the_client_signs_each_request_as_the_agent_it_acts_as() {
+        let r = rig();
+        let id = r.ask("web", "api");
+        let inbox: local::Inbox = local::call(
+            &r.socket,
+            &Request::Inbox {
+                agent: "api".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(inbox.incoming[0].msg.id, id);
+        // As the owner, for what acts as no agent.
+        let _: serde_json::Value =
+            local::call(&r.socket, &Request::AgentAdd { name: "web".into() }).unwrap();
+        // Without the secret, it signs nothing, and is refused.
+        fs::remove_file(auth::secret_path(&r.dir)).unwrap();
+        let e = local::call::<local::Inbox>(
+            &r.socket,
+            &Request::Inbox {
+                agent: "api".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("sent no token"), "{e:#}");
+    }
 }

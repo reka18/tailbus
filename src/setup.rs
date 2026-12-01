@@ -793,6 +793,7 @@ pub fn service_install(paths: &Paths, now: bool) -> Result<()> {
                 if manager == Manager::Systemd {
                     linger_hint();
                 }
+                restart_older_bridges(paths, &[]);
                 return Ok(());
             }
             Err(e) if Instant::now() >= until => {
@@ -879,6 +880,34 @@ pub fn bridge_install(paths: &Paths, agent: &str, now: bool) -> Result<()> {
     bail!(
         "{job} started the {agent} bridge, but it isn't up. Is the {APP_NAME} daemon running? See {shown}"
     )
+}
+
+/// Restarts each running bridge that's an older tailbus than this one,
+/// but those in `done`, so it runs this binary: the daemon refuses an
+/// older bridge, which can't say which agent it is. Says what it did, and
+/// returns whether there was any.
+pub fn restart_older_bridges(paths: &Paths, done: &[String]) -> bool {
+    let agents: Vec<String> = crate::config::Config::load(&paths.config)
+        .map(|c| c.bridges.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut any = false;
+    for agent in agents {
+        if done.contains(&agent) || !bridge::runs_older(paths, &agent) {
+            continue;
+        }
+        any = true;
+        if bridge_job(paths, &agent).is_none() {
+            println!(
+                "The {agent} bridge runs an older {APP_NAME} and isn't a service here: restart it."
+            );
+            continue;
+        }
+        println!("The {agent} bridge runs an older {APP_NAME}: restarting it.");
+        if let Err(e) = bridge_install(paths, &agent, false) {
+            println!("Couldn't restart the {agent} bridge: {e:#}");
+        }
+    }
+    any
 }
 
 pub fn bridge_uninstall(paths: &Paths, agent: &str) -> Result<()> {

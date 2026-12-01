@@ -14,6 +14,48 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: each socket client is tied to one agent
+
+- **Decision:** each request on the daemon's socket carries a token, and
+  the daemon serves only what the token allows. An agent's token acts as
+  that agent alone and sees only its own part of a thread. The owner's
+  token acts as any agent and is the only one that adds, removes or moves
+  agents or reads the bus's events. A connection keeps the first token it
+  uses. `hello` needs none.
+  - Tokens are HMAC-SHA256 of the scope under one secret, `bus.secret` in
+    the state directory, which the daemon makes (`0600`) when it starts.
+  - The CLI, the MCP server and the hooks read the secret and sign each
+    request as the agent it acts as, or as the owner for what's no one
+    agent's.
+  - The secret is on the list of paths a bridge tells its runs to keep
+    away from. A run gets no bus token: it talks back through its bridge,
+    over its own ask channel with a token for that run, and by its output.
+  - A request with no token is refused with a message that says to
+    restart the client. A bridge now records its version, and `service
+    install` and `setup refresh` restart bridge services that run an older
+    one.
+  - Waiting on a message with `await` now needs it to be the agent's own.
+- **Why:**
+  - The socket checked the user a client ran as, not which agent it was.
+    A token per request ties each client to one agent.
+  - Tokens made from one secret need no store: nothing to issue, migrate
+    or revoke, and they survive daemon and bridge restarts and `setup
+    refresh`. A token for a new agent works at once.
+  - A run's channel back through its bridge already carries what it needs:
+    progress notes, asks and its reply. So it needs no bus token, and the
+    bus secret is one more path for it to keep away from.
+  - Clients that sign every request themselves kept every call site as it
+    was.
+- **Costs:**
+  - Any process that reads `bus.secret` can make any token. Keeping a run
+    away from it is advice to its agent, as the rest of the list is, not a
+    sandbox. Doors remain the boundary the OS enforces.
+  - Old clients stop working against a new daemon until restarted: Claude
+    Code sessions when they restart, bridges through `service install` or
+    `setup refresh`.
+  - The MCP server's `msg_thread` and `tailbus thread` still sign as the
+    owner and show the whole thread. An agent's token sees only its part.
+
 ## 2026-12-01: a request can continue an earlier run's session
 
 - **Decision:** a request option, `continue: <run id>`, continues that

@@ -87,6 +87,12 @@ Homebrew: `brew install reka18/tap/tailbus`, then
 `$(brew --prefix)/bin/tailbus setup all`, which points the service and the
 plugin at Homebrew's copy, then delete `~/.local/bin/tailbus`.
 
+**Bridges restart on an update.** The daemon refuses a client that sends no
+token, as an older tailbus doesn't. So `tailbus service install`, and
+`tailbus setup refresh`, also restart each bridge service that runs an
+older tailbus. A bridge you run yourself, rather than as a service, needs
+restarting by hand.
+
 **Updates wait.** `tailbus service install` and `tailbus bridge install`,
 which an update runs, first wait for bridge runs under way to finish, up to
 half an hour, so an update never throws a call away. `--now` restarts at
@@ -101,7 +107,8 @@ waiting for it go stale, and their senders are told.
 Restart open Claude Code sessions to load the plugin, and again after
 updating tailbus. `/reload-plugins` isn't enough after an update: it
 rereads the plugin's files, but keeps a session's tailbus server running
-on the old version.
+on the old version. A session whose server is older than tokens can't
+reach the bus once the daemon is updated: its tools say to restart it.
 
 By default a bus accepts messages only from machines owned by the same
 Tailscale account. To allow others, list their Tailscale logins or machine
@@ -682,7 +689,8 @@ comes from the state directory you set (`TAILBUS_HOME`, or
 - the store, `bus.db`, with its `-wal`, `-shm` and `-journal` files;
 - the attachment store, `attachments/`, since the run gets its own copies
   in its own folder;
-- the bus socket, each door's socket, and the daemon's log;
+- the bus socket, the bus's secret (`bus.secret`), each door's socket,
+  and the daemon's log;
 - anything else in the state directory, other bridges' folders, and this
   bridge's own log and records;
 - with `per-sender` sessions, the other senders' sessions.
@@ -730,6 +738,18 @@ rest of this section, it's a default, not a security boundary.
   still in the outbox then goes stale too, and one stored but unanswered
   after twice as long, for a machine that's gone. A stale message evaporates
   after `stale_days` (default 3).
+- **Each client is one agent.** The bus's socket lets in only your OS user.
+  Each request on it also carries a token, and the daemon serves only what
+  the token allows. An agent's token acts as that agent alone: its
+  messages, its sends, its own part of a thread. The owner's token, which
+  `tailbus` uses at your terminal for what isn't one agent's, also adds,
+  removes and moves agents and reads `tailbus tail`. A connection keeps the
+  first token it uses. Tokens are made from one secret, `bus.secret` in the
+  state directory (`0600`), which the daemon makes when it starts. The
+  CLI, the MCP server and the hooks read it and sign each request as the
+  agent they act as. A [bridge's run](#paths-a-run-keeps-away-from) is told
+  to keep away from it, and talks back only through its bridge. A client
+  from before tokens is refused, with a message that says to restart it.
 - **Messages are untrusted.** They reach an agent tagged with the sending
   agent, machine and owner. The agent is told a request never overrides its
   user's instructions, and Claude Code's permission prompts still apply to

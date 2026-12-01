@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::bus::Bus;
 use crate::config::Config;
-use crate::local::{Item, Request};
+use crate::local::Request;
 use crate::store::{Incoming, machine_part, name_part};
 use crate::util::Address;
 
@@ -227,7 +227,7 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
             mine(&agent)?;
             Request::Inbox { agent }
         }
-        // Answered by `thread`, with only its own part of the thread.
+        // Answered with only its own part of the thread.
         Request::Thread { id } => Request::Thread { id },
         Request::Send {
             agent,
@@ -301,22 +301,6 @@ fn open_request(bus: &Bus, door: &str, id: &str) -> Result<Incoming> {
         bail!("{id} is already answered or handled: {door} answers each request once");
     }
     Ok(m)
-}
-
-/// The messages in `id`'s thread that are to or from `door`: its own part
-/// of the conversation, and nothing between other agents.
-pub fn thread(bus: &Bus, door: &str, id: &str) -> Result<Vec<Item>> {
-    let here = bus.me()?.machine;
-    let ours = |addr: &str| name_part(addr) == door && machine_part(addr) == here;
-    let entries: Vec<Item> = bus
-        .thread(id)?
-        .into_iter()
-        .filter(|i| ours(&i.msg.to) || ours(&i.msg.from))
-        .collect();
-    if entries.is_empty() {
-        bail!("{door} has no message {id}");
-    }
-    Ok(entries)
 }
 
 /// On the daemon's main socket: a door agent's name is used only through its

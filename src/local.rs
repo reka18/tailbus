@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::Secret;
 use crate::config::APP_NAME;
 use crate::proto::{AgentList, Message};
 use crate::store::{Incoming, Outgoing};
@@ -181,6 +182,39 @@ pub enum Request {
     Tail {
         after: u64,
     },
+}
+
+impl Request {
+    /// The agent a request acts as, or reads the messages of. None for
+    /// what's no one agent's.
+    pub fn agent(&self) -> Option<&str> {
+        match self {
+            Request::Hold { agent, .. }
+            | Request::Send { agent, .. }
+            | Request::Call { agent, .. }
+            | Request::Await { agent, .. }
+            | Request::Cancel { agent, .. }
+            | Request::Recv { agent, .. }
+            | Request::Wait { agent, .. }
+            | Request::Turn { agent, .. }
+            | Request::Permission { agent, .. }
+            | Request::ToolDone { agent, .. }
+            | Request::Subagent { agent, .. }
+            | Request::Progress { agent, .. }
+            | Request::Ack { agent, .. }
+            | Request::Inbox { agent } => Some(agent),
+            Request::Hello
+            | Request::Confirm
+            | Request::Thread { .. }
+            | Request::AgentAdd { .. }
+            | Request::AgentRemove { .. }
+            | Request::AgentMove { .. }
+            | Request::Agents
+            | Request::Peers
+            | Request::Status
+            | Request::Tail { .. } => None,
+        }
+    }
 }
 
 /// What moving an agent did: how many messages were waiting, and what in
@@ -432,10 +466,13 @@ impl From<Outgoing> for Item {
     }
 }
 
-/// A connection to the daemon.
+/// A connection to the daemon. Each request goes signed as the agent it
+/// acts as, or as the owner, with the bus's secret from beside the socket.
+/// Without the secret it goes unsigned, which only an older daemon takes.
 pub struct Client {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
+    secret: Option<Secret>,
 }
 
 impl Client {
@@ -450,6 +487,10 @@ impl Client {
         Ok(Client {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
+            secret: socket
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .and_then(Secret::read),
         })
     }
 
@@ -460,7 +501,16 @@ impl Client {
     }
 
     pub fn send(&mut self, req: &Request) -> Result<()> {
-        let mut line = serde_json::to_string(req)?;
+        let mut value = serde_json::to_value(req)?;
+        let token = self
+            .secret
+            .as_ref()
+            .zip(crate::auth::scope_for(req))
+            .map(|(secret, scope)| secret.token(&scope));
+        if let (Some(token), Some(fields)) = (token, value.as_object_mut()) {
+            fields.insert("token".into(), token.into());
+        }
+        let mut line = serde_json::to_string(&value)?;
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
