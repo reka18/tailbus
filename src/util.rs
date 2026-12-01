@@ -344,6 +344,35 @@ pub fn packed_file(archive: &Path, member: &str) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Unpacks the folder `member` of an archive `pack` made, by its path in
+/// the archive, to `to`, which mustn't exist yet.
+pub fn unpack_folder(archive: &Path, member: &str, to: &Path) -> Result<()> {
+    let Some(parent) = to.parent() else {
+        bail!("nowhere to unpack {member} to");
+    };
+    let scratch = parent.join(format!(".unpack-{}", &new_id()[20..]));
+    fs::create_dir_all(&scratch)?;
+    let out = Command::new(system_tool("tar"))
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(&scratch)
+        .arg(member)
+        .stdin(Stdio::null())
+        .output()?;
+    let moved = if out.status.success() {
+        fs::rename(scratch.join(member), to).map_err(anyhow::Error::from)
+    } else {
+        Err(anyhow::anyhow!(
+            "{} has no {member}: {}",
+            archive.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    };
+    let _ = fs::remove_dir_all(&scratch);
+    moved
+}
+
 /// What an archive `pack` made holds: each path in it.
 #[cfg(test)]
 pub fn packed_names(archive: &Path) -> Result<Vec<String>> {

@@ -15,6 +15,9 @@ args = ["run", "--output", "final", "-m", "{MODEL}", "--usage-log", "{SESSION_DI
 # larger one is left to the message, which still says where it is.
 attachment_args = ["-f", "{ATTACHMENT}"]
 attachment_max_bytes = 20971520
+# A request with `continue: <run id>` continues that run's Telchar session,
+# named in its usage log, in a copy of its session database.
+resume_args = ["--session", "{SESSION_ID}"]
 # 4 hours: a cap no run should reach. A run ends when it's done.
 timeout_secs = 14400
 max_concurrent = 3

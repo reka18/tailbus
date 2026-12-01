@@ -77,6 +77,10 @@ enum Cmd {
         /// Think this hard, such as `high`, if the agent's config allows it.
         #[arg(long, value_name = "LEVEL")]
         effort: Option<String>,
+        /// Continue an earlier run of yours, by its ID: its agent's session,
+        /// in the same working directory, with this message next.
+        #[arg(long = "continue", value_name = "RUN_ID")]
+        continue_run: Option<String>,
         /// A file to attach. Can be given more than once.
         #[arg(long, value_name = "FILE")]
         attach: Vec<PathBuf>,
@@ -387,6 +391,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             workdir,
             model,
             effort,
+            continue_run,
             attach,
             timeout,
             no_cancel,
@@ -404,6 +409,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     model,
                     effort,
                     log: None,
+                    continue_run,
                     ..RunOptions::default()
                 },
                 attach,

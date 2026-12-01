@@ -30,6 +30,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `attachments` | `"path"`, the default, tells the agent where each attachment is. `"inline"` puts each one's text in its message, for an agent that can read only its working directory, since attachments are kept outside it. |
 | `options.no_tools_args` | The arguments that run the agent with no tools at all, in place of `tools_args`, when a request asks for none. pi's are `--no-tools --no-mcp`, and Claude Code's `--tools ""`. Left out, a request for no tools is refused. |
 | `relay_asks`, `ask_timeout_secs` | `relay_asks = true` serves each run an ask channel (`CODESMITH_ASK`), which passes its permission prompts, questions and progress notes to whoever sent the request, and `ask_timeout_secs` (default 600, never past the run's timeout) is how long an ask waits. See the README, "When a run needs to ask". |
+| `resume_args` | Added after `args`, in place of `continue_args`, when a request continues an earlier run (`continue: <run id>`), with `{SESSION_ID}` that run's session. Needs `usage.session`. See the README, "Continuing a run". |
 | `attachment_args`, `attachment_max_bytes` | Arguments added once for each attachment, with `{ATTACHMENT}` its path, and the largest attachment passed that way. A larger one is left to the message. |
 | `log_retention_days` | How long each run's archive is kept. Default 30. See [What's kept](#whats-kept). |
 
@@ -40,6 +41,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `{RUN_DIR}`, `{MESSAGE_FILE}` | A directory for this run alone, and the file holding the message. |
 | `{MODEL}`, `{TOOLS}`, `{EFFORT}` | What the request asked for, where `options` allows it. |
 | `{DENY_PATH}` | One of the tailbus paths the run should keep away from. The argument is repeated once for each. |
+| `{SESSION_ID}` | In `resume_args` only: the session of the run a request continues. |
 | `{ATTACHMENT}` | In `attachment_args` only: one attachment's path, in the run's copies. |
 
 Each run also gets `TAILBUS_DENY_PATHS`: the same paths, one per line. They
@@ -108,6 +110,14 @@ pair a file (`attachment_args`). Telchar puts a text file's text in the
 prompt and attaches an image or PDF. It refuses a file over 20 MiB, so
 `attachment_max_bytes` leaves a larger one to the message, which names its
 path as for any agent.
+
+A request with `continue: <run id>` continues an earlier Telchar run of
+the same sender's: `--session <its session id>`, in its working directory,
+with its session database (`TELCHAR_DB`). A fresh run's session folder,
+database included, is restored from its archive into the new run's, so
+the earlier one stays as it was. A `per-sender` run's database is still
+the sender's, so the new run uses it, and gets `--session` in place of
+`continue_args`: it continues the session named, not the latest.
 
 `kind = "codesmith"` still works for one release. It gets Telchar's
 defaults, so point `command` at the `telchar` program. It also sets

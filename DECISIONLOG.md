@@ -14,6 +14,36 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: a request can continue an earlier run's session
+
+- **Decision:** a request option, `continue: <run id>`, continues that
+  run's agent session. The bridge reads the run's record (its sender, its
+  `session_id`, its working directory and session mode, and now its
+  session folder), runs the agent in the same directory and mode, and adds
+  `resume_args` with `{SESSION_ID}` in place of `continue_args`. A fresh
+  run's session folder is restored from its archive, or its folder if not
+  packed yet, into the new run's. A `per-sender` run's is still the
+  sender's folder, so nothing is restored. Telchar's defaults are
+  `["--session", "{SESSION_ID}"]`. `tailbus call --continue <run id>` and
+  `msg_send`'s `options.continue` send it.
+- **Why:**
+  - An option, rather than replying to the run's reply: a reply to a reply
+    is a response, which a bridge doesn't run, and an option is checked
+    and refused like any other, with a reason.
+  - Only the run's sender can continue it, as only it can cancel it, and
+    the owner check comes first as always. A run holds what its sender
+    asked and what the agent read for it, so another sender shouldn't
+    pick it up.
+  - The same directory and mode, since the session's files and history
+    refer to them. A request that asks for others is refused, not moved.
+  - Restoring a copy keeps every run's archive as it finished, so a run can
+    be continued more than once, and each continuation is a run of its own
+    that can be continued in turn.
+- **Costs:** a run can be continued only until `log_retention_days` clears
+  its archive. Reading its record means opening its archive when the
+  request arrives. A run from before this change didn't record its session
+  folder, so a fresh one can't be continued.
+
 ## 2026-12-01: attachments can go on the command line, one group a file
 
 - **Decision:** a bridge's `attachment_args` are added after `args` once

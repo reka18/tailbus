@@ -364,6 +364,7 @@ before 1.0.0, still works for one release and gets the same defaults.
 | `model` | What `{MODEL}` means when a request doesn't name one. |
 | `stderr_tail_bytes` | The most stderr a result carries. Default 4096. |
 | `attachment_args` | Added after `args` once for each of a request's attachments, with `{ATTACHMENT}` its path, such as `["-f", "{ATTACHMENT}"]`. |
+| `resume_args` | Added after `args`, in place of `continue_args`, when a request continues an earlier run, with `{SESSION_ID}` that run's session, such as `["--session", "{SESSION_ID}"]`. Needs `usage.session`. Left out, a request can't continue a run. See [Continuing a run](#continuing-a-run). |
 | `attachment_max_bytes` | The largest attachment `attachment_args` passes. A larger one is left to the message, which still says where it is. |
 | `log_retention_days` | Days to keep each run's archive. Default 30. |
 | `options` | What a request may ask for, as a table. Left out, it may ask for nothing. See [Per-request options](#per-request-options). |
@@ -378,6 +379,7 @@ before 1.0.0, still works for one release and gets the same defaults.
 | `{SESSION_DIR}` | `args`, `message` | The run's session directory. Pass this to the agent: it's what keeps sessions apart. |
 | `{RUN_DIR}`, `{MESSAGE_FILE}` | `args`, `message` | A directory for this run alone, and the path of the file holding the message. |
 | `{ATTACHMENTS_DIR}` | `args`, `message` | Where the run's copies of the request's attachments are. |
+| `{SESSION_ID}` | `resume_args` | The session of the run a request continues. |
 | `{ATTACHMENT}` | `attachment_args` | One attachment's path, in the run's copies: the arguments are repeated for each. |
 | `{MODEL}` | `args` | The request's model, or `model`. |
 | `{TOOLS}` | `options.tools_args` | The tools a request named, joined with commas. |
@@ -479,6 +481,7 @@ models = ["some/other-model"]
 | `workdir` | `options.workdirs`, and `working_directory` | A directory to run in. |
 | `model` | `options.models`, and `model` | Needs `{MODEL}` in `args`. |
 | `effort` | `options.efforts`, with `{EFFORT}` in `options.effort_args` | How hard it thinks, such as `high`. The arguments are added only when a request names one. |
+| `continue` | `resume_args` | An earlier run of the sender's to continue, by its ID. See [Continuing a run](#continuing-a-run). |
 | `log` | Always | `true` also copies a Claude Code run's transcripts into its archive. Every run is kept either way, so `false` asks for nothing less. |
 
 Be careful what `tools` promises. Telchar's `--tools` offers only the
@@ -498,6 +501,31 @@ well loses its stderr. Each run's full stdout and stderr, its options, its
 result and its session are kept in
 `~/.local/state/tailbus/bridge/<agent>/runs/<time>-<run id>.tar.gz`, with
 secrets out of the output, until `log_retention_days` passes.
+
+### Continuing a run
+
+A request can carry on where an earlier run left off: `continue` names that
+run's ID (`tailbus call --continue <run id>`, or `options.continue` in
+`msg_send`). The bridge runs its agent again with that run's session and
+the new message as the prompt, as a new run with a budget of its own. Its
+reply is an ordinary reply, with an ID of its own, which a later request
+can continue in turn.
+
+- **What it needs.** The bridge's `resume_args`, and the earlier run's
+  `session_id`, which its `usage.session` read. The `telchar` kind has
+  both: it adds `--session <id>`.
+- **Who.** Only the earlier run's sender can continue it, as only it can
+  cancel it. The bridge's owner check comes first, as for any request.
+- **Where.** In the earlier run's working directory and session mode. A
+  request that names another `workdir`, or any `session`, is refused. Its
+  other options, such as `model` or `tools`, are its own.
+- **A fresh run's session** is restored from its archive into the new
+  run's session folder, so the earlier run's own copy stays as it was. Once
+  `log_retention_days` has cleared its archive, it can't be continued.
+- **A `per-sender` run's session** is still the sender's folder, which
+  holds every conversation with that sender. The new run goes in its turn
+  with the sender's other runs, and gets `resume_args` in place of
+  `continue_args`, so it continues the session named, not the latest.
 
 ### When a run needs to ask
 
