@@ -77,6 +77,10 @@ enum Cmd {
         /// Think this hard, such as `high`, if the agent's config allows it.
         #[arg(long, value_name = "LEVEL")]
         effort: Option<String>,
+        /// Continue an earlier run of yours, by its ID: its agent's session,
+        /// in the same working directory, with this message next.
+        #[arg(long = "continue", value_name = "RUN_ID")]
+        continue_run: Option<String>,
         /// A file to attach. Can be given more than once.
         #[arg(long, value_name = "FILE")]
         attach: Vec<PathBuf>,
@@ -234,6 +238,8 @@ enum BridgeCmd {
     Uninstall { agent: String },
     /// Show how the bridges in the config are doing.
     Status { agent: Option<String> },
+    /// List the kinds a bridge's table can name, one a line.
+    Kinds,
     /// Show what's kept of a run: its record, or its output.
     Log {
         agent: String,
@@ -302,6 +308,14 @@ fn agent_name(explicit: Option<String>) -> Result<String> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
+    // Needs nothing set up, so a program setting up a bridge can always ask.
+    if let Cmd::Bridge {
+        command: BridgeCmd::Kinds,
+    } = cli.command
+    {
+        bridge::print_kinds();
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = Paths::find()?;
     paths.check_socket()?;
     let socket = paths.socket();
@@ -353,6 +367,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             BridgeCmd::Install { agent, now } => setup::bridge_install(&paths, &agent, now)?,
             BridgeCmd::Uninstall { agent } => setup::bridge_uninstall(&paths, &agent)?,
             BridgeCmd::Status { agent } => bridge::status(&paths, agent.as_deref())?,
+            BridgeCmd::Kinds => bridge::print_kinds(),
             BridgeCmd::Log {
                 agent,
                 run_id,
@@ -376,6 +391,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             workdir,
             model,
             effort,
+            continue_run,
             attach,
             timeout,
             no_cancel,
@@ -393,6 +409,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     model,
                     effort,
                     log: None,
+                    continue_run,
                     ..RunOptions::default()
                 },
                 attach,

@@ -831,7 +831,8 @@ fn tools() -> Value {
                             "timeout": {"type": "integer", "description": "Seconds, up to the agent's configured maximum"},
                             "workdir": {"type": "string", "description": "From the agent's allow-list"},
                             "model": {"type": "string", "description": "From the agent's allow-list"},
-                            "effort": {"type": "string", "description": "How hard it thinks, from the agent's allow-list"}
+                            "effort": {"type": "string", "description": "How hard it thinks, from the agent's allow-list"},
+                            "continue": {"type": "string", "description": "The run ID of an earlier request of yours to this agent: continues its session, in the same working directory, with this message next. Leave out session."}
                         },
                         "additionalProperties": false
                     },

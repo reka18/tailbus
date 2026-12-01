@@ -168,6 +168,8 @@ fn show(item: &Item, args: &Args) -> Result<u8> {
             "stderr_tail": result.and_then(|r| r.stderr_tail.as_deref()),
             "applied": result.and_then(|r| r.applied.as_ref()),
             "usage": result.and_then(|r| r.usage.as_ref()),
+            "session_id": result.and_then(|r| r.session_id.as_deref()),
+            "warnings": result.map_or(&[][..], |r| &r.warnings),
             "body": msg.body,
             "attachments": msg.attachments(),
         });
@@ -186,6 +188,9 @@ fn show(item: &Item, args: &Args) -> Result<u8> {
     if let Some(tail) = result.and_then(|r| r.stderr_tail.as_ref()) {
         eprintln!("{tail}");
     }
+    for warning in result.map_or(&[][..], |r| &r.warnings) {
+        eprintln!("{APP_NAME}: the agent warned: {warning}");
+    }
     for a in msg.attachments().iter().filter(|a| Some(&a.sha256) != full) {
         eprintln!(
             "{APP_NAME}: attached {} at {}",
@@ -201,6 +206,9 @@ fn show(item: &Item, args: &Args) -> Result<u8> {
             r.duration_ms,
             serde_json::to_string(&r.applied)?
         );
+        if let Some(id) = &r.session_id {
+            eprintln!("{APP_NAME}: its agent's session is {id}");
+        }
         if let Some(u) = &r.usage {
             let usd = u
                 .usd

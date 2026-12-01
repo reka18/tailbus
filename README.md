@@ -22,7 +22,7 @@ itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
 agents answering each other forever, permission alerts on your Macs,
 [`/pipe`](#pipe), which hands a whole task to an agent on another machine
 and gets back a reviewed result, [bridges](#headless-agents), which answer
-messages with a headless agent such as CodeSmith, pi or omp, and doors, which let an
+messages with a headless agent such as Telchar, pi or omp, and doors, which let an
 agent in another OS account take part. The Claude Code plugin also carries
 the `acr`, `review` and `review-score` skills, which a session runs itself.
 
@@ -323,27 +323,29 @@ installs `~/.claude/skills/pipe`, so `/pipe` works as typed.
 ## Headless agents
 
 `tailbus bridge` answers an agent's messages by running a headless CLI
-agent, such as [CodeSmith](https://github.com/reka18/codesmith), once per message. What it prints is the reply. Describe
+agent, such as [Telchar](https://github.com/reka18/telchar-code), once per message. What it prints is the reply. Describe
 the agent in `~/.config/tailbus/config.toml`, in a table named for its bus
 agent:
 
 ```toml
-[bridges.codesmith]
+[bridges.telchar]
 owner = "you@example.com"
-command = "/opt/homebrew/bin/codesmith"
+command = "/opt/homebrew/bin/telchar"
 args = ["run", "--output", "final", "-m", "some/model", "--no-tools"]
 working_directory = "/Users/you/agent-home/workspace"
 home = "/Users/you/agent-home/home"
 path = "/opt/homebrew/bin:/usr/bin:/bin"
-env = { CODESMITH_DB = "{SESSION_DIR}/codesmith.db" }
+env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
 ```
 
-`--output final` makes the reply only the run's final answer (CodeSmith
-0.7.0 and later), and `CODESMITH_DB` gives each run its own session
-database. The model's provider and key go in CodeSmith's config in `home`.
-For CodeSmith, Claude Code, omp and pi, `kind = "codesmith"` (or `"claude"`,
-`"omp"`, `"pi"`) gives tailbus's defaults for that agent, so the table says
-only what's this machine's; see [docs/bridges.md](docs/bridges.md).
+`--output final` makes the reply only the run's final answer, and
+`TELCHAR_DB` gives each run its own session database. The model's provider
+and key go in Telchar's config in `home`. For Telchar, Claude Code, omp and
+pi, `kind = "telchar"` (or `"claude"`, `"omp"`, `"pi"`) gives tailbus's
+defaults for that agent, so the table says only what's this machine's; see
+[docs/bridges.md](docs/bridges.md). `kind = "codesmith"`, Telchar's name
+before 1.0.0, still works for one release and gets the same defaults.
+`tailbus bridge kinds` lists the kinds, one a line.
 
 | Setting | Means |
 | --- | --- |
@@ -361,7 +363,10 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 | `shutdown_grace_secs` | How long a stop gives runs already going. Default 10. |
 | `model` | What `{MODEL}` means when a request doesn't name one. |
 | `stderr_tail_bytes` | The most stderr a result carries. Default 4096. |
-| `log_retention_days` | Days to keep each run's log. Default 14. |
+| `attachment_args` | Added after `args` once for each of a request's attachments, with `{ATTACHMENT}` its path, such as `["-f", "{ATTACHMENT}"]`. |
+| `resume_args` | Added after `args`, in place of `continue_args`, when a request continues an earlier run, with `{SESSION_ID}` that run's session, such as `["--session", "{SESSION_ID}"]`. Needs `usage.session`. Left out, a request can't continue a run. See [Continuing a run](#continuing-a-run). |
+| `attachment_max_bytes` | The largest attachment `attachment_args` passes. A larger one is left to the message, which still says where it is. |
+| `log_retention_days` | Days to keep each run's archive. Default 30. |
 | `options` | What a request may ask for, as a table. Left out, it may ask for nothing. See [Per-request options](#per-request-options). |
 | `env` | More environment variables, as a table. A value can name the run's places, such as `{SESSION_DIR}` or `{RUN_DIR}`, but never the message. |
 | `secrets` | Environment variables read from files, as a table, such as `GH_TOKEN = "/path/to/token"`. Each file must be yours, readable only by you (`chmod 600`). They're read for each run, so a new token needs no restart. |
@@ -374,6 +379,8 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 | `{SESSION_DIR}` | `args`, `message` | The run's session directory. Pass this to the agent: it's what keeps sessions apart. |
 | `{RUN_DIR}`, `{MESSAGE_FILE}` | `args`, `message` | A directory for this run alone, and the path of the file holding the message. |
 | `{ATTACHMENTS_DIR}` | `args`, `message` | Where the run's copies of the request's attachments are. |
+| `{SESSION_ID}` | `resume_args` | The session of the run a request continues. |
+| `{ATTACHMENT}` | `attachment_args` | One attachment's path, in the run's copies: the arguments are repeated for each. |
 | `{MODEL}` | `args` | The request's model, or `model`. |
 | `{TOOLS}` | `options.tools_args` | The tools a request named, joined with commas. |
 | `{EFFORT}` | `options.effort_args` | The effort a request named. |
@@ -387,6 +394,7 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 | `tailbus bridge install <agent>` | Start it now and at every login (macOS, launchd), replacing a running one. |
 | `tailbus bridge uninstall <agent>` | Stop it and stop starting it at login. |
 | `tailbus bridge status [agent]` | Show whether it's up, what's running, and its last failure. |
+| `tailbus bridge kinds` | List the kinds a table can name, one a line. |
 | `tailbus bridge log <agent> <run id>` | Show what's kept of a run. `--stdout` and `--stderr` print its output. |
 
 Its log is `~/.local/state/tailbus/bridge/<agent>/bridge.log`. Run `bridge
@@ -414,8 +422,10 @@ Stderr also loses anything that looks like a credential: common token formats,
 `Bearer` values, private keys, and values of words like `token=`. That's a net
 for what the bridge wasn't told about, and it can't catch everything.
 
-**Sessions.** A fresh session gets a new session directory and `TMPDIR`, and
-both are deleted after the run. Runs still share `home` and
+**Sessions.** A fresh session gets a new session directory and `TMPDIR`.
+Neither is deleted after the run: both are kept, packed with the rest of
+the run into `runs/<time>-<run id>.tar.gz`, until `log_retention_days`
+passes (see [docs/bridges.md](docs/bridges.md#whats-kept)). Runs still share `home` and
 `working_directory`, so **a file a run leaves in either can reach later runs**.
 A sender's `per-sender` runs go one at a time, whatever `max_concurrent`
 says, because omp forks a conversation that two runs continue at once. Other
@@ -446,13 +456,13 @@ options runs just as the table says, and the owner check comes before any
 option is read.
 
 ```toml
-[bridges.codesmith]
+[bridges.telchar]
 model = "some/default-model"
 args = ["run", "--output", "final", "-m", "{MODEL}", "--usage-log", "{SESSION_DIR}/usage.jsonl"]
 continue_args = ["--continue"]
-env = { CODESMITH_DB = "{SESSION_DIR}/codesmith.db" }
+env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
 
-[bridges.codesmith.options]
+[bridges.telchar.options]
 tools = ["read", "grep", "glob"]
 tools_args = ["--tools", "{TOOLS}"]
 efforts = ["low", "medium", "high"]
@@ -471,9 +481,10 @@ models = ["some/other-model"]
 | `workdir` | `options.workdirs`, and `working_directory` | A directory to run in. |
 | `model` | `options.models`, and `model` | Needs `{MODEL}` in `args`. |
 | `effort` | `options.efforts`, with `{EFFORT}` in `options.effort_args` | How hard it thinks, such as `high`. The arguments are added only when a request names one. |
-| `log` | Always | `false` keeps no log of the run once it's answered, for a caller that keeps its own record. |
+| `continue` | `resume_args` | An earlier run of the sender's to continue, by its ID. See [Continuing a run](#continuing-a-run). |
+| `log` | Always | `true` also copies a Claude Code run's transcripts into its archive. Every run is kept either way, so `false` asks for nothing less. |
 
-Be careful what `tools` promises. CodeSmith's `--tools` offers only the
+Be careful what `tools` promises. Telchar's `--tools` offers only the
 tools it names and denies every other one, MCP tools included. A flag such
 as omp's `--tools` doesn't limit MCP tools, so naming connectors in
 `options.tools` means the agent has to enforce the list too. For omp that's
@@ -483,9 +494,38 @@ enforced.
 Every reply from a bridge carries its result beside the text: `status` (`ok`,
 `failed`, `timeout`, `refused` or `cancelled`), `exit_code`, `duration_ms`,
 `run_id`, what `applied`, and on a failure `stderr_tail`. A run's ID is its
-request's message ID, so a sender knows it from the start. Each run's full
-stdout and stderr, its options and its result are kept in
-`~/.local/state/tailbus/bridge/<agent>/log/<run id>/`, with secrets out.
+request's message ID, so a sender knows it from the start. A bridge whose
+`usage` says where also gives `session_id`, its agent's own session's ID,
+and `warnings`, what the agent recorded as warnings, since a run that went
+well loses its stderr. Each run's full stdout and stderr, its options, its
+result and its session are kept in
+`~/.local/state/tailbus/bridge/<agent>/runs/<time>-<run id>.tar.gz`, with
+secrets out of the output, until `log_retention_days` passes.
+
+### Continuing a run
+
+A request can carry on where an earlier run left off: `continue` names that
+run's ID (`tailbus call --continue <run id>`, or `options.continue` in
+`msg_send`). The bridge runs its agent again with that run's session and
+the new message as the prompt, as a new run with a budget of its own. Its
+reply is an ordinary reply, with an ID of its own, which a later request
+can continue in turn.
+
+- **What it needs.** The bridge's `resume_args`, and the earlier run's
+  `session_id`, which its `usage.session` read. The `telchar` kind has
+  both: it adds `--session <id>`.
+- **Who.** Only the earlier run's sender can continue it, as only it can
+  cancel it. The bridge's owner check comes first, as for any request.
+- **Where.** In the earlier run's working directory and session mode. A
+  request that names another `workdir`, or any `session`, is refused. Its
+  other options, such as `model` or `tools`, are its own.
+- **A fresh run's session** is restored from its archive into the new
+  run's session folder, so the earlier run's own copy stays as it was. Once
+  `log_retention_days` has cleared its archive, it can't be continued.
+- **A `per-sender` run's session** is still the sender's folder, which
+  holds every conversation with that sender. The new run goes in its turn
+  with the sender's other runs, and gets `resume_args` in place of
+  `continue_args`, so it continues the session named, not the latest.
 
 ### When a run needs to ask
 
@@ -525,10 +565,10 @@ isn't released yet.
 An agent that writes a line of JSON to its session for each model call can
 say what a run really used. Tell its bridge where the numbers are, and every
 result gets a `usage`: the calls, input, output, cache reads and writes, and
-what the agent says it cost. For CodeSmith's `--usage-log`:
+what the agent says it cost. For Telchar's `--usage-log`:
 
 ```toml
-[bridges.codesmith.usage]
+[bridges.telchar.usage]
 files = "**/usage.jsonl"        # under {SESSION_DIR}, which args or env must use
 when = { type = "step" }        # one line per model step
 input = "input"                 # input not read from a cache
@@ -538,6 +578,8 @@ cache_write = "cache_write"
 reasoning = "reasoning"
 usd = "usd"                     # billed cost; "usd_estimated" for an estimate
 model = "model"
+session = "session"             # in any line: the session's ID, for session_id
+warnings = { when = { type = "warning" }, text = "message" }
 ```
 
 Paths into a line are dotted. A line counts when everything in `when`
@@ -546,7 +588,12 @@ Code does, needs `dedupe`, a path that names the call: the last line with each
 name counts. A session kept between runs counts only the lines a run adds. A run
 that fails or times out still reports what it spent. The bridge never follows
 a link out of the session. It's the agent's own word, so it's for costs,
-never for what's allowed. `tailbus call --verbose` prints it, `--json`
+never for what's allowed. `session` names where any line gives the
+agent's session's ID, and the last one the run wrote is the result's
+`session_id`. `warnings` says which lines are warnings, and where each one's
+text is: a warning with no text there is carried as its whole line. Up to 20
+go in the result's `warnings`, with secrets out, and `tailbus call` prints
+them to stderr. `tailbus call --verbose` prints the usage, `--json`
 includes it, and a session sees it in the reply's tag.
 
 ### Calling an agent from a script
@@ -556,7 +603,7 @@ prints any stderr tail to stderr, and exits by status. Scripts can run as many
 as they like at once: each gets the reply to its own request.
 
 ```sh
-tailbus call codesmith@server "Review this" --attach change.diff \
+tailbus call telchar@server "Review this" --attach change.diff \
   --tools read,grep --model some/other-model --run-timeout 900
 ```
 

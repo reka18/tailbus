@@ -16,7 +16,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 
 | Setting | Means |
 | --- | --- |
-| `kind` | `"claude"`, `"codesmith"`, `"omp"` or `"pi"`: an agent tailbus ships defaults for, in `src/bridges/`: its args, options, environment and usage come from there, and the table says only what's this machine's. |
+| `kind` | `"claude"`, `"omp"`, `"pi"` or `"telchar"`: an agent tailbus ships defaults for, in `src/bridges/`: its args, options, environment and usage come from there, and the table says only what's this machine's. `"codesmith"` is Telchar's name before 1.0.0, kept for one release. `tailbus bridge kinds` lists them all, one a line. |
 | `owner` | Who a message must come from: the bus's `owner`. Required. |
 | `command`, `args` | What to run. `args` can use the placeholders below. |
 | `extra_args` | More arguments, after `args`: what this machine adds to its kind's defaults, such as a provider's extension. |
@@ -30,6 +30,8 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `attachments` | `"path"`, the default, tells the agent where each attachment is. `"inline"` puts each one's text in its message, for an agent that can read only its working directory, since attachments are kept outside it. |
 | `options.no_tools_args` | The arguments that run the agent with no tools at all, in place of `tools_args`, when a request asks for none. pi's are `--no-tools --no-mcp`, and Claude Code's `--tools ""`. Left out, a request for no tools is refused. |
 | `relay_asks`, `ask_timeout_secs` | `relay_asks = true` serves each run an ask channel (`CODESMITH_ASK`), which passes its permission prompts, questions and progress notes to whoever sent the request, and `ask_timeout_secs` (default 600, never past the run's timeout) is how long an ask waits. See the README, "When a run needs to ask". |
+| `resume_args` | Added after `args`, in place of `continue_args`, when a request continues an earlier run (`continue: <run id>`), with `{SESSION_ID}` that run's session. Needs `usage.session`. See the README, "Continuing a run". |
+| `attachment_args`, `attachment_max_bytes` | Arguments added once for each attachment, with `{ATTACHMENT}` its path, and the largest attachment passed that way. A larger one is left to the message. |
 | `log_retention_days` | How long each run's archive is kept. Default 30. See [What's kept](#whats-kept). |
 
 | Placeholder | Is |
@@ -39,6 +41,8 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `{RUN_DIR}`, `{MESSAGE_FILE}` | A directory for this run alone, and the file holding the message. |
 | `{MODEL}`, `{TOOLS}`, `{EFFORT}` | What the request asked for, where `options` allows it. |
 | `{DENY_PATH}` | One of the tailbus paths the run should keep away from. The argument is repeated once for each. |
+| `{SESSION_ID}` | In `resume_args` only: the session of the run a request continues. |
+| `{ATTACHMENT}` | In `attachment_args` only: one attachment's path, in the run's copies. |
 
 Each run also gets `TAILBUS_DENY_PATHS`: the same paths, one per line. They
 are tailbus's own files, taken from its state directory: the store and its
@@ -76,32 +80,63 @@ is due, and `setup refresh` names keys in a `kind` table that keep a newer
 default from it.
 
 tailbus is tested with particular versions of the agent CLIs it drives:
-Claude Code 2.1.325, pi 1.5.2, node 22.22.1 and 24.22.0, and CodeSmith 0.8.0. `setup refresh`
+Claude Code 2.1.325, pi 1.5.2, node 22.22.1 and 24.22.0, and Telchar 1.0.0. `setup refresh`
 and the daemon, as it starts, ask each bridge's agent for its version. One
 older than tested is something to fix; one newer is only noted.
 
-A `codesmith` bridge needs CodeSmith 0.7.0 or later, whose `--output final`
-keeps the narration of earlier steps out of the answer. It must say
-`kind = "codesmith"`: refresh doesn't move a
-table to it by its command, since `codesmith bus relay` is the same program
-run another way. Each run gets its own session database
-(`CODESMITH_DB`, in the session directory); for a per-sender session, set
-`continue_args = ["--continue"]`. Its usage comes from `--usage-log`, one
-line per model step; the files a run read aren't named yet, because CodeSmith
+### Telchar
+
+Telchar is CodeSmith renamed, from 1.0.0. Its program is `telchar`, with
+the same arguments `codesmith` took, and its database is `TELCHAR_DB` in
+place of `CODESMITH_DB`.
+
+A `telchar` bridge must say `kind = "telchar"`: refresh doesn't move a
+table to it by its command, since `telchar bus relay` is the same program
+run another way. Each run gets its own session database (`TELCHAR_DB`, in
+the session directory); for a per-sender session, set
+`continue_args = ["--continue"]`. `--output final` keeps the narration of
+earlier steps out of the answer. Its usage comes from `--usage-log`, one
+line per model step; the files a run read aren't named yet, because Telchar
 writes each tool call on a line of its own.
 
-A headless CodeSmith run (0.7.0 and later) refuses shell commands that reach
-outside its working directory, such as `git -C` into another repository or
-writing a file there by name. For work in a repository, list it in
-`options.workdirs` and have the request name it as `workdir`, so the run
-starts inside it. CodeSmith no longer reads settings from a repository
-itself: per-repository settings go in the bridge home's
-`~/.config/codesmith/projects/`, beside its global config.
+Every line of that log names the run's Telchar session, as `"session":
+"ses_…"`, and the reply's result carries it as `session_id`. A line of type
+`warning` is one of Telchar's warnings: the result carries its `message`, or
+the whole line if it has none, in `warnings`, since the bridge drops stderr
+from a run that went well.
 
-A bridge can also hand a message to a live CodeSmith session, with no kind:
-`command` is `codesmith` and `args` are `["bus", "relay", "--to", "NAME",
+Each attachment goes to Telchar as `-f <path>`, the run's own copy, one
+pair a file (`attachment_args`). Telchar puts a text file's text in the
+prompt and attaches an image or PDF. It refuses a file over 20 MiB, so
+`attachment_max_bytes` leaves a larger one to the message, which names its
+path as for any agent.
+
+A request with `continue: <run id>` continues an earlier Telchar run of
+the same sender's: `--session <its session id>`, in its working directory,
+with its session database (`TELCHAR_DB`). A fresh run's session folder,
+database included, is restored from its archive into the new run's, so
+the earlier one stays as it was. A `per-sender` run's database is still
+the sender's, so the new run uses it, and gets `--session` in place of
+`continue_args`: it continues the session named, not the latest.
+
+`kind = "codesmith"` still works for one release. It gets Telchar's
+defaults, so point `command` at the `telchar` program. It also sets
+`CODESMITH_DB` to the same database, so a CodeSmith program not yet updated
+still gets one per run, though the version check asks for Telchar 1.0.0.
+`setup refresh` says when a table still names it.
+
+A headless Telchar run refuses shell commands that reach outside its
+working directory, such as `git -C` into another repository or writing a
+file there by name. For work in a repository, list it in
+`options.workdirs` and have the request name it as `workdir`, so the run
+starts inside it. Telchar doesn't read settings from a repository itself:
+per-repository settings go in the bridge home's Telchar config, beside its
+global config.
+
+A bridge can also hand a message to a live Telchar session, with no kind:
+`command` is `telchar` and `args` are `["bus", "relay", "--to", "NAME",
 "--from", "{SENDER}", "--id", "{ID}"]`. A repeat of the same `{ID}` gets the
-first answer. CodeSmith's own docs/tailbus.md describes it.
+first answer. Telchar's own docs/tailbus.md describes it.
 
 ## Tools and MCP
 

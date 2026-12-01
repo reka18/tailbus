@@ -169,6 +169,19 @@ pub struct Settings {
     /// directory, as attachments are kept outside it.
     #[serde(default)]
     pub attachments: AttachmentsMode,
+    /// Added after `args` once for each of a request's attachments, with
+    /// `{ATTACHMENT}` its path, such as Telchar's `["-f", "{ATTACHMENT}"]`.
+    #[serde(default)]
+    pub attachment_args: Vec<String>,
+    /// The largest attachment `attachment_args` passes. A larger one is
+    /// left to the message, which still says where it is.
+    pub attachment_max_bytes: Option<u64>,
+    /// Added after `args`, in place of `continue_args`, when a request
+    /// continues an earlier run, with `{SESSION_ID}` the session that run's
+    /// result named, such as Telchar's `["--session", "{SESSION_ID}"]`.
+    /// Left out, a request can't continue a run.
+    #[serde(default)]
+    pub resume_args: Vec<String>,
     /// The most stderr a result carries, in bytes.
     #[serde(default = "default_stderr_tail")]
     pub stderr_tail_bytes: usize,
@@ -288,6 +301,27 @@ struct Plan {
     tools: Option<Vec<String>>,
     /// The MCP servers it named, which its agent keeps on for it.
     mcp: Vec<String>,
+    /// The earlier run it continues, when it does.
+    resume: Option<Resume>,
+}
+
+/// An earlier run a request continues: its agent's session, and where that
+/// session's folder is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resume {
+    run: String,
+    session_id: String,
+    /// None for a `per-sender` run, whose folder is still the sender's.
+    from: Option<Kept>,
+}
+
+/// Where a finished run's session folder is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kept {
+    /// Unpacked, as a run not packed yet is.
+    Folder(PathBuf),
+    /// In the run's archive, at this path.
+    Packed { archive: PathBuf, member: String },
 }
 
 impl Plan {
@@ -367,16 +401,29 @@ pub enum Kind {
     Omp,
     /// pi, the coding agent omp is built on.
     Pi,
-    /// CodeSmith's headless `codesmith run`.
+    /// Telchar's headless `telchar run`.
+    Telchar,
+    /// Telchar's name before 1.0.0. Kept for one release as another name
+    /// for `telchar`: it gets Telchar's defaults.
     Codesmith,
 }
 
 impl Kind {
+    /// Every kind a table can name, as `tailbus bridge kinds` lists them.
+    pub const ALL: [Kind; 5] = [
+        Kind::Claude,
+        Kind::Codesmith,
+        Kind::Omp,
+        Kind::Pi,
+        Kind::Telchar,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
             Kind::Omp => "omp",
             Kind::Pi => "pi",
+            Kind::Telchar => "telchar",
             Kind::Codesmith => "codesmith",
         }
     }
@@ -387,19 +434,62 @@ impl Kind {
             Kind::Claude => include_str!("bridges/claude.toml"),
             Kind::Omp => include_str!("bridges/omp.toml"),
             Kind::Pi => include_str!("bridges/pi.toml"),
-            Kind::Codesmith => include_str!("bridges/codesmith.toml"),
+            Kind::Telchar | Kind::Codesmith => include_str!("bridges/telchar.toml"),
         }
     }
 
+    /// Its defaults, parsed. The `codesmith` name also sets `CODESMITH_DB`
+    /// beside `TELCHAR_DB`, so a CodeSmith program not yet updated still
+    /// gets a database of its own for each run.
+    pub(crate) fn table(self) -> Result<toml::Value> {
+        let mut table: toml::Value =
+            toml::from_str(self.defaults()).context("reading the built-in bridge defaults")?;
+        if self == Kind::Codesmith
+            && let Some(env) = table.get_mut("env").and_then(|e| e.as_table_mut())
+            && let Some(db) = env.get("TELCHAR_DB").cloned()
+        {
+            env.insert("CODESMITH_DB".into(), db);
+        }
+        Ok(table)
+    }
+
     /// The kind a command is, by its program's name, for a bridge whose
-    /// table doesn't say.
+    /// table doesn't say. A `telchar` or `codesmith` program may be run
+    /// another way, as `bus relay`, so only the version check goes by this
+    /// for them; `setup refresh` never moves their tables.
     pub(crate) fn of(command: &Path) -> Option<Kind> {
         match command.file_name()?.to_str()? {
             "claude" => Some(Kind::Claude),
             "omp" => Some(Kind::Omp),
             "pi" => Some(Kind::Pi),
+            "telchar" => Some(Kind::Telchar),
+            "codesmith" => Some(Kind::Codesmith),
             _ => None,
         }
+    }
+
+    /// Whether `setup refresh` can move a table to this kind by its
+    /// command alone.
+    pub(crate) fn moved_by_command(self) -> bool {
+        !matches!(self, Kind::Telchar | Kind::Codesmith)
+    }
+}
+
+/// The kinds a table can name, quoted and joined for a message.
+fn kind_names() -> String {
+    let names: Vec<String> = Kind::ALL
+        .iter()
+        .map(|k| format!("\"{}\"", k.name()))
+        .collect();
+    let (last, rest) = names.split_last().expect("there are kinds");
+    format!("{} and {last}", rest.join(", "))
+}
+
+/// Prints every kind a bridge's table can name, one a line: what
+/// `tailbus bridge kinds` says, for a program that sets up a bridge.
+pub fn print_kinds() {
+    for kind in Kind::ALL {
+        println!("{}", kind.name());
     }
 }
 
@@ -409,11 +499,13 @@ pub(crate) fn with_defaults(table: toml::Value) -> Result<toml::Value> {
     let Some(kind) = table.get("kind") else {
         return Ok(table);
     };
-    let kind: Kind = kind.clone().try_into().context(
-        "kind must be one of \"claude\", \"codesmith\", \"omp\" and \"pi\", or left out for any other agent",
-    )?;
-    let mut merged: toml::Value =
-        toml::from_str(kind.defaults()).context("reading the built-in bridge defaults")?;
+    let kind: Kind = kind.clone().try_into().with_context(|| {
+        format!(
+            "kind must be one of {}, or left out for any other agent",
+            kind_names()
+        )
+    })?;
+    let mut merged = kind.table()?;
     merge(&mut merged, table);
     Ok(merged)
 }
@@ -554,6 +646,43 @@ impl Settings {
         {
             bail!("{{TOOLS}} belongs in options.tools_args, used only when a request names tools");
         }
+        if on_command_line
+            .clone()
+            .chain(&self.options.tools_args)
+            .chain(&self.options.effort_args)
+            .any(|a| a.contains("{ATTACHMENT}"))
+        {
+            bail!("{{ATTACHMENT}} belongs in attachment_args, added once for each attachment");
+        }
+        if !self.attachment_args.is_empty()
+            && !self
+                .attachment_args
+                .iter()
+                .any(|a| a.contains("{ATTACHMENT}"))
+        {
+            bail!("attachment_args needs {{ATTACHMENT}}, for each attachment's path");
+        }
+        if on_command_line
+            .clone()
+            .chain(&self.attachment_args)
+            .chain(&self.options.tools_args)
+            .chain(&self.options.effort_args)
+            .any(|a| a.contains("{SESSION_ID}"))
+        {
+            bail!(
+                "{{SESSION_ID}} belongs in resume_args, used only when a request continues a run"
+            );
+        }
+        if !self.resume_args.is_empty() {
+            if !self.resume_args.iter().any(|a| a.contains("{SESSION_ID}")) {
+                bail!("resume_args needs {{SESSION_ID}}, for the session it continues");
+            }
+            if self.usage.as_ref().is_none_or(|u| u.session.is_none()) {
+                bail!(
+                    "resume_args needs usage.session, or no run would name a session to continue"
+                );
+            }
+        }
         self.options.check(wants_model, self.timeout_secs)?;
         if let Some(usage) = &self.usage {
             usage.check()?;
@@ -657,6 +786,7 @@ impl Settings {
             effort: None,
             tools: None,
             mcp: Vec::new(),
+            resume: None,
         };
         let Some(options) = options else {
             return Ok(plan);
@@ -833,10 +963,25 @@ fn push_arg(
         args.push(expand(arg, vars)?);
         return Ok(());
     }
-    for path in deny {
+    push_each(args, &[arg], vars, "DENY_PATH", deny)
+}
+
+/// Adds the arguments `group`, filled in, once for each of `items`, with
+/// `{<name>}` that item: how `{DENY_PATH}` repeats one argument, and
+/// `attachment_args` a group of them, such as `-f {ATTACHMENT}`.
+fn push_each<A: AsRef<str>>(
+    args: &mut Vec<String>,
+    group: &[A],
+    vars: &[(&str, &str)],
+    name: &str,
+    items: &[String],
+) -> Result<()> {
+    for item in items {
         let mut with = vars.to_vec();
-        with.push(("DENY_PATH", path));
-        args.push(expand(arg, &with)?);
+        with.push((name, item));
+        for arg in group {
+            args.push(expand(arg.as_ref(), &with)?);
+        }
     }
     Ok(())
 }
@@ -1598,6 +1743,22 @@ fn find_archive(runs: &Path, id: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
+/// Copies the folder `from` to `to`, which mustn't exist yet: its files
+/// and folders, never following or copying a link.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in fs::read_dir(from)?.flatten() {
+        let kind = entry.file_type()?;
+        let dest = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies every transcript under a session's `projects` folder, as a
 /// Claude Code session leaves them, to `to`. Nothing, for an agent that
 /// keeps none there.
@@ -1629,7 +1790,7 @@ fn keep_transcripts(session: &Path, to: &Path) {
     }
 }
 
-/// What `log/<run id>/meta.json` holds, beside the run's output./// What `log/<run id>/meta.json` holds, beside the run's output.
+/// What a request's `meta.json` holds, beside the run's output.
 #[derive(Debug, Serialize, Deserialize)]
 struct RunLog {
     sender: String,
@@ -1637,6 +1798,11 @@ struct RunLog {
     /// What the request asked for.
     options: Option<RunOptions>,
     result: RunResult,
+    /// The last try's session folder: its path in the request's folder,
+    /// such as `1/session`, for a fresh session, or where a `per-sender`
+    /// one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_dir: Option<String>,
 }
 
 /// What `tailbus bridge status` reads.
@@ -1907,6 +2073,11 @@ struct Finished {
     stderr_tail: Option<String>,
     attachment: Option<Attachment>,
     usage: Option<Box<RunUsage>>,
+    /// The agent's session's ID, and the warnings it recorded.
+    session_id: Option<String>,
+    warnings: Vec<String>,
+    /// The session folder its last try ran in.
+    session_dir: Option<PathBuf>,
 }
 
 impl Finished {
@@ -1918,6 +2089,9 @@ impl Finished {
             stderr_tail: None,
             attachment: None,
             usage: None,
+            session_id: None,
+            warnings: Vec::new(),
+            session_dir: None,
         }
     }
 }
@@ -2401,7 +2575,10 @@ impl Bridge {
                 "it answers plain requests, not /pipe steps (this was a {})",
                 pipe.stage.as_str()
             )),
-            None => self.cfg.plan(options),
+            None => match options.and_then(|o| o.continue_run.as_ref()) {
+                Some(run) => self.resuming(msg, run, options),
+                None => self.cfg.plan(options),
+            },
         };
         let plan = match plan {
             Ok(plan) => plan,
@@ -2425,6 +2602,95 @@ impl Bridge {
         state.queue.push_back(Job { item, plan });
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// The plan for a request that continues run `run`: that run's session,
+    /// working directory and session mode, with the request's other
+    /// options checked as any request's are. Only the run's own sender can
+    /// continue it.
+    fn resuming(
+        &self,
+        msg: &Message,
+        run: &str,
+        options: Option<&RunOptions>,
+    ) -> Result<Plan, String> {
+        if self.cfg.resume_args.is_empty() {
+            return Err("this agent's config can't continue a run".into());
+        }
+        if !is_id(run) {
+            return Err(format!("{run:?} isn't a run ID"));
+        }
+        let mut options = options.cloned().unwrap_or_default();
+        if options.session.is_some() {
+            return Err(
+                "a request that continues a run keeps that run's session; leave session out".into(),
+            );
+        }
+        if self.lock_state().runs.contains_key(run) {
+            return Err(format!("run {run} hasn't finished yet"));
+        }
+        let runs = self.dir.join("runs");
+        let folder = find_request(&runs, run);
+        let archive = find_archive(&runs, run);
+        let base = |archive: &Path| {
+            let name = archive.file_name().unwrap_or_default().to_string_lossy();
+            name.trim_end_matches(".tar.gz").to_string()
+        };
+        let meta = match (&folder, &archive) {
+            (Some(dir), _) => fs::read(dir.join("meta.json")).ok(),
+            (None, Some(a)) => crate::util::packed_file(a, &format!("{}/meta.json", base(a))).ok(),
+            (None, None) => None,
+        };
+        let Some(log) = meta.and_then(|m| serde_json::from_slice::<RunLog>(&m).ok()) else {
+            return Err(format!(
+                "there's no finished run {run} here; it may have passed log_retention_days"
+            ));
+        };
+        if log.sender != msg.from {
+            return Err(format!("run {run} isn't one {} sent", msg.from));
+        }
+        let (Some(session_id), Some(applied)) = (log.result.session_id, log.result.applied) else {
+            return Err(format!(
+                "run {run} didn't name its agent's session, so it can't be continued"
+            ));
+        };
+        if !crate::run_usage::session_id(&session_id) {
+            return Err(format!("run {run}'s session ID can't be passed on"));
+        }
+        match &options.workdir {
+            Some(dir) if *dir != applied.workdir => {
+                return Err(format!(
+                    "run {run} ran in {}, and a run that continues it runs there too",
+                    applied.workdir
+                ));
+            }
+            _ => options.workdir = Some(applied.workdir.clone()),
+        }
+        options.session = Some(applied.session.clone());
+        let mut plan = self.cfg.plan(Some(&options))?;
+        let from = match plan.session {
+            SessionMode::PerSender => None,
+            SessionMode::Fresh => {
+                let rel = log
+                    .session_dir
+                    .filter(|d| Path::new(d).is_relative() && !d.split('/').any(|p| p == ".."))
+                    .ok_or_else(|| format!("run {run}'s session folder wasn't recorded"))?;
+                Some(match (folder, archive) {
+                    (Some(dir), _) => Kept::Folder(dir.join(rel)),
+                    (None, Some(a)) => Kept::Packed {
+                        member: format!("{}/{rel}", base(&a)),
+                        archive: a,
+                    },
+                    (None, None) => unreachable!("its meta.json was read from one"),
+                })
+            }
+        };
+        plan.resume = Some(Resume {
+            run: run.to_string(),
+            session_id,
+            from,
+        });
+        Ok(plan)
     }
 
     fn in_background(self: &Arc<Self>, work: impl FnOnce(&Bridge) + Send + 'static) {
@@ -2541,6 +2807,8 @@ impl Bridge {
                 applied: None,
                 full_reply: None,
                 usage: None,
+                session_id: None,
+                warnings: Vec::new(),
             };
             let ext = Extras {
                 result: Some(result),
@@ -2670,14 +2938,23 @@ impl Bridge {
             applied: plan.map(Plan::applied),
             full_reply: done.attachment.as_ref().map(|a| a.sha256.clone()),
             usage: done.usage.map(|u| *u),
+            session_id: done.session_id,
+            warnings: done.warnings,
         };
+        let dir = self.request_dir(&msg.id);
+        let session_dir = done.session_dir.as_ref().map(|d| {
+            d.strip_prefix(&dir)
+                .unwrap_or(d)
+                .to_string_lossy()
+                .into_owned()
+        });
         let log = RunLog {
             sender: msg.from.clone(),
             at: now_ms(),
             options: msg.ext.as_ref().and_then(|e| e.options.clone()),
             result: result.clone(),
+            session_dir,
         };
-        let dir = self.request_dir(&msg.id);
         let logged = fs::create_dir_all(&dir)
             .map_err(anyhow::Error::from)
             .and_then(|()| write_json(&dir.join("meta.json"), &log));
@@ -2909,12 +3186,28 @@ impl Bridge {
         let plan = &job.plan;
         let tmp = run_dir.join("tmp");
         let session_dir = self.session_dir(job, run_dir);
-        for dir in [&tmp, &session_dir] {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        // A run that continues a fresh one starts on a copy of its session.
+        if let Some(Resume {
+            run,
+            from: Some(kept),
+            ..
+        }) = &plan.resume
+        {
+            let restored = match kept {
+                Kept::Folder(dir) => copy_dir(dir, &session_dir),
+                Kept::Packed { archive, member } => {
+                    crate::util::unpack_folder(archive, member, &session_dir)
+                }
+            };
+            restored.with_context(|| format!("restoring run {run}'s session"))?;
         }
+        fs::create_dir_all(&session_dir)
+            .with_context(|| format!("creating {}", session_dir.display()))?;
         let item = self.bring_attachments(&job.item, run_dir)?;
-        let continuing =
-            plan.session == SessionMode::PerSender && fs::read_dir(&session_dir)?.next().is_some();
+        let continuing = plan.resume.is_none()
+            && plan.session == SessionMode::PerSender
+            && fs::read_dir(&session_dir)?.next().is_some();
         let (stdout, stderr) = (run_dir.join("stdout"), run_dir.join("stderr"));
         let mut command = self.command(&item, plan, run_dir, &session_dir, continuing)?;
         // Removed with its folder when the run's over, however it ends.
@@ -3007,7 +3300,9 @@ impl Bridge {
                 done.status = RunStatus::Timeout;
                 if let (Some(from), Some(before)) = (&self.cfg.usage, &before) {
                     done.usage = from.read(&session_dir, before).map(Box::new);
+                    self.take_notes(&mut done, from.notes(&session_dir, before));
                 }
+                done.session_dir = Some(session_dir.clone());
                 return Ok(Outcome::Abandoned(done));
             }
             End::Exited(status) if !status.success() => {
@@ -3034,6 +3329,7 @@ impl Bridge {
                 done
             }
         };
+        done.session_dir = Some(session_dir.clone());
         if done.status != RunStatus::Ok {
             let tail_of_stderr = tail_of_stderr.trim();
             done.stderr_tail = (!tail_of_stderr.is_empty()).then(|| tail_of_stderr.to_string());
@@ -3041,6 +3337,7 @@ impl Bridge {
         // Tokens spent are spent, however the run ended.
         if let (Some(from), Some(before)) = (&self.cfg.usage, &before) {
             done.usage = from.read(&session_dir, before).map(Box::new);
+            self.take_notes(&mut done, from.notes(&session_dir, before));
             if done.usage.is_none() {
                 self.log(format!(
                     "{}: no usage found in the session by [bridges.{}.usage]",
@@ -3049,6 +3346,18 @@ impl Bridge {
             }
         }
         Ok(Outcome::Finished(done))
+    }
+
+    /// The session's ID and the warnings a run's record named, with
+    /// secrets out of the warnings.
+    fn take_notes(&self, done: &mut Finished, notes: crate::run_usage::Notes) {
+        done.session_id = notes.session;
+        let mut scrubber = Scrubber::default();
+        done.warnings = notes
+            .warnings
+            .iter()
+            .map(|w| scrubber.line(&self.redact(w)))
+            .collect();
     }
 
     /// Copies a run's output to its log with secrets out. Stderr, which
@@ -3164,6 +3473,32 @@ impl Bridge {
             for arg in &self.cfg.continue_args {
                 push_arg(&mut args, arg, &vars, &deny)?;
             }
+        }
+        if let Some(resume) = &plan.resume {
+            push_each(
+                &mut args,
+                &self.cfg.resume_args,
+                &vars,
+                "SESSION_ID",
+                std::slice::from_ref(&resume.session_id),
+            )?;
+        }
+        // Each attachment by its path, one group of arguments a file.
+        if !self.cfg.attachment_args.is_empty() {
+            let most = self.cfg.attachment_max_bytes.unwrap_or(u64::MAX);
+            let paths: Vec<String> = msg
+                .attachments()
+                .iter()
+                .filter_map(|a| a.path.clone())
+                .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= most))
+                .collect();
+            push_each(
+                &mut args,
+                &self.cfg.attachment_args,
+                &vars,
+                "ATTACHMENT",
+                &paths,
+            )?;
         }
         match plan.tools.as_deref() {
             Some([]) => {
@@ -4494,6 +4829,178 @@ mod tests {
         assert!((usage.usd.unwrap() - 0.75).abs() < 1e-12);
         assert_eq!(usage.models, ["x/flash"]);
         bridge.stop().unwrap();
+    }
+
+    /// Where a Telchar-like agent records its session and warnings.
+    const NAMES_ITS_SESSION: &str = r#"[usage]
+        files = "usage.jsonl"
+        when = { type = "step" }
+        input = "input"
+        output = "output"
+        session = "session"
+        warnings = { when = { type = "warning" }, text = "message" }"#;
+
+    #[test]
+    fn a_result_names_the_agents_session_and_carries_its_warnings() {
+        let rig = Rig::new();
+        let script = r#"log="$1/usage.jsonl"
+            echo '{"type":"warning","session":"ses_9","message":"no effort levels; key sk-ant-api03-abcdefghijklmnopqrstuvwxyz"}' >> "$log"
+            echo '{"type":"step","session":"ses_9","input":3,"output":1}' >> "$log"
+            echo 'ignored on success' >&2
+            echo done"#;
+        let bridge = rig.start(rig.settings(script, NAMES_ITS_SESSION));
+        let reply = rig.reply_item(&rig.ask("go"));
+        bridge.stop().unwrap();
+        let result = reply.msg.result().unwrap();
+        assert_eq!(result.status, RunStatus::Ok);
+        assert_eq!(result.stderr_tail, None);
+        assert_eq!(result.session_id.as_deref(), Some("ses_9"));
+        assert_eq!(result.warnings.len(), 1);
+        let warning = &result.warnings[0];
+        assert!(
+            warning.starts_with("no effort levels") && !warning.contains("abcdefghij"),
+            "{warning}"
+        );
+        // A session sees both in the reply's tag.
+        let shown = format::messages_for_agent(&[reply.clone().into()], format::Tools::Mcp);
+        assert!(shown.contains("session-id=\"ses_9\""), "{shown}");
+        assert!(shown.contains("-warning>no effort levels"), "{shown}");
+    }
+
+    /// Asks to continue run `run`, as `sender`, with more `options`.
+    fn ask_to_continue(
+        rig: &Rig,
+        sender: &str,
+        run: &str,
+        body: &str,
+        options: RunOptions,
+    ) -> String {
+        let draft = Draft {
+            ext: with(RunOptions {
+                continue_run: Some(run.to_string()),
+                ..options
+            }),
+            ..Draft::default()
+        };
+        let sent = rig.bus.send_draft(sender, "api@here", body.into(), draft);
+        sent.unwrap().id
+    }
+
+    /// The reply `sender` got to `id`.
+    fn reply_for(rig: &Rig, sender: &str, id: &str) -> Incoming {
+        until("a reply", || rig.bus.db().reply_for(sender, id).ok()?)
+    }
+
+    #[test]
+    fn a_request_can_continue_an_earlier_runs_session() {
+        let rig = Rig::new();
+        let script = r#"db="$1/db"
+            if [ "$3" = "--session" ]; then
+                echo "resumed $4 with $(cat "$db"): $(cat)"
+                echo again >> "$db"
+            else
+                echo "first: $(cat)" > "$db"
+                echo new
+            fi
+            echo '{"type":"step","session":"ses_7","input":1,"output":1}' >> "$1/usage.jsonl""#;
+        let extra =
+            format!("resume_args = [\"--session\", \"{{SESSION_ID}}\"]\n{NAMES_ITS_SESSION}");
+        let bridge = rig.start(rig.settings(script, &extra));
+        let first = rig.ask("hello");
+        assert_eq!(rig.reply_to(&first), "new");
+        rig.archive(&first);
+        // Its session comes back from the archive, and a continued run can
+        // be continued too.
+        let second = ask_to_continue(&rig, "sim", &first, "more", RunOptions::default());
+        let reply = reply_for(&rig, "sim", &second);
+        assert_eq!(reply.msg.body, "resumed ses_7 with first: hello: more");
+        assert_eq!(
+            reply.msg.result().unwrap().session_id.as_deref(),
+            Some("ses_7")
+        );
+        rig.archive(&second);
+        let third = ask_to_continue(&rig, "sim", &second, "yet more", RunOptions::default());
+        assert_eq!(
+            words(&reply_for(&rig, "sim", &third).msg.body),
+            "resumed ses_7 with first: hello again: yet more"
+        );
+        // The first run's own session is as it left it.
+        assert_eq!(rig.kept(&first, "1/session/db"), "first: hello\n");
+        // Only its sender, only a run that's here, and in its own session.
+        let refused = |sender: &str, run: &str, options: RunOptions| {
+            let id = ask_to_continue(&rig, sender, run, "x", options);
+            let reply = reply_for(&rig, sender, &id);
+            assert_eq!(reply.msg.result().unwrap().status, RunStatus::Refused);
+            reply.msg.body
+        };
+        let theirs = refused("sim2", &first, RunOptions::default());
+        assert!(theirs.contains("isn't one sim2@here sent"), "{theirs}");
+        let gone = refused("sim", &new_id(), RunOptions::default());
+        assert!(gone.contains("no finished run"), "{gone}");
+        let session = RunOptions {
+            session: Some("fresh".into()),
+            ..RunOptions::default()
+        };
+        let mode = refused("sim", &first, session);
+        assert!(mode.contains("leave session out"), "{mode}");
+        let elsewhere = RunOptions {
+            workdir: Some(rig.dir.join("home").display().to_string()),
+            ..RunOptions::default()
+        };
+        let moved = refused("sim", &first, elsewhere);
+        assert!(moved.contains("runs there too"), "{moved}");
+        bridge.stop().unwrap();
+        // A bridge with no resume_args can't.
+        let bridge = rig.start(rig.settings(script, NAMES_ITS_SESSION));
+        let cant = refused("sim", &first, RunOptions::default());
+        assert!(cant.contains("can't continue a run"), "{cant}");
+        bridge.stop().unwrap();
+        let mut cfg = rig.unchecked("true", r#"resume_args = ["--session"]"#);
+        assert!(format!("{:#}", cfg.check().unwrap_err()).contains("{SESSION_ID}"));
+        cfg.resume_args = vec!["--session".into(), "{SESSION_ID}".into()];
+        assert!(format!("{:#}", cfg.check().unwrap_err()).contains("usage.session"));
+        assert_eq!(
+            of_kind("telchar", "").resume_args,
+            ["--session", "{SESSION_ID}"]
+        );
+    }
+
+    #[test]
+    fn continuing_a_per_sender_run_uses_the_senders_session() {
+        let rig = Rig::new();
+        let script = r#"echo "args:$3:$4"
+            echo x >> "$1/turns"
+            echo '{"type":"step","session":"ses_p","input":1,"output":1}' >> "$1/usage.jsonl""#;
+        let extra = format!(
+            "session = \"per-sender\"\ncontinue_args = [\"cont\"]\n\
+             resume_args = [\"--session\", \"{{SESSION_ID}}\"]\n{NAMES_ITS_SESSION}"
+        );
+        let bridge = rig.start(rig.settings(script, &extra));
+        let first = rig.ask("hello");
+        assert_eq!(rig.reply_to(&first), "args::");
+        rig.wait_acked(&first);
+        let next = ask_to_continue(&rig, "sim", &first, "more", RunOptions::default());
+        // --session in place of the per-sender continue_args.
+        let reply = reply_for(&rig, "sim", &next);
+        assert_eq!(reply.msg.body, "args:--session:ses_p");
+        assert_eq!(
+            reply
+                .msg
+                .result()
+                .unwrap()
+                .applied
+                .as_ref()
+                .unwrap()
+                .session,
+            "per-sender"
+        );
+        bridge.stop().unwrap();
+        let turns = rig.state().join("sessions").join("sim@here").join("turns");
+        assert_eq!(
+            fs::read_to_string(turns).unwrap(),
+            "x\nx\n",
+            "the same folder"
+        );
     }
 
     #[test]
@@ -5898,6 +6405,53 @@ mod tests {
     }
 
     #[test]
+    fn each_attachment_can_go_on_the_command_line_by_its_path() {
+        let rig = Rig::new();
+        // Its arguments after the session and run folders, one a line.
+        let script = r#"shift 2; for a in "$@"; do echo "$a"; done; cat"#;
+        let extra = r#"attachment_args = ["-f", "{ATTACHMENT}"]
+            attachment_max_bytes = 10"#;
+        let bridge = rig.start(rig.settings(script, extra));
+        let add = |name: &str, bytes: &[u8]| {
+            rig.bus
+                .attachments
+                .add(name, &mut &bytes[..], bytes.len() as u64)
+                .unwrap()
+        };
+        let (a, b, big) = (
+            add("a.txt", b"first"),
+            add("b.png", b"\x89PNG"),
+            add("big.log", b"more than ten bytes"),
+        );
+        let id = rig.ask_body_with(
+            "body",
+            Some(Box::new(Extras {
+                attachments: vec![a, b, big],
+                ..Extras::default()
+            })),
+        );
+        let reply = rig.reply_to(&id);
+        bridge.stop().unwrap();
+        let lines: Vec<&str> = reply.lines().collect();
+        assert_eq!(lines.len(), 5, "{reply}");
+        assert_eq!((lines[0], lines[2]), ("-f", "-f"), "{reply}");
+        // The run's own copies, in order; one too large isn't passed.
+        assert!(lines[1].ends_with("/1/attachments/a.txt"), "{reply}");
+        assert!(lines[3].ends_with("/1/attachments/b.png"), "{reply}");
+        assert_eq!(lines[4], "body");
+        // Each needs its path, and the placeholder means nothing elsewhere.
+        let mut cfg = rig.unchecked("true", r#"attachment_args = ["-f"]"#);
+        assert!(format!("{:#}", cfg.check().unwrap_err()).contains("{ATTACHMENT}"));
+        cfg.attachment_args.clear();
+        cfg.args.push("{ATTACHMENT}".into());
+        assert!(format!("{:#}", cfg.check().unwrap_err()).contains("attachment_args"));
+        // Telchar's defaults pass each with -f, up to its 20 MiB.
+        let telchar = of_kind("telchar", "");
+        assert_eq!(telchar.attachment_args, ["-f", "{ATTACHMENT}"]);
+        assert_eq!(telchar.attachment_max_bytes, Some(20 << 20));
+    }
+
+    #[test]
     fn an_agent_kept_to_its_workdir_gets_attachments_inline() {
         let rig = Rig::new();
         let mut cfg = rig.settings("cat", "attachments = \"inline\"");
@@ -6089,53 +6643,86 @@ mod tests {
         assert_eq!(merged["env"]["EXTRA"].as_str(), Some("yes"));
         assert!(merged.get("usage").is_some());
         // Every kind's defaults are a bridge's table.
-        for kind in [Kind::Claude, Kind::Omp, Kind::Pi, Kind::Codesmith] {
+        for kind in Kind::ALL {
             let defaults: toml::Value = toml::from_str(kind.defaults()).unwrap();
             assert!(defaults.get("owner").is_none(), "{kind:?}: the machine's");
         }
         let unknown: toml::Value = toml::from_str("kind = \"codex\"").unwrap();
         let e = format!("{:#}", with_defaults(unknown).unwrap_err());
         assert!(
-            e.contains("\"claude\", \"codesmith\", \"omp\" and \"pi\""),
+            e.contains("\"claude\", \"codesmith\", \"omp\", \"pi\" and \"telchar\""),
             "{e}"
         );
     }
 
-    #[test]
-    fn a_codesmith_bridge_keeps_each_session_in_its_own_database() {
-        let table: toml::Value = toml::from_str(
+    /// A `kind` table over its defaults, as `load` reads it.
+    fn of_kind(kind: &str, extra: &str) -> Settings {
+        let table: toml::Value = toml::from_str(&format!(
             r#"
-            kind = "codesmith"
+            kind = "{kind}"
             owner = "o"
             command = "/bin/sh"
             working_directory = "/tmp"
             home = "/tmp"
             path = "/usr/bin:/bin"
             model = "provider/model-a"
-            session = "per-sender"
-            continue_args = ["--continue"]
+            {extra}
             [options]
             models = ["provider/model-a"]
-            "#,
-        )
+            "#
+        ))
         .unwrap();
         let settings: Settings = with_defaults(table).unwrap().try_into().unwrap();
         settings.check().unwrap();
+        settings
+    }
+
+    #[test]
+    fn a_telchar_bridge_keeps_each_session_in_its_own_database() {
+        let settings = of_kind(
+            "telchar",
+            r#"session = "per-sender"
+            continue_args = ["--continue"]"#,
+        );
         assert_eq!(settings.args[0], "run");
         assert!(
             settings.args.windows(2).any(|w| w == ["--output", "final"]),
             "only the final answer comes back"
         );
         assert_eq!(
-            settings.env["CODESMITH_DB"], "{SESSION_DIR}/codesmith.db",
+            settings.env["TELCHAR_DB"], "{SESSION_DIR}/telchar.db",
             "per run, or per sender"
         );
+        assert!(!settings.env.contains_key("CODESMITH_DB"));
         assert_eq!(settings.options.tools_args, ["--tools", "{TOOLS}"]);
         assert_eq!(settings.options.effort_args, ["--effort", "{EFFORT}"]);
         assert!(settings.usage.is_some());
-        // Only a table that names the kind gets these: `codesmith bus relay`
-        // is the same program run another way.
-        assert_eq!(Kind::of(Path::new("/usr/local/bin/codesmith")), None);
+    }
+
+    #[test]
+    fn codesmith_is_another_name_for_telchar_for_now() {
+        let telchar = of_kind("telchar", "");
+        let codesmith = of_kind("codesmith", "");
+        assert_eq!(codesmith.kind, Some(Kind::Codesmith));
+        assert_eq!(codesmith.args, telchar.args);
+        assert_eq!(codesmith.options.tools, telchar.options.tools);
+        assert_eq!(codesmith.env["TELCHAR_DB"], "{SESSION_DIR}/telchar.db");
+        // A CodeSmith program not yet updated still gets a database per run.
+        assert_eq!(codesmith.env["CODESMITH_DB"], "{SESSION_DIR}/telchar.db");
+        // Both are known by their program, for the version check; refresh
+        // still moves neither, as `bus relay` is the same program.
+        assert_eq!(
+            Kind::of(Path::new("/usr/local/bin/telchar")),
+            Some(Kind::Telchar)
+        );
+        assert_eq!(
+            Kind::of(Path::new("/usr/local/bin/codesmith")),
+            Some(Kind::Codesmith)
+        );
+        assert!(!Kind::Telchar.moved_by_command() && !Kind::Codesmith.moved_by_command());
+        assert!(Kind::Claude.moved_by_command());
+        let names: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
+        assert_eq!(names, ["claude", "codesmith", "omp", "pi", "telchar"]);
     }
 
     #[test]

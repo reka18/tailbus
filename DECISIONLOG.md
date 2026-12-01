@@ -14,6 +14,97 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: a request can continue an earlier run's session
+
+- **Decision:** a request option, `continue: <run id>`, continues that
+  run's agent session. The bridge reads the run's record (its sender, its
+  `session_id`, its working directory and session mode, and now its
+  session folder), runs the agent in the same directory and mode, and adds
+  `resume_args` with `{SESSION_ID}` in place of `continue_args`. A fresh
+  run's session folder is restored from its archive, or its folder if not
+  packed yet, into the new run's. A `per-sender` run's is still the
+  sender's folder, so nothing is restored. Telchar's defaults are
+  `["--session", "{SESSION_ID}"]`. `tailbus call --continue <run id>` and
+  `msg_send`'s `options.continue` send it.
+- **Why:**
+  - An option, rather than replying to the run's reply: a reply to a reply
+    is a response, which a bridge doesn't run, and an option is checked
+    and refused like any other, with a reason.
+  - Only the run's sender can continue it, as only it can cancel it, and
+    the owner check comes first as always. A run holds what its sender
+    asked and what the agent read for it, so another sender shouldn't
+    pick it up.
+  - The same directory and mode, since the session's files and history
+    refer to them. A request that asks for others is refused, not moved.
+  - Restoring a copy keeps every run's archive as it finished, so a run can
+    be continued more than once, and each continuation is a run of its own
+    that can be continued in turn.
+- **Costs:** a run can be continued only until `log_retention_days` clears
+  its archive. Reading its record means opening its archive when the
+  request arrives. A run from before this change didn't record its session
+  folder, so a fresh one can't be continued.
+
+## 2026-12-01: attachments can go on the command line, one group a file
+
+- **Decision:** a bridge's `attachment_args` are added after `args` once
+  for each of a request's attachments, with `{ATTACHMENT}` the path of the
+  run's own copy. `attachment_max_bytes` leaves a larger file to the
+  message, which says where it is either way. Telchar's defaults are
+  `["-f", "{ATTACHMENT}"]` up to 20 MiB, the most its `-f` takes.
+- **Why:** Telchar reads a text file's text into the prompt and attaches an
+  image or PDF itself when given `-f`, which a path in the message can't
+  do. A group of arguments repeated a file is plain config, so any agent
+  with such a flag can use it, and no kind needs code of its own. A
+  placeholder that expanded to many arguments inside `args` would have to
+  say which flag goes before each, which a separate list says plainly. It
+  uses the same repeat as `{DENY_PATH}`, which repeats one argument for
+  each path, where `attachment_args` repeats its whole group.
+- **Costs:** a file over the cap isn't attached, only named, so the agent
+  has to read it itself. `{ATTACHMENT}` anywhere but `attachment_args` is
+  refused, so a table can't use it by mistake where it would stay as text.
+
+## 2026-12-01: a result names its agent's session and carries its warnings
+
+- **Decision:** a bridge's `usage` table can say where its agent's log
+  names the session (`session`, a path in any line) and which lines are
+  warnings (`warnings`, with `when` and the path to the `text`). The
+  result then carries `session_id`, from the last line that named one, and
+  up to 20 `warnings`, with secrets out. A warning with no text at that
+  path is carried as its whole line. Telchar's defaults read `session`,
+  and any line of type `warning` with its `message`. `tailbus call` prints
+  warnings to stderr, and a session sees both in the reply's tag.
+- **Why:** a later request needs the session's ID to continue it, and it's
+  already in every line of Telchar's usage log, which the bridge reads. A
+  run that went well loses its stderr, so a warning written there never
+  reached the sender. Reading both by config, as usage is read, keeps
+  them out of kind-specific code. Telchar's warning shape isn't settled,
+  so it's matched loosely, and nothing is lost when it changes.
+- **Also:** the README said a fresh run's session directory is deleted
+  after the run, and that `log_retention_days` defaults to 14. Both were
+  stale: everything is kept, packed into `runs/<time>-<run id>.tar.gz`,
+  for 30 days by default.
+
+## 2026-12-01: a telchar kind, with codesmith kept as another name for a release
+
+- **Decision:** CodeSmith is renamed Telchar from 1.0.0: its program is
+  `telchar` and its database `TELCHAR_DB`. A bridge says
+  `kind = "telchar"` for its defaults, in `src/bridges/telchar.toml`.
+  `kind = "codesmith"` still works for one release and gets the same
+  defaults, plus `CODESMITH_DB` set to the same database. `Kind::of` knows
+  both programs by name, which the version check uses, but `setup refresh`
+  still never moves their tables, and it notes a table that still says
+  `codesmith`. `tailbus bridge kinds` prints the kinds, one a line.
+- **Why:** a table that names `codesmith` shouldn't break on the day the
+  program is renamed. Setting `CODESMITH_DB` too means a machine whose
+  program isn't updated yet still keeps each run's sessions apart, rather
+  than sharing one database in the bridge's home. `telchar bus relay` is
+  the same program run another way, so its name alone can't say a table
+  wants the headless defaults. `bridge kinds` needs no config or daemon,
+  so Telchar's own setup can ask any installed tailbus what it supports.
+- **Costs:** the alias is dropped in a later release, and a table that
+  still says `codesmith` stops loading then. A CodeSmith program is checked
+  against Telchar 1.0.0, so the version check says to update it.
+
 ## 2026-12-01: a bridge tells each run which tailbus paths to keep away from
 
 - **Decision:** each bridge run gets the tailbus paths it has no need

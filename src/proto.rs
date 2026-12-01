@@ -247,6 +247,12 @@ pub struct RunOptions {
     /// bridge whose agent can turn MCP off gives it none of the host's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Vec<String>>,
+    /// The ID of an earlier run of the sender's to continue: its agent's
+    /// session, in the same working directory and session mode, with this
+    /// request's message as the next prompt. Only a bridge whose config
+    /// has `resume_args` can.
+    #[serde(default, rename = "continue", skip_serializing_if = "Option::is_none")]
+    pub continue_run: Option<String>,
 }
 
 /// A file held by its hash on each bus it reaches.
@@ -307,6 +313,14 @@ pub struct RunResult {
     /// out when its bridge isn't told where to look, or found nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RunUsage>,
+    /// The ID of the agent's own session for the run, as its record names
+    /// it, such as Telchar's `ses_…`: what a later request continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Warnings the agent recorded, which a run that went well otherwise
+    /// loses with its stderr.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What a run's model calls used, by the agent's own record. It's what the
