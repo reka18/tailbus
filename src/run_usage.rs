@@ -23,6 +23,11 @@ const MOST_OPENED: usize = 500;
 /// The most tools a run's usage names, and the longest name it keeps.
 const MOST_TOOL_NAMES: usize = 200;
 const MOST_TOOL_NAME: usize = 120;
+/// The most warnings a run's result carries, and the longest each is.
+const MOST_WARNINGS: usize = 20;
+const MOST_WARNING: usize = 1000;
+/// The longest session ID a run's record can name.
+const MOST_SESSION_ID: usize = 200;
 
 /// `[bridges.<agent>.usage]`: which files under a run's session directory
 /// hold the agent's record, one JSON object a line, and where in each line
@@ -57,6 +62,32 @@ pub struct UsageFrom {
     pub model: Option<String>,
     /// Where a counted line names the files its call read.
     pub opened: Option<OpenedFrom>,
+    /// A path, in any line, to the ID of the agent's session, for a result
+    /// to carry and a later request to continue. The last line's counts.
+    pub session: Option<String>,
+    /// Which lines are warnings, which a result carries: the bridge drops
+    /// stderr from a run that went well.
+    pub warnings: Option<WarningsFrom>,
+}
+
+/// `[bridges.<agent>.usage.warnings]`: the lines that are the agent's
+/// warnings, and where in each its text is.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarningsFrom {
+    /// A line is a warning when each path here has its value.
+    pub when: BTreeMap<String, String>,
+    /// The path to its text. A warning without text there is carried as
+    /// the whole line.
+    pub text: String,
+}
+
+/// What else a run's record says, besides what it used.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Notes {
+    /// The agent's session's ID, as the last line naming one said.
+    pub session: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 /// `[bridges.<agent>.usage.opened]`: the blocks of a counted line that are
@@ -98,6 +129,7 @@ impl UsageFrom {
             &self.usd_input,
             &self.usd_cache_read,
             &self.model,
+            &self.session,
         ];
         let mut named: Vec<&String> = paths
             .into_iter()
@@ -110,6 +142,13 @@ impl UsageFrom {
             }
             named.extend([&o.items, &o.name, &o.path]);
             named.extend(o.when.keys());
+        }
+        if let Some(w) = &self.warnings {
+            if w.when.is_empty() {
+                bail!("usage.warnings needs when, or every line would be a warning");
+            }
+            named.push(&w.text);
+            named.extend(w.when.keys());
         }
         if let Some(bad) = named.into_iter().find(|p| p.split('.').any(str::is_empty)) {
             bail!("usage: {bad:?} isn't a dotted path");
@@ -217,13 +256,59 @@ impl UsageFrom {
     }
 
     fn counts(&self, record: &Value) -> bool {
-        self.when.iter().all(|(path, want)| {
-            at(record, path).is_some_and(|v| match v {
-                Value::String(s) => s == want,
-                // A number or a boolean, written as it would be in JSON.
-                other => serde_json::from_str::<Value>(want).is_ok_and(|w| w == *other),
-            })
-        })
+        matches(record, &self.when)
+    }
+
+    /// The session's ID and the warnings in the lines added since
+    /// `before`, as `session` and `warnings` say where.
+    pub fn notes(&self, dir: &Path, before: &Before) -> Notes {
+        let mut notes = Notes::default();
+        if self.session.is_none() && self.warnings.is_none() {
+            return notes;
+        }
+        let Ok(matcher) = self.matcher() else {
+            return notes;
+        };
+        let mut files = files_under(dir, &matcher);
+        files.sort();
+        for file in files {
+            let from = before.get(&file).copied().unwrap_or(0);
+            let Ok(mut f) = File::open(&file) else {
+                continue;
+            };
+            let len = f.metadata().map_or(0, |m| m.len());
+            let from = if len < from { 0 } else { from };
+            if f.seek(SeekFrom::Start(from)).is_err() {
+                continue;
+            }
+            for line in BufReader::new(f).split(b'\n').map_while(Result::ok) {
+                let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(id) = self
+                    .session
+                    .as_deref()
+                    .and_then(|p| at(&record, p))
+                    .and_then(Value::as_str)
+                    .filter(|id| session_id(id))
+                {
+                    notes.session = Some(id.to_string());
+                }
+                if let Some(w) = &self.warnings
+                    && matches(&record, &w.when)
+                    && notes.warnings.len() < MOST_WARNINGS
+                {
+                    let text = match at(&record, &w.text).and_then(Value::as_str) {
+                        Some(text) => text.trim().to_string(),
+                        None => record.to_string(),
+                    };
+                    notes
+                        .warnings
+                        .push(text.chars().take(MOST_WARNING).collect());
+                }
+            }
+        }
+        notes
     }
 
     /// The files a counted line's tool calls read, added to `usage`'s, each
@@ -373,6 +458,28 @@ impl UsageFrom {
             None => false,
         }
     }
+}
+
+/// Whether each path in `when` has its value in `record`.
+fn matches(record: &Value, when: &BTreeMap<String, String>) -> bool {
+    when.iter().all(|(path, want)| {
+        at(record, path).is_some_and(|v| match v {
+            Value::String(s) => s == want,
+            // A number or a boolean, written as it would be in JSON.
+            other => serde_json::from_str::<Value>(want).is_ok_and(|w| w == *other),
+        })
+    })
+}
+
+/// Whether `id` can be a session's ID: one a later run can be given as an
+/// argument of its own, so never one that reads as a flag.
+pub fn session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MOST_SESSION_ID
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn at<'a>(record: &'a Value, path: &str) -> Option<&'a Value> {
@@ -567,6 +674,52 @@ mod tests {
         assert_eq!(u.reasoning_tokens, Some(12));
         assert_eq!(u.models, ["p/m"]);
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_telchar_run_names_its_session_and_its_warnings() {
+        let d = dir();
+        let log = d.join("usage.jsonl");
+        append(
+            &log,
+            &[r#"{"type":"step","session":"ses_old","input":1,"output":1}"#.to_string()],
+        );
+        let from = kind_usage(include_str!("bridges/telchar.toml"));
+        let before = from.before(&d);
+        append(
+            &log,
+            &[
+                r#"{"type":"warning","session":"ses_01ABC","message":"  model has no effort levels  "}"#.to_string(),
+                r#"{"type":"step","session":"ses_01ABC","input":5,"output":2}"#.to_string(),
+                // A shape not settled yet: carried whole.
+                r#"{"type":"warning","code":7}"#.to_string(),
+                r#"{"type":"step","session":"--not-an-id","input":1,"output":1}"#.to_string(),
+                "half a li".to_string(),
+            ],
+        );
+        let notes = from.notes(&d, &before);
+        assert_eq!(
+            notes.session.as_deref(),
+            Some("ses_01ABC"),
+            "only this run's, never a flag"
+        );
+        assert_eq!(
+            notes.warnings,
+            [
+                "model has no effort levels",
+                r#"{"code":7,"type":"warning"}"#
+            ]
+        );
+        // One that says neither says nothing.
+        assert_eq!(jsonl().notes(&d, &Before::new()), Notes::default());
+        fs::remove_dir_all(&d).unwrap();
+        let mut bad = kind_usage(include_str!("bridges/telchar.toml"));
+        bad.warnings.as_mut().unwrap().when.clear();
+        assert!(
+            bad.check().is_err(),
+            "a warning has to be told from other lines"
+        );
+        assert!(session_id("ses_01K.x-y") && !session_id("-x") && !session_id("a b"));
     }
 
     #[test]

@@ -342,6 +342,9 @@ pub fn tagged_as(item: &Item, inline: bool) -> String {
                 let _ = write!(attrs, " usd=\"{usd:.4}\"");
             }
         }
+        if let Some(id) = &r.session_id {
+            let _ = write!(attrs, " session-id=\"{}\"", attr(id));
+        }
     }
     // Tagged as this program's, and a body can't close its tag early.
     let tag = crate::config::app().name;
@@ -349,6 +352,9 @@ pub fn tagged_as(item: &Item, inline: bool) -> String {
     let mut out = format!("<{tag}-message {attrs}>\n{}\n", close(&m.body));
     if let Some(tail) = m.result().and_then(|r| r.stderr_tail.as_ref()) {
         let _ = writeln!(out, "<{tag}-stderr>\n{}\n</{tag}-stderr>", close(tail));
+    }
+    for warning in m.result().map_or(&[][..], |r| &r.warnings) {
+        let _ = writeln!(out, "<{tag}-warning>{}</{tag}-warning>", close(warning));
     }
     for a in m.attachments() {
         let text = a.path.as_deref().filter(|_| inline).and_then(inline_text);

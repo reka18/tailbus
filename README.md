@@ -363,7 +363,7 @@ before 1.0.0, still works for one release and gets the same defaults.
 | `shutdown_grace_secs` | How long a stop gives runs already going. Default 10. |
 | `model` | What `{MODEL}` means when a request doesn't name one. |
 | `stderr_tail_bytes` | The most stderr a result carries. Default 4096. |
-| `log_retention_days` | Days to keep each run's log. Default 14. |
+| `log_retention_days` | Days to keep each run's archive. Default 30. |
 | `options` | What a request may ask for, as a table. Left out, it may ask for nothing. See [Per-request options](#per-request-options). |
 | `env` | More environment variables, as a table. A value can name the run's places, such as `{SESSION_DIR}` or `{RUN_DIR}`, but never the message. |
 | `secrets` | Environment variables read from files, as a table, such as `GH_TOKEN = "/path/to/token"`. Each file must be yours, readable only by you (`chmod 600`). They're read for each run, so a new token needs no restart. |
@@ -416,8 +416,10 @@ Stderr also loses anything that looks like a credential: common token formats,
 `Bearer` values, private keys, and values of words like `token=`. That's a net
 for what the bridge wasn't told about, and it can't catch everything.
 
-**Sessions.** A fresh session gets a new session directory and `TMPDIR`, and
-both are deleted after the run. Runs still share `home` and
+**Sessions.** A fresh session gets a new session directory and `TMPDIR`.
+Neither is deleted after the run: both are kept, packed with the rest of
+the run into `runs/<time>-<run id>.tar.gz`, until `log_retention_days`
+passes (see [docs/bridges.md](docs/bridges.md#whats-kept)). Runs still share `home` and
 `working_directory`, so **a file a run leaves in either can reach later runs**.
 A sender's `per-sender` runs go one at a time, whatever `max_concurrent`
 says, because omp forks a conversation that two runs continue at once. Other
@@ -473,7 +475,7 @@ models = ["some/other-model"]
 | `workdir` | `options.workdirs`, and `working_directory` | A directory to run in. |
 | `model` | `options.models`, and `model` | Needs `{MODEL}` in `args`. |
 | `effort` | `options.efforts`, with `{EFFORT}` in `options.effort_args` | How hard it thinks, such as `high`. The arguments are added only when a request names one. |
-| `log` | Always | `false` keeps no log of the run once it's answered, for a caller that keeps its own record. |
+| `log` | Always | `true` also copies a Claude Code run's transcripts into its archive. Every run is kept either way, so `false` asks for nothing less. |
 
 Be careful what `tools` promises. Telchar's `--tools` offers only the
 tools it names and denies every other one, MCP tools included. A flag such
@@ -485,9 +487,13 @@ enforced.
 Every reply from a bridge carries its result beside the text: `status` (`ok`,
 `failed`, `timeout`, `refused` or `cancelled`), `exit_code`, `duration_ms`,
 `run_id`, what `applied`, and on a failure `stderr_tail`. A run's ID is its
-request's message ID, so a sender knows it from the start. Each run's full
-stdout and stderr, its options and its result are kept in
-`~/.local/state/tailbus/bridge/<agent>/log/<run id>/`, with secrets out.
+request's message ID, so a sender knows it from the start. A bridge whose
+`usage` says where also gives `session_id`, its agent's own session's ID,
+and `warnings`, what the agent recorded as warnings, since a run that went
+well loses its stderr. Each run's full stdout and stderr, its options, its
+result and its session are kept in
+`~/.local/state/tailbus/bridge/<agent>/runs/<time>-<run id>.tar.gz`, with
+secrets out of the output, until `log_retention_days` passes.
 
 ### When a run needs to ask
 
@@ -540,6 +546,8 @@ cache_write = "cache_write"
 reasoning = "reasoning"
 usd = "usd"                     # billed cost; "usd_estimated" for an estimate
 model = "model"
+session = "session"             # in any line: the session's ID, for session_id
+warnings = { when = { type = "warning" }, text = "message" }
 ```
 
 Paths into a line are dotted. A line counts when everything in `when`
@@ -548,7 +556,12 @@ Code does, needs `dedupe`, a path that names the call: the last line with each
 name counts. A session kept between runs counts only the lines a run adds. A run
 that fails or times out still reports what it spent. The bridge never follows
 a link out of the session. It's the agent's own word, so it's for costs,
-never for what's allowed. `tailbus call --verbose` prints it, `--json`
+never for what's allowed. `session` names where any line gives the
+agent's session's ID, and the last one the run wrote is the result's
+`session_id`. `warnings` says which lines are warnings, and where each one's
+text is: a warning with no text there is carried as its whole line. Up to 20
+go in the result's `warnings`, with secrets out, and `tailbus call` prints
+them to stderr. `tailbus call --verbose` prints the usage, `--json`
 includes it, and a session sees it in the reply's tag.
 
 ### Calling an agent from a script

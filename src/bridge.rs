@@ -1851,6 +1851,9 @@ struct Finished {
     stderr_tail: Option<String>,
     attachment: Option<Attachment>,
     usage: Option<Box<RunUsage>>,
+    /// The agent's session's ID, and the warnings it recorded.
+    session_id: Option<String>,
+    warnings: Vec<String>,
 }
 
 impl Finished {
@@ -1862,6 +1865,8 @@ impl Finished {
             stderr_tail: None,
             attachment: None,
             usage: None,
+            session_id: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -2480,6 +2485,8 @@ impl Bridge {
                 applied: None,
                 full_reply: None,
                 usage: None,
+                session_id: None,
+                warnings: Vec::new(),
             };
             let ext = Extras {
                 result: Some(result),
@@ -2609,6 +2616,8 @@ impl Bridge {
             applied: plan.map(Plan::applied),
             full_reply: done.attachment.as_ref().map(|a| a.sha256.clone()),
             usage: done.usage.map(|u| *u),
+            session_id: done.session_id,
+            warnings: done.warnings,
         };
         let log = RunLog {
             sender: msg.from.clone(),
@@ -2946,6 +2955,7 @@ impl Bridge {
                 done.status = RunStatus::Timeout;
                 if let (Some(from), Some(before)) = (&self.cfg.usage, &before) {
                     done.usage = from.read(&session_dir, before).map(Box::new);
+                    self.take_notes(&mut done, from.notes(&session_dir, before));
                 }
                 return Ok(Outcome::Abandoned(done));
             }
@@ -2980,6 +2990,7 @@ impl Bridge {
         // Tokens spent are spent, however the run ended.
         if let (Some(from), Some(before)) = (&self.cfg.usage, &before) {
             done.usage = from.read(&session_dir, before).map(Box::new);
+            self.take_notes(&mut done, from.notes(&session_dir, before));
             if done.usage.is_none() {
                 self.log(format!(
                     "{}: no usage found in the session by [bridges.{}.usage]",
@@ -2988,6 +2999,18 @@ impl Bridge {
             }
         }
         Ok(Outcome::Finished(done))
+    }
+
+    /// The session's ID and the warnings a run's record named, with
+    /// secrets out of the warnings.
+    fn take_notes(&self, done: &mut Finished, notes: crate::run_usage::Notes) {
+        done.session_id = notes.session;
+        let mut scrubber = Scrubber::default();
+        done.warnings = notes
+            .warnings
+            .iter()
+            .map(|w| scrubber.line(&self.redact(w)))
+            .collect();
     }
 
     /// Copies a run's output to its log with secrets out. Stderr, which
@@ -4424,6 +4447,42 @@ mod tests {
         assert!((usage.usd.unwrap() - 0.75).abs() < 1e-12);
         assert_eq!(usage.models, ["x/flash"]);
         bridge.stop().unwrap();
+    }
+
+    /// Where a Telchar-like agent records its session and warnings.
+    const NAMES_ITS_SESSION: &str = r#"[usage]
+        files = "usage.jsonl"
+        when = { type = "step" }
+        input = "input"
+        output = "output"
+        session = "session"
+        warnings = { when = { type = "warning" }, text = "message" }"#;
+
+    #[test]
+    fn a_result_names_the_agents_session_and_carries_its_warnings() {
+        let rig = Rig::new();
+        let script = r#"log="$1/usage.jsonl"
+            echo '{"type":"warning","session":"ses_9","message":"no effort levels; key sk-ant-api03-abcdefghijklmnopqrstuvwxyz"}' >> "$log"
+            echo '{"type":"step","session":"ses_9","input":3,"output":1}' >> "$log"
+            echo 'ignored on success' >&2
+            echo done"#;
+        let bridge = rig.start(rig.settings(script, NAMES_ITS_SESSION));
+        let reply = rig.reply_item(&rig.ask("go"));
+        bridge.stop().unwrap();
+        let result = reply.msg.result().unwrap();
+        assert_eq!(result.status, RunStatus::Ok);
+        assert_eq!(result.stderr_tail, None);
+        assert_eq!(result.session_id.as_deref(), Some("ses_9"));
+        assert_eq!(result.warnings.len(), 1);
+        let warning = &result.warnings[0];
+        assert!(
+            warning.starts_with("no effort levels") && !warning.contains("abcdefghij"),
+            "{warning}"
+        );
+        // A session sees both in the reply's tag.
+        let shown = format::messages_for_agent(&[reply.clone().into()], format::Tools::Mcp);
+        assert!(shown.contains("session-id=\"ses_9\""), "{shown}");
+        assert!(shown.contains("-warning>no effort levels"), "{shown}");
     }
 
     #[test]

@@ -83,6 +83,12 @@ earlier steps out of the answer. Its usage comes from `--usage-log`, one
 line per model step; the files a run read aren't named yet, because Telchar
 writes each tool call on a line of its own.
 
+Every line of that log names the run's Telchar session, as `"session":
+"ses_…"`, and the reply's result carries it as `session_id`. A line of type
+`warning` is one of Telchar's warnings: the result carries its `message`, or
+the whole line if it has none, in `warnings`, since the bridge drops stderr
+from a run that went well.
+
 `kind = "codesmith"` still works for one release. It gets Telchar's
 defaults, so point `command` at the `telchar` program. It also sets
 `CODESMITH_DB` to the same database, so a CodeSmith program not yet updated

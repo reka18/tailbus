@@ -14,6 +14,27 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: a result names its agent's session and carries its warnings
+
+- **Decision:** a bridge's `usage` table can say where its agent's log
+  names the session (`session`, a path in any line) and which lines are
+  warnings (`warnings`, with `when` and the path to the `text`). The
+  result then carries `session_id`, from the last line that named one, and
+  up to 20 `warnings`, with secrets out. A warning with no text at that
+  path is carried as its whole line. Telchar's defaults read `session`,
+  and any line of type `warning` with its `message`. `tailbus call` prints
+  warnings to stderr, and a session sees both in the reply's tag.
+- **Why:** a later request needs the session's ID to continue it, and it's
+  already in every line of Telchar's usage log, which the bridge reads. A
+  run that went well loses its stderr, so a warning written there never
+  reached the sender. Reading both by config, as usage is read, keeps
+  them out of kind-specific code. Telchar's warning shape isn't settled,
+  so it's matched loosely, and nothing is lost when it changes.
+- **Also:** the README said a fresh run's session directory is deleted
+  after the run, and that `log_retention_days` defaults to 14. Both were
+  stale: everything is kept, packed into `runs/<time>-<run id>.tar.gz`,
+  for 30 days by default.
+
 ## 2026-12-01: a telchar kind, with codesmith kept as another name for a release
 
 - **Decision:** CodeSmith is renamed Telchar from 1.0.0: its program is

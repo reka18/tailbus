@@ -307,6 +307,14 @@ pub struct RunResult {
     /// out when its bridge isn't told where to look, or found nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RunUsage>,
+    /// The ID of the agent's own session for the run, as its record names
+    /// it, such as Telchar's `ses_…`: what a later request continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Warnings the agent recorded, which a run that went well otherwise
+    /// loses with its stderr.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What a run's model calls used, by the agent's own record. It's what the

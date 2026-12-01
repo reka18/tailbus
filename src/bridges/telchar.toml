@@ -43,3 +43,12 @@ cache_write = "cache_write"
 reasoning = "reasoning"
 usd = "usd"
 model = "model"
+# Every line names the run's session, which the result carries, and which a
+# later request can continue.
+session = "session"
+
+# A warning's shape isn't settled, so any line of type "warning" is one,
+# with its text in `message`, or else the whole line.
+[usage.warnings]
+when = { type = "warning" }
+text = "message"

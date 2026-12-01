@@ -604,6 +604,8 @@ mod tests {
             applied: None,
             full_reply: Some(ext.attachments[0].sha256.clone()),
             usage: None,
+            session_id: None,
+            warnings: Vec::new(),
         });
         let draft = Draft {
             reply_to: Some(new_id()),
