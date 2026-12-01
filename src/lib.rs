@@ -6,6 +6,7 @@
 mod alert;
 mod ask;
 mod attach;
+mod auth;
 mod bridge;
 mod bus;
 mod call;

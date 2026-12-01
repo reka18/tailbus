@@ -120,7 +120,10 @@ Each decision has a short why, so it survives later simplification.
      one are accepted. An allowlist adds others, which is how accounts can
      differ across machines.
    - Locally, the Unix socket accepts only processes running as the same OS
-     user, which the bus checks on each connection.
+     user, which the bus checks on each connection. Each request on it also
+     carries a token for one agent, or for the owner, made from a secret
+     in the state directory, and the daemon serves only that agent
+     ([docs/bus.md](docs/bus.md#who-a-client-is)).
    - The receiving bus overwrites the sender's machine with what `whois`
      reports, so a sender can't claim to be on another machine.
    - *Why:* WireGuard already proves who each machine is, so no tokens are
@@ -1222,7 +1225,8 @@ user runs on their repos, which follows the essay.
 ## Security model
 
 - **Transport:** WireGuard (Tailscale) between machines, and a Unix socket
-  limited to your OS user on each machine.
+  limited to your OS user on each machine. On the socket, each client is
+  one agent, by its token, or the owner.
 - **Who can send:** machines owned by the same Tailscale account by default,
   plus an explicit allowlist. Each message records the sender's machine and
   owner as Tailscale reported them.
@@ -1236,7 +1240,10 @@ user runs on their repos, which follows the essay.
   one of your own Macs, never from the local socket or another owner's
   machine.
 - **Not defended:** a compromised machine on your own tailnet. It already
-  has your Tailscale identity.
+  has your Tailscale identity. Nor a process of your own user's that reads
+  the bus's secret: it can make any token. Runs are told to keep away from
+  it, which an agent with a shell can step around. Doors, in accounts of
+  their own, are the boundary the OS enforces.
 
 ## Phases
 

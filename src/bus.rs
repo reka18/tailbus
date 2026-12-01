@@ -24,7 +24,7 @@ use crate::proto::{
     Pipe, PipeStage, Plan, Receipt, ReceiptBatch, SendState, StoreResult, StoreResults,
     StoreStatus,
 };
-use crate::store::{Acked, Due, Incoming, Store, Stored, machine_part, name_part};
+use crate::store::{Acked, Due, Incoming, Outgoing, Store, Stored, machine_part, name_part};
 use crate::usage;
 use crate::util::{Address, is_id, new_id, now_ms, valid_name};
 
@@ -1524,9 +1524,7 @@ impl Bus {
                 item: Box::new(item),
             }));
         }
-        let Some(sent) = self.db().outgoing(id)? else {
-            bail!("{agent} sent no message {id}");
-        };
+        let sent = self.own_outgoing(agent, id)?;
         Ok(match sent.state {
             SendState::Failed | SendState::Stale => Some(Awaited::Undelivered {
                 why: sent.error.unwrap_or_else(|| "not delivered".into()),
@@ -1554,6 +1552,14 @@ impl Bus {
 
     /// Asks the bridge that has one of `agent`'s runs to cancel it. Only a
     /// run this agent sent can be named here, and the bridge checks too.
+    /// The message `id` that `agent` sent, or why there's none.
+    pub fn own_outgoing(&self, agent: &str, id: &str) -> Result<Outgoing> {
+        self.db()
+            .outgoing(id)?
+            .filter(|o| name_part(&o.msg.from) == agent)
+            .with_context(|| format!("{agent} sent no message {id}"))
+    }
+
     pub fn cancel_run(&self, agent: &str, run: &str) -> Result<Sent> {
         let sent = self
             .db()
@@ -2156,6 +2162,22 @@ impl Bus {
                 crate::store::ThreadEntry::Out(m) => Item::from(m),
             })
             .collect())
+    }
+
+    /// The messages in `id`'s thread that are to or from `agent` here: its
+    /// own part of the conversation, and nothing between other agents.
+    pub fn thread_of(&self, agent: &str, id: &str) -> Result<Vec<Item>> {
+        let here = self.me()?.machine;
+        let ours = |addr: &str| name_part(addr) == agent && machine_part(addr) == here;
+        let entries: Vec<Item> = self
+            .thread(id)?
+            .into_iter()
+            .filter(|i| ours(&i.msg.to) || ours(&i.msg.from))
+            .collect();
+        if entries.is_empty() {
+            bail!("{agent} has no message {id}");
+        }
+        Ok(entries)
     }
 
     /// Agents on this machine and on every online peer whose bus answers.

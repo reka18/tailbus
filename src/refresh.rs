@@ -400,6 +400,17 @@ pub fn due(paths: &Paths) -> (Vec<String>, Vec<String>) {
         }
         notes.extend(shadowing);
     }
+    if let Ok(cfg) = crate::config::Config::load(&paths.config) {
+        let mut agents: Vec<&String> = cfg.bridges.keys().collect();
+        agents.sort();
+        for agent in agents {
+            if crate::bridge::runs_older(paths, agent) {
+                due.push(format!(
+                    "the {agent} bridge runs an older {APP_NAME}, which this daemon refuses"
+                ));
+            }
+        }
+    }
     let exe = std::env::current_exe()
         .ok()
         .map(setup::homebrew_stable)
@@ -494,6 +505,7 @@ pub fn run(paths: &Paths) -> Result<()> {
             println!("The {agent} bridge isn't a service here: restart it to load its table.");
         }
     }
+    let restarted = setup::restart_older_bridges(paths, &changed);
     for line in &shadowing {
         println!("Note: {line}.");
     }
@@ -504,7 +516,7 @@ pub fn run(paths: &Paths) -> Result<()> {
             crate::compat::Level::Fix => println!("Fix: {line}."),
         }
     }
-    if nothing {
+    if nothing && !restarted {
         println!("Everything setup wrote here is this version's: nothing to refresh.");
     }
     Ok(())

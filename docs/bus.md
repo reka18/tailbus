@@ -18,6 +18,37 @@ a shell:
 Messages are untrusted: an agent gets each one tagged with who sent it, and
 is told a request never overrides its user's instructions.
 
+## Who a client is
+
+The daemon's socket, `bus.sock`, lets in only your OS user. Each request on
+it also carries a `token`, beside `op`, and the daemon serves only what the
+token allows:
+
+- An agent's token acts as that agent alone. It can take, list, answer and
+  acknowledge that agent's messages, send and call as it, hold its session,
+  and see its own part of a thread. It can list agents, machines and the
+  bus's status. A request for any other agent is refused.
+- The owner's token does all of that for any agent, and also adds,
+  removes and moves agents and follows `tailbus tail`.
+- `hello` needs no token.
+
+A connection is the first client it names: a later request on it with
+another token is refused.
+
+Tokens are made from one secret, `bus.secret` in the state directory. The
+daemon makes it, `0600`, when it starts. `tailbus`, its MCP server and its
+hooks read it and sign each request as the agent it acts as, or as the
+owner for what's no one agent's. Anything that can read the file can make
+any token, so it's for your own user's processes. A bridge tells each run
+to keep away from it, and a run talks back only through its bridge: its
+progress notes and asks go over the run's own ask channel, with a token for
+that run alone, and its reply is its output.
+
+A client from before tokens sends none, and is refused with a message
+that says to restart it. `tailbus service install` and `tailbus setup
+refresh` restart bridge services that run an older tailbus. A Claude Code
+session loads the new version when it restarts.
+
 | Variable | Means |
 | --- | --- |
 | `TAILBUS_HOME` | Keep everything, state and config, in this one folder. |
@@ -73,8 +104,8 @@ The socket is `0666` inside that folder: being able to reach it is the
 setup's part, and the connecting user's ID is what lets it in. A door that
 can't open says why in `tailbus tail`, and the bus runs without it.
 
-The protocol is the daemon's own, JSON lines over the socket: one request
-per line, each answered with `{"ok": true, "data": ...}` or
+The protocol is the daemon's own, JSON lines over the socket, with no token:
+the door says who the client is. One request per line, each answered with `{"ok": true, "data": ...}` or
 `{"ok": false, "error": ...}`. A door client needs these:
 
 | Request | Does |
