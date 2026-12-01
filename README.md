@@ -22,7 +22,7 @@ itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
 agents answering each other forever, permission alerts on your Macs,
 [`/pipe`](#pipe), which hands a whole task to an agent on another machine
 and gets back a reviewed result, [bridges](#headless-agents), which answer
-messages with a headless agent such as CodeSmith, pi or omp, and doors, which let an
+messages with a headless agent such as Telchar, pi or omp, and doors, which let an
 agent in another OS account take part. The Claude Code plugin also carries
 the `acr`, `review` and `review-score` skills, which a session runs itself.
 
@@ -323,27 +323,29 @@ installs `~/.claude/skills/pipe`, so `/pipe` works as typed.
 ## Headless agents
 
 `tailbus bridge` answers an agent's messages by running a headless CLI
-agent, such as [CodeSmith](https://github.com/reka18/codesmith), once per message. What it prints is the reply. Describe
+agent, such as [Telchar](https://github.com/reka18/telchar-code), once per message. What it prints is the reply. Describe
 the agent in `~/.config/tailbus/config.toml`, in a table named for its bus
 agent:
 
 ```toml
-[bridges.codesmith]
+[bridges.telchar]
 owner = "you@example.com"
-command = "/opt/homebrew/bin/codesmith"
+command = "/opt/homebrew/bin/telchar"
 args = ["run", "--output", "final", "-m", "some/model", "--no-tools"]
 working_directory = "/Users/you/agent-home/workspace"
 home = "/Users/you/agent-home/home"
 path = "/opt/homebrew/bin:/usr/bin:/bin"
-env = { CODESMITH_DB = "{SESSION_DIR}/codesmith.db" }
+env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
 ```
 
-`--output final` makes the reply only the run's final answer (CodeSmith
-0.7.0 and later), and `CODESMITH_DB` gives each run its own session
-database. The model's provider and key go in CodeSmith's config in `home`.
-For CodeSmith, Claude Code, omp and pi, `kind = "codesmith"` (or `"claude"`,
-`"omp"`, `"pi"`) gives tailbus's defaults for that agent, so the table says
-only what's this machine's; see [docs/bridges.md](docs/bridges.md).
+`--output final` makes the reply only the run's final answer, and
+`TELCHAR_DB` gives each run its own session database. The model's provider
+and key go in Telchar's config in `home`. For Telchar, Claude Code, omp and
+pi, `kind = "telchar"` (or `"claude"`, `"omp"`, `"pi"`) gives tailbus's
+defaults for that agent, so the table says only what's this machine's; see
+[docs/bridges.md](docs/bridges.md). `kind = "codesmith"`, Telchar's name
+before 1.0.0, still works for one release and gets the same defaults.
+`tailbus bridge kinds` lists the kinds, one a line.
 
 | Setting | Means |
 | --- | --- |
@@ -386,6 +388,7 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 | `tailbus bridge install <agent>` | Start it now and at every login (macOS, launchd), replacing a running one. |
 | `tailbus bridge uninstall <agent>` | Stop it and stop starting it at login. |
 | `tailbus bridge status [agent]` | Show whether it's up, what's running, and its last failure. |
+| `tailbus bridge kinds` | List the kinds a table can name, one a line. |
 | `tailbus bridge log <agent> <run id>` | Show what's kept of a run. `--stdout` and `--stderr` print its output. |
 
 Its log is `~/.local/state/tailbus/bridge/<agent>/bridge.log`. Run `bridge
@@ -445,13 +448,13 @@ options runs just as the table says, and the owner check comes before any
 option is read.
 
 ```toml
-[bridges.codesmith]
+[bridges.telchar]
 model = "some/default-model"
 args = ["run", "--output", "final", "-m", "{MODEL}", "--usage-log", "{SESSION_DIR}/usage.jsonl"]
 continue_args = ["--continue"]
-env = { CODESMITH_DB = "{SESSION_DIR}/codesmith.db" }
+env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
 
-[bridges.codesmith.options]
+[bridges.telchar.options]
 tools = ["read", "grep", "glob"]
 tools_args = ["--tools", "{TOOLS}"]
 efforts = ["low", "medium", "high"]
@@ -472,7 +475,7 @@ models = ["some/other-model"]
 | `effort` | `options.efforts`, with `{EFFORT}` in `options.effort_args` | How hard it thinks, such as `high`. The arguments are added only when a request names one. |
 | `log` | Always | `false` keeps no log of the run once it's answered, for a caller that keeps its own record. |
 
-Be careful what `tools` promises. CodeSmith's `--tools` offers only the
+Be careful what `tools` promises. Telchar's `--tools` offers only the
 tools it names and denies every other one, MCP tools included. A flag such
 as omp's `--tools` doesn't limit MCP tools, so naming connectors in
 `options.tools` means the agent has to enforce the list too. For omp that's
@@ -524,10 +527,10 @@ isn't released yet.
 An agent that writes a line of JSON to its session for each model call can
 say what a run really used. Tell its bridge where the numbers are, and every
 result gets a `usage`: the calls, input, output, cache reads and writes, and
-what the agent says it cost. For CodeSmith's `--usage-log`:
+what the agent says it cost. For Telchar's `--usage-log`:
 
 ```toml
-[bridges.codesmith.usage]
+[bridges.telchar.usage]
 files = "**/usage.jsonl"        # under {SESSION_DIR}, which args or env must use
 when = { type = "step" }        # one line per model step
 input = "input"                 # input not read from a cache
@@ -555,7 +558,7 @@ prints any stderr tail to stderr, and exits by status. Scripts can run as many
 as they like at once: each gets the reply to its own request.
 
 ```sh
-tailbus call codesmith@server "Review this" --attach change.diff \
+tailbus call telchar@server "Review this" --attach change.diff \
   --tools read,grep --model some/other-model --run-timeout 900
 ```
 

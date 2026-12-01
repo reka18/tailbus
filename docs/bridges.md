@@ -16,7 +16,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 
 | Setting | Means |
 | --- | --- |
-| `kind` | `"claude"`, `"codesmith"`, `"omp"` or `"pi"`: an agent tailbus ships defaults for, in `src/bridges/`: its args, options, environment and usage come from there, and the table says only what's this machine's. |
+| `kind` | `"claude"`, `"omp"`, `"pi"` or `"telchar"`: an agent tailbus ships defaults for, in `src/bridges/`: its args, options, environment and usage come from there, and the table says only what's this machine's. `"codesmith"` is Telchar's name before 1.0.0, kept for one release. `tailbus bridge kinds` lists them all, one a line. |
 | `owner` | Who a message must come from: the bus's `owner`. Required. |
 | `command`, `args` | What to run. `args` can use the placeholders below. |
 | `extra_args` | More arguments, after `args`: what this machine adds to its kind's defaults, such as a provider's extension. |
@@ -64,32 +64,43 @@ is due, and `setup refresh` names keys in a `kind` table that keep a newer
 default from it.
 
 tailbus is tested with particular versions of the agent CLIs it drives:
-Claude Code 2.1.325, pi 1.5.2, node 22.22.1 and 24.22.0, and CodeSmith 0.8.0. `setup refresh`
+Claude Code 2.1.325, pi 1.5.2, node 22.22.1 and 24.22.0, and Telchar 1.0.0. `setup refresh`
 and the daemon, as it starts, ask each bridge's agent for its version. One
 older than tested is something to fix; one newer is only noted.
 
-A `codesmith` bridge needs CodeSmith 0.7.0 or later, whose `--output final`
-keeps the narration of earlier steps out of the answer. It must say
-`kind = "codesmith"`: refresh doesn't move a
-table to it by its command, since `codesmith bus relay` is the same program
-run another way. Each run gets its own session database
-(`CODESMITH_DB`, in the session directory); for a per-sender session, set
-`continue_args = ["--continue"]`. Its usage comes from `--usage-log`, one
-line per model step; the files a run read aren't named yet, because CodeSmith
+### Telchar
+
+Telchar is CodeSmith renamed, from 1.0.0. Its program is `telchar`, with
+the same arguments `codesmith` took, and its database is `TELCHAR_DB` in
+place of `CODESMITH_DB`.
+
+A `telchar` bridge must say `kind = "telchar"`: refresh doesn't move a
+table to it by its command, since `telchar bus relay` is the same program
+run another way. Each run gets its own session database (`TELCHAR_DB`, in
+the session directory); for a per-sender session, set
+`continue_args = ["--continue"]`. `--output final` keeps the narration of
+earlier steps out of the answer. Its usage comes from `--usage-log`, one
+line per model step; the files a run read aren't named yet, because Telchar
 writes each tool call on a line of its own.
 
-A headless CodeSmith run (0.7.0 and later) refuses shell commands that reach
-outside its working directory, such as `git -C` into another repository or
-writing a file there by name. For work in a repository, list it in
-`options.workdirs` and have the request name it as `workdir`, so the run
-starts inside it. CodeSmith no longer reads settings from a repository
-itself: per-repository settings go in the bridge home's
-`~/.config/codesmith/projects/`, beside its global config.
+`kind = "codesmith"` still works for one release. It gets Telchar's
+defaults, so point `command` at the `telchar` program. It also sets
+`CODESMITH_DB` to the same database, so a CodeSmith program not yet updated
+still gets one per run, though the version check asks for Telchar 1.0.0.
+`setup refresh` says when a table still names it.
 
-A bridge can also hand a message to a live CodeSmith session, with no kind:
-`command` is `codesmith` and `args` are `["bus", "relay", "--to", "NAME",
+A headless Telchar run refuses shell commands that reach outside its
+working directory, such as `git -C` into another repository or writing a
+file there by name. For work in a repository, list it in
+`options.workdirs` and have the request name it as `workdir`, so the run
+starts inside it. Telchar doesn't read settings from a repository itself:
+per-repository settings go in the bridge home's Telchar config, beside its
+global config.
+
+A bridge can also hand a message to a live Telchar session, with no kind:
+`command` is `telchar` and `args` are `["bus", "relay", "--to", "NAME",
 "--from", "{SENDER}", "--id", "{ID}"]`. A repeat of the same `{ID}` gets the
-first answer. CodeSmith's own docs/tailbus.md describes it.
+first answer. Telchar's own docs/tailbus.md describes it.
 
 ## Tools and MCP
 

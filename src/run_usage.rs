@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn a_codesmith_run_counts_its_steps_not_its_tool_calls() {
+    fn a_telchar_run_counts_its_steps_not_its_tool_calls() {
         let d = dir();
         append(
             &d.join("usage.jsonl"),
@@ -557,7 +557,7 @@ mod tests {
                 r#"{"type":"step","session":"s","model":"p/m","reason":"stop","input":300,"output":60,"cache_read":2000,"cache_write":0,"reasoning":0,"time":2}"#.to_string(),
             ],
         );
-        let u = kind_usage(include_str!("bridges/codesmith.toml"))
+        let u = kind_usage(include_str!("bridges/telchar.toml"))
             .read(&d, &Before::new())
             .unwrap();
         assert_eq!(u.calls, 2, "a tool line isn't a model call");

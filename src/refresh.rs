@@ -142,6 +142,13 @@ pub fn bridges(doc: &mut toml_edit::DocumentMut) -> Result<(Vec<Moved>, Vec<Stri
             toml::from_str(&text).with_context(|| format!("reading [bridges.{agent}]"))?;
         if let Some(kind) = old.get("kind").and_then(|k| k.as_str()) {
             let kind: Option<Kind> = toml::Value::String(kind.to_string()).try_into().ok();
+            if kind == Some(Kind::Codesmith) {
+                shadowing.push(format!(
+                    "[bridges.{agent}] says kind = \"codesmith\", the name Telchar had before \
+                     1.0.0, which a later {APP_NAME} drops: say kind = \"telchar\", with command \
+                     the telchar program"
+                ));
+            }
             if let Some(kind) = kind {
                 let shadows = shadowed(&old, kind)?;
                 if !shadows.is_empty() {
@@ -159,6 +166,7 @@ pub fn bridges(doc: &mut toml_edit::DocumentMut) -> Result<(Vec<Moved>, Vec<Stri
             .get("command")
             .and_then(|c| c.as_str())
             .and_then(|c| Kind::of(Path::new(c)))
+            .filter(|k| k.moved_by_command())
         else {
             continue;
         };
@@ -188,7 +196,7 @@ fn table_text(item: &toml_edit::Item) -> String {
 /// The keys of a table in kind form that set something its kind's defaults
 /// set otherwise.
 fn shadowed(old: &toml::Value, kind: Kind) -> Result<Vec<String>> {
-    let defaults: toml::Value = toml::from_str(kind.defaults())?;
+    let defaults = kind.table()?;
     let mut out = Vec::new();
     let Some(old) = old.as_table() else {
         return Ok(out);
@@ -219,7 +227,7 @@ fn edit_value(v: &toml::Value) -> Result<toml_edit::Item> {
 
 /// The kind-form table for an old one, and what moving it did.
 fn moved_table(agent: &str, old: &toml::Value, kind: Kind) -> Result<(toml_edit::Table, Moved)> {
-    let defaults: toml::Value = toml::from_str(kind.defaults())?;
+    let defaults = kind.table()?;
     let mut done = Moved {
         agent: agent.to_string(),
         kind: kind.name().to_string(),
@@ -638,6 +646,29 @@ args = ["--go"]
         assert_eq!(shadowing.len(), 1);
         assert!(
             shadowing[0].contains("sets max_concurrent, options.efforts"),
+            "{}",
+            shadowing[0]
+        );
+    }
+
+    #[test]
+    fn a_telchar_table_is_never_moved_by_its_command_and_the_old_name_is_noted() {
+        // `telchar bus relay` is the same program run another way.
+        let relay = "[bridges.live]\nowner = \"me\"\ncommand = \"/bin/telchar\"\n\
+                     args = [\"bus\", \"relay\", \"--to\", \"x\"]\n\n\
+                     [bridges.old]\nowner = \"me\"\ncommand = \"/bin/codesmith\"\n\
+                     args = [\"run\"]\n";
+        let (out, moved, shadowing) = refreshed(relay);
+        assert!(moved.is_empty() && shadowing.is_empty());
+        assert_eq!(out, relay, "unchanged");
+        let old =
+            "[bridges.cs]\nkind = \"codesmith\"\nowner = \"me\"\ncommand = \"/bin/codesmith\"\n";
+        let (out, moved, shadowing) = refreshed(old);
+        assert!(moved.is_empty());
+        assert_eq!(out, old, "unchanged");
+        assert_eq!(shadowing.len(), 1);
+        assert!(
+            shadowing[0].contains("kind = \"telchar\""),
             "{}",
             shadowing[0]
         );

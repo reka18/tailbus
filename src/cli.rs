@@ -234,6 +234,8 @@ enum BridgeCmd {
     Uninstall { agent: String },
     /// Show how the bridges in the config are doing.
     Status { agent: Option<String> },
+    /// List the kinds a bridge's table can name, one a line.
+    Kinds,
     /// Show what's kept of a run: its record, or its output.
     Log {
         agent: String,
@@ -302,6 +304,14 @@ fn agent_name(explicit: Option<String>) -> Result<String> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
+    // Needs nothing set up, so a program setting up a bridge can always ask.
+    if let Cmd::Bridge {
+        command: BridgeCmd::Kinds,
+    } = cli.command
+    {
+        bridge::print_kinds();
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = Paths::find()?;
     paths.check_socket()?;
     let socket = paths.socket();
@@ -353,6 +363,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             BridgeCmd::Install { agent, now } => setup::bridge_install(&paths, &agent, now)?,
             BridgeCmd::Uninstall { agent } => setup::bridge_uninstall(&paths, &agent)?,
             BridgeCmd::Status { agent } => bridge::status(&paths, agent.as_deref())?,
+            BridgeCmd::Kinds => bridge::print_kinds(),
             BridgeCmd::Log {
                 agent,
                 run_id,

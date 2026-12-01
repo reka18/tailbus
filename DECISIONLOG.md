@@ -14,6 +14,27 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: a telchar kind, with codesmith kept as another name for a release
+
+- **Decision:** CodeSmith is renamed Telchar from 1.0.0: its program is
+  `telchar` and its database `TELCHAR_DB`. A bridge says
+  `kind = "telchar"` for its defaults, in `src/bridges/telchar.toml`.
+  `kind = "codesmith"` still works for one release and gets the same
+  defaults, plus `CODESMITH_DB` set to the same database. `Kind::of` knows
+  both programs by name, which the version check uses, but `setup refresh`
+  still never moves their tables, and it notes a table that still says
+  `codesmith`. `tailbus bridge kinds` prints the kinds, one a line.
+- **Why:** a table that names `codesmith` shouldn't break on the day the
+  program is renamed. Setting `CODESMITH_DB` too means a machine whose
+  program isn't updated yet still keeps each run's sessions apart, rather
+  than sharing one database in the bridge's home. `telchar bus relay` is
+  the same program run another way, so its name alone can't say a table
+  wants the headless defaults. `bridge kinds` needs no config or daemon,
+  so Telchar's own setup can ask any installed tailbus what it supports.
+- **Costs:** the alias is dropped in a later release, and a table that
+  still says `codesmith` stops loading then. A CodeSmith program is checked
+  against Telchar 1.0.0, so the version check says to update it.
+
 ## 2026-11-29: a bridge can relay a run's asks to whoever sent the request
 
 - **Decision:** a bridge with `relay_asks = true` serves each run the ask

@@ -361,16 +361,29 @@ pub enum Kind {
     Omp,
     /// pi, the coding agent omp is built on.
     Pi,
-    /// CodeSmith's headless `codesmith run`.
+    /// Telchar's headless `telchar run`.
+    Telchar,
+    /// Telchar's name before 1.0.0. Kept for one release as another name
+    /// for `telchar`: it gets Telchar's defaults.
     Codesmith,
 }
 
 impl Kind {
+    /// Every kind a table can name, as `tailbus bridge kinds` lists them.
+    pub const ALL: [Kind; 5] = [
+        Kind::Claude,
+        Kind::Codesmith,
+        Kind::Omp,
+        Kind::Pi,
+        Kind::Telchar,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
             Kind::Omp => "omp",
             Kind::Pi => "pi",
+            Kind::Telchar => "telchar",
             Kind::Codesmith => "codesmith",
         }
     }
@@ -381,19 +394,62 @@ impl Kind {
             Kind::Claude => include_str!("bridges/claude.toml"),
             Kind::Omp => include_str!("bridges/omp.toml"),
             Kind::Pi => include_str!("bridges/pi.toml"),
-            Kind::Codesmith => include_str!("bridges/codesmith.toml"),
+            Kind::Telchar | Kind::Codesmith => include_str!("bridges/telchar.toml"),
         }
     }
 
+    /// Its defaults, parsed. The `codesmith` name also sets `CODESMITH_DB`
+    /// beside `TELCHAR_DB`, so a CodeSmith program not yet updated still
+    /// gets a database of its own for each run.
+    pub(crate) fn table(self) -> Result<toml::Value> {
+        let mut table: toml::Value =
+            toml::from_str(self.defaults()).context("reading the built-in bridge defaults")?;
+        if self == Kind::Codesmith
+            && let Some(env) = table.get_mut("env").and_then(|e| e.as_table_mut())
+            && let Some(db) = env.get("TELCHAR_DB").cloned()
+        {
+            env.insert("CODESMITH_DB".into(), db);
+        }
+        Ok(table)
+    }
+
     /// The kind a command is, by its program's name, for a bridge whose
-    /// table doesn't say.
+    /// table doesn't say. A `telchar` or `codesmith` program may be run
+    /// another way, as `bus relay`, so only the version check goes by this
+    /// for them; `setup refresh` never moves their tables.
     pub(crate) fn of(command: &Path) -> Option<Kind> {
         match command.file_name()?.to_str()? {
             "claude" => Some(Kind::Claude),
             "omp" => Some(Kind::Omp),
             "pi" => Some(Kind::Pi),
+            "telchar" => Some(Kind::Telchar),
+            "codesmith" => Some(Kind::Codesmith),
             _ => None,
         }
+    }
+
+    /// Whether `setup refresh` can move a table to this kind by its
+    /// command alone.
+    pub(crate) fn moved_by_command(self) -> bool {
+        !matches!(self, Kind::Telchar | Kind::Codesmith)
+    }
+}
+
+/// The kinds a table can name, quoted and joined for a message.
+fn kind_names() -> String {
+    let names: Vec<String> = Kind::ALL
+        .iter()
+        .map(|k| format!("\"{}\"", k.name()))
+        .collect();
+    let (last, rest) = names.split_last().expect("there are kinds");
+    format!("{} and {last}", rest.join(", "))
+}
+
+/// Prints every kind a bridge's table can name, one a line: what
+/// `tailbus bridge kinds` says, for a program that sets up a bridge.
+pub fn print_kinds() {
+    for kind in Kind::ALL {
+        println!("{}", kind.name());
     }
 }
 
@@ -403,11 +459,13 @@ pub(crate) fn with_defaults(table: toml::Value) -> Result<toml::Value> {
     let Some(kind) = table.get("kind") else {
         return Ok(table);
     };
-    let kind: Kind = kind.clone().try_into().context(
-        "kind must be one of \"claude\", \"codesmith\", \"omp\" and \"pi\", or left out for any other agent",
-    )?;
-    let mut merged: toml::Value =
-        toml::from_str(kind.defaults()).context("reading the built-in bridge defaults")?;
+    let kind: Kind = kind.clone().try_into().with_context(|| {
+        format!(
+            "kind must be one of {}, or left out for any other agent",
+            kind_names()
+        )
+    })?;
+    let mut merged = kind.table()?;
     merge(&mut merged, table);
     Ok(merged)
 }
@@ -5864,53 +5922,86 @@ mod tests {
         assert_eq!(merged["env"]["EXTRA"].as_str(), Some("yes"));
         assert!(merged.get("usage").is_some());
         // Every kind's defaults are a bridge's table.
-        for kind in [Kind::Claude, Kind::Omp, Kind::Pi, Kind::Codesmith] {
+        for kind in Kind::ALL {
             let defaults: toml::Value = toml::from_str(kind.defaults()).unwrap();
             assert!(defaults.get("owner").is_none(), "{kind:?}: the machine's");
         }
         let unknown: toml::Value = toml::from_str("kind = \"codex\"").unwrap();
         let e = format!("{:#}", with_defaults(unknown).unwrap_err());
         assert!(
-            e.contains("\"claude\", \"codesmith\", \"omp\" and \"pi\""),
+            e.contains("\"claude\", \"codesmith\", \"omp\", \"pi\" and \"telchar\""),
             "{e}"
         );
     }
 
-    #[test]
-    fn a_codesmith_bridge_keeps_each_session_in_its_own_database() {
-        let table: toml::Value = toml::from_str(
+    /// A `kind` table over its defaults, as `load` reads it.
+    fn of_kind(kind: &str, extra: &str) -> Settings {
+        let table: toml::Value = toml::from_str(&format!(
             r#"
-            kind = "codesmith"
+            kind = "{kind}"
             owner = "o"
             command = "/bin/sh"
             working_directory = "/tmp"
             home = "/tmp"
             path = "/usr/bin:/bin"
             model = "provider/model-a"
-            session = "per-sender"
-            continue_args = ["--continue"]
+            {extra}
             [options]
             models = ["provider/model-a"]
-            "#,
-        )
+            "#
+        ))
         .unwrap();
         let settings: Settings = with_defaults(table).unwrap().try_into().unwrap();
         settings.check().unwrap();
+        settings
+    }
+
+    #[test]
+    fn a_telchar_bridge_keeps_each_session_in_its_own_database() {
+        let settings = of_kind(
+            "telchar",
+            r#"session = "per-sender"
+            continue_args = ["--continue"]"#,
+        );
         assert_eq!(settings.args[0], "run");
         assert!(
             settings.args.windows(2).any(|w| w == ["--output", "final"]),
             "only the final answer comes back"
         );
         assert_eq!(
-            settings.env["CODESMITH_DB"], "{SESSION_DIR}/codesmith.db",
+            settings.env["TELCHAR_DB"], "{SESSION_DIR}/telchar.db",
             "per run, or per sender"
         );
+        assert!(!settings.env.contains_key("CODESMITH_DB"));
         assert_eq!(settings.options.tools_args, ["--tools", "{TOOLS}"]);
         assert_eq!(settings.options.effort_args, ["--effort", "{EFFORT}"]);
         assert!(settings.usage.is_some());
-        // Only a table that names the kind gets these: `codesmith bus relay`
-        // is the same program run another way.
-        assert_eq!(Kind::of(Path::new("/usr/local/bin/codesmith")), None);
+    }
+
+    #[test]
+    fn codesmith_is_another_name_for_telchar_for_now() {
+        let telchar = of_kind("telchar", "");
+        let codesmith = of_kind("codesmith", "");
+        assert_eq!(codesmith.kind, Some(Kind::Codesmith));
+        assert_eq!(codesmith.args, telchar.args);
+        assert_eq!(codesmith.options.tools, telchar.options.tools);
+        assert_eq!(codesmith.env["TELCHAR_DB"], "{SESSION_DIR}/telchar.db");
+        // A CodeSmith program not yet updated still gets a database per run.
+        assert_eq!(codesmith.env["CODESMITH_DB"], "{SESSION_DIR}/telchar.db");
+        // Both are known by their program, for the version check; refresh
+        // still moves neither, as `bus relay` is the same program.
+        assert_eq!(
+            Kind::of(Path::new("/usr/local/bin/telchar")),
+            Some(Kind::Telchar)
+        );
+        assert_eq!(
+            Kind::of(Path::new("/usr/local/bin/codesmith")),
+            Some(Kind::Codesmith)
+        );
+        assert!(!Kind::Telchar.moved_by_command() && !Kind::Codesmith.moved_by_command());
+        assert!(Kind::Claude.moved_by_command());
+        let names: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
+        assert_eq!(names, ["claude", "codesmith", "omp", "pi", "telchar"]);
     }
 
     #[test]
