@@ -169,6 +169,13 @@ pub struct Settings {
     /// directory, as attachments are kept outside it.
     #[serde(default)]
     pub attachments: AttachmentsMode,
+    /// Added after `args` once for each of a request's attachments, with
+    /// `{ATTACHMENT}` its path, such as Telchar's `["-f", "{ATTACHMENT}"]`.
+    #[serde(default)]
+    pub attachment_args: Vec<String>,
+    /// The largest attachment `attachment_args` passes. A larger one is
+    /// left to the message, which still says where it is.
+    pub attachment_max_bytes: Option<u64>,
     /// The most stderr a result carries, in bytes.
     #[serde(default = "default_stderr_tail")]
     pub stderr_tail_bytes: usize,
@@ -612,6 +619,22 @@ impl Settings {
         {
             bail!("{{TOOLS}} belongs in options.tools_args, used only when a request names tools");
         }
+        if on_command_line
+            .clone()
+            .chain(&self.options.tools_args)
+            .chain(&self.options.effort_args)
+            .any(|a| a.contains("{ATTACHMENT}"))
+        {
+            bail!("{{ATTACHMENT}} belongs in attachment_args, added once for each attachment");
+        }
+        if !self.attachment_args.is_empty()
+            && !self
+                .attachment_args
+                .iter()
+                .any(|a| a.contains("{ATTACHMENT}"))
+        {
+            bail!("attachment_args needs {{ATTACHMENT}}, for each attachment's path");
+        }
         self.options.check(wants_model, self.timeout_secs)?;
         if let Some(usage) = &self.usage {
             usage.check()?;
@@ -891,10 +914,25 @@ fn push_arg(
         args.push(expand(arg, vars)?);
         return Ok(());
     }
-    for path in deny {
+    push_each(args, &[arg], vars, "DENY_PATH", deny)
+}
+
+/// Adds the arguments `group`, filled in, once for each of `items`, with
+/// `{<name>}` that item: how `{DENY_PATH}` repeats one argument, and
+/// `attachment_args` a group of them, such as `-f {ATTACHMENT}`.
+fn push_each<A: AsRef<str>>(
+    args: &mut Vec<String>,
+    group: &[A],
+    vars: &[(&str, &str)],
+    name: &str,
+    items: &[String],
+) -> Result<()> {
+    for item in items {
         let mut with = vars.to_vec();
-        with.push(("DENY_PATH", path));
-        args.push(expand(arg, &with)?);
+        with.push((name, item));
+        for arg in group {
+            args.push(expand(arg.as_ref(), &with)?);
+        }
     }
     Ok(())
 }
@@ -3245,6 +3283,23 @@ impl Bridge {
             for arg in &self.cfg.continue_args {
                 push_arg(&mut args, arg, &vars, &deny)?;
             }
+        }
+        // Each attachment by its path, one group of arguments a file.
+        if !self.cfg.attachment_args.is_empty() {
+            let most = self.cfg.attachment_max_bytes.unwrap_or(u64::MAX);
+            let paths: Vec<String> = msg
+                .attachments()
+                .iter()
+                .filter_map(|a| a.path.clone())
+                .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= most))
+                .collect();
+            push_each(
+                &mut args,
+                &self.cfg.attachment_args,
+                &vars,
+                "ATTACHMENT",
+                &paths,
+            )?;
         }
         match plan.tools.as_deref() {
             Some([]) => {
@@ -6012,6 +6067,53 @@ mod tests {
         cfg.env.insert("RULES".into(), "{DENY_PATH}".into());
         let e = format!("{:#}", cfg.check().unwrap_err());
         assert!(e.contains("belongs in args"), "{e}");
+    }
+
+    #[test]
+    fn each_attachment_can_go_on_the_command_line_by_its_path() {
+        let rig = Rig::new();
+        // Its arguments after the session and run folders, one a line.
+        let script = r#"shift 2; for a in "$@"; do echo "$a"; done; cat"#;
+        let extra = r#"attachment_args = ["-f", "{ATTACHMENT}"]
+            attachment_max_bytes = 10"#;
+        let bridge = rig.start(rig.settings(script, extra));
+        let add = |name: &str, bytes: &[u8]| {
+            rig.bus
+                .attachments
+                .add(name, &mut &bytes[..], bytes.len() as u64)
+                .unwrap()
+        };
+        let (a, b, big) = (
+            add("a.txt", b"first"),
+            add("b.png", b"\x89PNG"),
+            add("big.log", b"more than ten bytes"),
+        );
+        let id = rig.ask_body_with(
+            "body",
+            Some(Box::new(Extras {
+                attachments: vec![a, b, big],
+                ..Extras::default()
+            })),
+        );
+        let reply = rig.reply_to(&id);
+        bridge.stop().unwrap();
+        let lines: Vec<&str> = reply.lines().collect();
+        assert_eq!(lines.len(), 5, "{reply}");
+        assert_eq!((lines[0], lines[2]), ("-f", "-f"), "{reply}");
+        // The run's own copies, in order; one too large isn't passed.
+        assert!(lines[1].ends_with("/1/attachments/a.txt"), "{reply}");
+        assert!(lines[3].ends_with("/1/attachments/b.png"), "{reply}");
+        assert_eq!(lines[4], "body");
+        // Each needs its path, and the placeholder means nothing elsewhere.
+        let mut cfg = rig.unchecked("true", r#"attachment_args = ["-f"]"#);
+        assert!(format!("{:#}", cfg.check().unwrap_err()).contains("{ATTACHMENT}"));
+        cfg.attachment_args.clear();
+        cfg.args.push("{ATTACHMENT}".into());
+        assert!(format!("{:#}", cfg.check().unwrap_err()).contains("attachment_args"));
+        // Telchar's defaults pass each with -f, up to its 20 MiB.
+        let telchar = of_kind("telchar", "");
+        assert_eq!(telchar.attachment_args, ["-f", "{ATTACHMENT}"]);
+        assert_eq!(telchar.attachment_max_bytes, Some(20 << 20));
     }
 
     #[test]

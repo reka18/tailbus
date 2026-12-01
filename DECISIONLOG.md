@@ -14,6 +14,25 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-01: attachments can go on the command line, one group a file
+
+- **Decision:** a bridge's `attachment_args` are added after `args` once
+  for each of a request's attachments, with `{ATTACHMENT}` the path of the
+  run's own copy. `attachment_max_bytes` leaves a larger file to the
+  message, which says where it is either way. Telchar's defaults are
+  `["-f", "{ATTACHMENT}"]` up to 20 MiB, the most its `-f` takes.
+- **Why:** Telchar reads a text file's text into the prompt and attaches an
+  image or PDF itself when given `-f`, which a path in the message can't
+  do. A group of arguments repeated a file is plain config, so any agent
+  with such a flag can use it, and no kind needs code of its own. A
+  placeholder that expanded to many arguments inside `args` would have to
+  say which flag goes before each, which a separate list says plainly. It
+  uses the same repeat as `{DENY_PATH}`, which repeats one argument for
+  each path, where `attachment_args` repeats its whole group.
+- **Costs:** a file over the cap isn't attached, only named, so the agent
+  has to read it itself. `{ATTACHMENT}` anywhere but `attachment_args` is
+  refused, so a table can't use it by mistake where it would stay as text.
+
 ## 2026-12-01: a result names its agent's session and carries its warnings
 
 - **Decision:** a bridge's `usage` table can say where its agent's log

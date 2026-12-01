@@ -363,6 +363,8 @@ before 1.0.0, still works for one release and gets the same defaults.
 | `shutdown_grace_secs` | How long a stop gives runs already going. Default 10. |
 | `model` | What `{MODEL}` means when a request doesn't name one. |
 | `stderr_tail_bytes` | The most stderr a result carries. Default 4096. |
+| `attachment_args` | Added after `args` once for each of a request's attachments, with `{ATTACHMENT}` its path, such as `["-f", "{ATTACHMENT}"]`. |
+| `attachment_max_bytes` | The largest attachment `attachment_args` passes. A larger one is left to the message, which still says where it is. |
 | `log_retention_days` | Days to keep each run's archive. Default 30. |
 | `options` | What a request may ask for, as a table. Left out, it may ask for nothing. See [Per-request options](#per-request-options). |
 | `env` | More environment variables, as a table. A value can name the run's places, such as `{SESSION_DIR}` or `{RUN_DIR}`, but never the message. |
@@ -376,6 +378,7 @@ before 1.0.0, still works for one release and gets the same defaults.
 | `{SESSION_DIR}` | `args`, `message` | The run's session directory. Pass this to the agent: it's what keeps sessions apart. |
 | `{RUN_DIR}`, `{MESSAGE_FILE}` | `args`, `message` | A directory for this run alone, and the path of the file holding the message. |
 | `{ATTACHMENTS_DIR}` | `args`, `message` | Where the run's copies of the request's attachments are. |
+| `{ATTACHMENT}` | `attachment_args` | One attachment's path, in the run's copies: the arguments are repeated for each. |
 | `{MODEL}` | `args` | The request's model, or `model`. |
 | `{TOOLS}` | `options.tools_args` | The tools a request named, joined with commas. |
 | `{EFFORT}` | `options.effort_args` | The effort a request named. |

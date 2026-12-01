@@ -10,6 +10,11 @@
 # `--output final` prints only the run's final answer, not the narration of
 # earlier steps.
 args = ["run", "--output", "final", "-m", "{MODEL}", "--usage-log", "{SESSION_DIR}/usage.jsonl"]
+# Each attachment as `-f <path>`: Telchar puts a text file's text in the
+# prompt and attaches an image or PDF. It refuses a file over 20 MiB, so a
+# larger one is left to the message, which still says where it is.
+attachment_args = ["-f", "{ATTACHMENT}"]
+attachment_max_bytes = 20971520
 # 4 hours: a cap no run should reach. A run ends when it's done.
 timeout_secs = 14400
 max_concurrent = 3
