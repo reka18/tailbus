@@ -89,6 +89,12 @@ const RESERVED: [&str; 3] = ["HOME", "PATH", "TMPDIR"];
 /// Where a run finds its ask channel, and the token that proves it's the
 /// run: the names CodeSmith's ask protocol gives them.
 const ASK_ENV: [&str; 2] = ["CODESMITH_ASK", "CODESMITH_ASK_TOKEN"];
+/// The tailbus paths a run should keep away from, one per line, for a
+/// harness that can deny paths: see `KeepOut`.
+const DENY_ENV: &str = "TAILBUS_DENY_PATHS";
+/// In an argument, one of those paths: the argument is repeated once for
+/// each.
+const DENY_PATH: &str = "{DENY_PATH}";
 /// The ask channel's protocol version.
 const ASK_VERSION: u64 = 1;
 /// The most asks one run may make.
@@ -479,6 +485,9 @@ impl Settings {
             if RESERVED.contains(&name.as_str()) {
                 bail!("{name} is set by the bridge; use `home` and `path`");
             }
+            if name == DENY_ENV {
+                bail!("{name} is set by the bridge");
+            }
             if !plain_env_name(name) {
                 bail!("{name:?} isn't an environment variable's name");
             }
@@ -493,6 +502,14 @@ impl Settings {
             .map(|(n, _)| n)
         {
             bail!("env {name} can't carry the message; it goes to stdin");
+        }
+        if let Some(name) = self
+            .env
+            .iter()
+            .find(|(_, v)| v.contains(DENY_PATH))
+            .map(|(n, _)| n)
+        {
+            bail!("env {name}: {DENY_PATH} belongs in args; {DENY_ENV} has the whole list");
         }
         let on_command_line = self
             .args
@@ -802,6 +819,103 @@ fn fill(template: &str, vars: &[(&str, &str)], files: bool) -> Result<String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Adds `arg` to `args`, filled in, or once for each of `deny` if it names
+/// `{DENY_PATH}`.
+fn push_arg(
+    args: &mut Vec<String>,
+    arg: &str,
+    vars: &[(&str, &str)],
+    deny: &[String],
+) -> Result<()> {
+    if !arg.contains(DENY_PATH) {
+        args.push(expand(arg, vars)?);
+        return Ok(());
+    }
+    for path in deny {
+        let mut with = vars.to_vec();
+        with.push(("DENY_PATH", path));
+        args.push(expand(arg, &with)?);
+    }
+    Ok(())
+}
+
+/// The tailbus paths a run should keep away from: the store, the
+/// attachment store, the sockets and logs, other bridges' folders, and this
+/// bridge's own records. Not its other requests' folders under `runs`,
+/// which would make the list grow without end. tailbus doesn't enforce it:
+/// it tells the run, in `TAILBUS_DENY_PATHS` and `{DENY_PATH}`, so a
+/// harness that can deny paths does.
+#[derive(Default)]
+struct KeepOut {
+    /// The state directory, whose entries are listed for each run.
+    state: Option<PathBuf>,
+    /// Named whether or not they're there yet, such as the store's `-wal`.
+    fixed: Vec<PathBuf>,
+}
+
+impl KeepOut {
+    fn new<'a>(paths: &Paths, doors: impl IntoIterator<Item = &'a PathBuf>) -> KeepOut {
+        let real = Paths {
+            state: real_path(&paths.state),
+            config: paths.config.clone(),
+        };
+        let db = real.db().into_os_string();
+        let mut fixed: Vec<PathBuf> = ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .map(|end| {
+                let mut path = db.clone();
+                path.push(end);
+                PathBuf::from(path)
+            })
+            .collect();
+        fixed.extend([real.socket(), real.attachments(), real.log()]);
+        fixed.extend(doors.into_iter().map(|d| real_path(d)));
+        KeepOut {
+            state: Some(real.state),
+            fixed,
+        }
+    }
+
+    /// The list for one run: everything named, and what's in the state
+    /// directory, the bridges' folder, this bridge's folder and, for a
+    /// per-sender session, the other senders' sessions, except the way to
+    /// what the run needs: `keep`, such as its own folder.
+    fn paths(&self, bridge_dir: &Path, sessions: Option<&Path>, keep: &[&Path]) -> Vec<String> {
+        let mut out = self.fixed.clone();
+        if let Some(state) = &self.state {
+            let mut dirs = vec![state.clone(), state.join("bridge"), real_path(bridge_dir)];
+            dirs.extend(sessions.map(real_path));
+            for dir in dirs {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                out.extend(entries.flatten().map(|e| e.path()));
+            }
+        }
+        let keep: Vec<PathBuf> = keep.iter().map(|p| real_path(p)).collect();
+        let mut out: Vec<String> = out
+            .into_iter()
+            .filter(|p| !keep.iter().any(|k| k.starts_with(p)))
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| !p.chars().any(char::is_control))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// `path` with its links resolved, or, if it isn't there, its folder's.
+fn real_path(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// A sender's address as a directory name.
@@ -1839,6 +1953,8 @@ struct Bridge {
     socket: PathBuf,
     dir: PathBuf,
     attachments: Attachments,
+    /// The tailbus paths each run is told to keep away from.
+    keep_out: KeepOut,
     /// New for each start, which is what brings back what a stopped bridge
     /// left pending.
     session: String,
@@ -1868,7 +1984,7 @@ pub fn run(paths: &Paths, agent: &str) -> Result<()> {
     let cfg = load(paths, agent)?;
     paths.make_state_dir()?;
     let bus = Config::load(&paths.config)?;
-    let bridge = Arc::new(Bridge::new(
+    let mut bridge = Bridge::new(
         agent,
         cfg,
         paths.socket(),
@@ -1879,7 +1995,9 @@ pub fn run(paths: &Paths, agent: &str) -> Result<()> {
             bus.attachment_store_bytes,
         ),
         Box::new(io::stdout()),
-    )?);
+    )?;
+    bridge.keep_out = KeepOut::new(paths, bus.doors.values().map(|d| &d.socket));
+    let bridge = Arc::new(bridge);
     {
         let bridge = bridge.clone();
         on_stop_signal(move |signal| {
@@ -1914,6 +2032,7 @@ impl Bridge {
             socket,
             dir,
             attachments,
+            keep_out: KeepOut::default(),
             session: format!("{BRIDGE_SESSION}{agent}-{}", new_id()),
             recv_wait: RECV_WAIT_SECS,
             reply_patience: REPLY_PATIENCE,
@@ -3029,31 +3148,39 @@ impl Bridge {
             ("BODY", msg.body.as_str()),
         ];
         create_private(&message_file)?.write_all(expand(&self.cfg.message, &vars)?.as_bytes())?;
+        let sessions = (plan.session == SessionMode::PerSender)
+            .then(|| session_dir.parent())
+            .flatten();
+        let deny = self.keep_out.paths(
+            &self.dir,
+            sessions,
+            &[run_dir, session_dir, &plan.workdir, &self.cfg.home],
+        );
         let mut args: Vec<String> = Vec::new();
         for arg in self.cfg.args.iter().chain(&self.cfg.extra_args) {
-            args.push(expand(arg, &vars)?);
+            push_arg(&mut args, arg, &vars, &deny)?;
         }
         if continuing {
             for arg in &self.cfg.continue_args {
-                args.push(expand(arg, &vars)?);
+                push_arg(&mut args, arg, &vars, &deny)?;
             }
         }
         match plan.tools.as_deref() {
             Some([]) => {
                 for arg in &self.cfg.options.no_tools_args {
-                    args.push(expand(arg, &vars)?);
+                    push_arg(&mut args, arg, &vars, &deny)?;
                 }
             }
             Some(_) => {
                 for arg in &self.cfg.options.tools_args {
-                    args.push(expand(arg, &vars)?);
+                    push_arg(&mut args, arg, &vars, &deny)?;
                 }
             }
             None => {}
         }
         if plan.effort.is_some() {
             for arg in &self.cfg.options.effort_args {
-                args.push(expand(arg, &vars)?);
+                push_arg(&mut args, arg, &vars, &deny)?;
             }
         }
         // No MCP server of the host's reaches a call that named none.
@@ -3080,7 +3207,8 @@ impl Bridge {
         command
             .env("HOME", &self.cfg.home)
             .env("PATH", &self.cfg.path)
-            .env("TMPDIR", run_dir.join("tmp"));
+            .env("TMPDIR", run_dir.join("tmp"))
+            .env(DENY_ENV, deny.join("\n"));
         // Values can name the run's places, such as {SESSION_DIR}, but never
         // the message, and never read a file in.
         let places: Vec<(&str, &str)> = vars
@@ -5670,6 +5798,103 @@ mod tests {
         // Its copy was its own, so the store still matches its hash.
         let kept = fs::read(rig.bus.attachments.path(&sha)).unwrap();
         assert_eq!(kept, b"the attached words\n");
+    }
+
+    #[test]
+    fn a_run_is_told_which_tailbus_paths_to_keep_away_from() {
+        let rig = Rig::new();
+        let script = r#"printf '%s\n' "$TAILBUS_DENY_PATHS"
+            echo ---
+            shift 2
+            printf '%s\n' "$@""#;
+        let mut cfg = rig.settings(script, "");
+        cfg.args.extend(["--deny".into(), "R({DENY_PATH})".into()]);
+        let mut bridge = rig.bridge(cfg);
+        // The rig's folder stands for the state directory, and its `state`
+        // for this bridge's folder.
+        let paths = Paths {
+            state: rig.dir.clone(),
+            config: rig.dir.join("config.toml"),
+        };
+        fs::write(paths.db(), "").unwrap();
+        fs::create_dir_all(rig.dir.join("bridge/other")).unwrap();
+        fs::write(rig.state().join("bridge.log"), "").unwrap();
+        let door = rig.dir.join("doors/door.sock");
+        bridge.keep_out = KeepOut::new(&paths, [&door]);
+        let bridge = Arc::new(bridge);
+        let thread = {
+            let bridge = bridge.clone();
+            thread::spawn(move || bridge.serve())
+        };
+        let id = rig.ask("hello");
+        let reply = rig.reply_to(&id);
+        bridge.stop();
+        thread.join().unwrap().unwrap();
+        let (env, args) = reply.split_once("\n---\n").unwrap();
+        let denied: Vec<&str> = env.lines().collect();
+        let at = |p: &str| rig.dir.join(p).display().to_string();
+        for p in [
+            "bus.db",
+            "bus.db-wal",
+            "bus.db-shm",
+            "bus.sock",
+            "attachments",
+            "daemon.log",
+            "doors/door.sock",
+            "bridge",
+            "state/inflight",
+            "state/bridge.log",
+        ] {
+            assert!(denied.contains(&at(p).as_str()), "{p} in {denied:?}");
+        }
+        // Never the way to what the run needs.
+        for p in ["state", "state/runs", "home", "work"] {
+            assert!(!denied.contains(&at(p).as_str()), "{p} in {denied:?}");
+        }
+        let runs = at("state/runs");
+        assert!(denied.iter().all(|p| !p.starts_with(&runs)), "{denied:?}");
+        // The argument, once for each path.
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args[0], "--deny");
+        let rules: Vec<String> = denied.iter().map(|p| format!("R({p})")).collect();
+        assert_eq!(args[1..], rules);
+    }
+
+    #[test]
+    fn claudes_defaults_deny_each_path_to_its_file_tools() {
+        let claude: toml::Value = toml::from_str(Kind::Claude.defaults()).unwrap();
+        let deny = ["/a b/bus.db".to_string(), "/a b/attachments".to_string()];
+        let mut args = Vec::new();
+        for arg in claude["args"].as_array().unwrap() {
+            push_arg(&mut args, arg.as_str().unwrap(), &[], &deny).unwrap();
+        }
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(
+            args[at + 1..],
+            [
+                "Read(//a b/bus.db)",
+                "Read(//a b/attachments)",
+                "Read(//a b/bus.db/**)",
+                "Read(//a b/attachments/**)",
+                "Edit(//a b/bus.db)",
+                "Edit(//a b/attachments)",
+                "Edit(//a b/bus.db/**)",
+                "Edit(//a b/attachments/**)",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_deny_list_is_the_bridges_to_set() {
+        let rig = Rig::new();
+        let mut cfg = rig.unchecked("cat", "");
+        cfg.env.insert(DENY_ENV.into(), "/nothing".into());
+        let e = format!("{:#}", cfg.check().unwrap_err());
+        assert!(e.contains("set by the bridge"), "{e}");
+        let mut cfg = rig.unchecked("cat", "");
+        cfg.env.insert("RULES".into(), "{DENY_PATH}".into());
+        let e = format!("{:#}", cfg.check().unwrap_err());
+        assert!(e.contains("belongs in args"), "{e}");
     }
 
     #[test]

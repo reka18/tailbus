@@ -378,6 +378,7 @@ only what's this machine's; see [docs/bridges.md](docs/bridges.md).
 | `{TOOLS}` | `options.tools_args` | The tools a request named, joined with commas. |
 | `{EFFORT}` | `options.effort_args` | The effort a request named. |
 | `{FILE:/path}` | `args`, `message` | A file's text, with only `{AGENT}` filled in. For a system prompt. |
+| `{DENY_PATH}` | `args` | One of the tailbus paths the run should keep away from. The argument is repeated once for each. See [Paths a run keeps away from](#paths-a-run-keeps-away-from). |
 | `{MESSAGE}`, `{BODY}` | `message` | The message tagged with its sender and owner, and its bare text. |
 
 | Command | Does |
@@ -623,6 +624,38 @@ limit those. That's a default it can step around, not a security boundary.
 The bridge adds no tools or permissions of its own: the agent has what `args`
 gives it. Only messages from `owner` reach it, but they run with nobody
 watching, so `args` should give it no more than those messages should have.
+
+### Paths a run keeps away from
+
+A run has no need for tailbus's own files, so the bridge tells it which
+ones to keep away from, and an agent that can deny paths does. The list
+comes from the state directory you set (`TAILBUS_HOME`, or
+`~/.local/state/tailbus`):
+
+- the store, `bus.db`, with its `-wal`, `-shm` and `-journal` files;
+- the attachment store, `attachments/`, since the run gets its own copies
+  in its own folder;
+- the bus socket, each door's socket, and the daemon's log;
+- anything else in the state directory, other bridges' folders, and this
+  bridge's own log and records;
+- with `per-sender` sessions, the other senders' sessions.
+
+It never names the way to the run's own folder, its session, its
+working directory or its `home`. It doesn't name this bridge's other
+requests' folders under `runs/`, which would make the list grow without
+end. Each run gets the list made when it starts, in two forms:
+
+- `TAILBUS_DENY_PATHS`, an environment variable: absolute paths, one per
+  line. A newline is the one character a path here can't hold.
+- `{DENY_PATH}` in an argument: the argument is repeated once for each
+  path, so a kind's defaults or your `extra_args` can turn the list into
+  the agent's own rules.
+
+The `claude` kind passes each path to Claude Code's `--disallowedTools` as
+`Read` and `Edit` rules, which its file tools obey. They don't reach its
+Bash tool. The `codesmith`, `omp` and `pi` kinds have no flag for it yet,
+so the variable is there for a wrapper or an extension to read. Like the
+rest of this section, it's a default, not a security boundary.
 
 ## How it works
 
