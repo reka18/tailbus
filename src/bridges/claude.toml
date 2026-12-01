@@ -3,8 +3,13 @@
 # config.toml holds what's this machine's: owner, command, home, path,
 # working_directory and secrets. Anything it sets wins over these, and its
 # extra_args go after args.
+# The rules after --disallowedTools keep Claude Code's file tools out of the
+# tailbus paths a run should stay away from: each names one {DENY_PATH}, and
+# is repeated once for each. They don't reach its Bash tool.
 args = ["-p", "--model", "{MODEL}", "--strict-mcp-config", "--output-format", "text",
-  "--add-dir", "{ATTACHMENTS_DIR}", "--add-dir", "{RUN_DIR}/tmp"]
+  "--add-dir", "{ATTACHMENTS_DIR}", "--add-dir", "{RUN_DIR}/tmp",
+  "--disallowedTools", "Read(/{DENY_PATH})", "Read(/{DENY_PATH}/**)", "Edit(/{DENY_PATH})",
+  "Edit(/{DENY_PATH}/**)"]
 model = "claude-sonnet-5-5"
 # 4 hours: a cap no run should reach. A run ends when it's done.
 timeout_secs = 14400

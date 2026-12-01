@@ -278,7 +278,20 @@ fn moved_table(agent: &str, old: &toml::Value, kind: Kind) -> Result<(toml_edit:
             left.push(flag);
             i += 1;
         }
-        if left != default_args {
+        // Args written before the deny rules came differ from the defaults
+        // only by them, which the move adds: nothing of theirs is dropped.
+        let before_deny: Vec<&str> = default_args
+            .iter()
+            .enumerate()
+            .filter(|&(i, a)| {
+                let next = default_args.get(i + 1);
+                !a.contains("{DENY_PATH}")
+                    && !(*a == "--disallowedTools"
+                        && next.is_some_and(|n| n.contains("{DENY_PATH}")))
+            })
+            .map(|(_, a)| *a)
+            .collect();
+        if left != default_args && left != before_deny {
             done.dropped.push("args".to_string());
         }
     }

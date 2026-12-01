@@ -38,6 +38,18 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `{SESSION_DIR}` | The run's session directory, which keeps sessions apart. |
 | `{RUN_DIR}`, `{MESSAGE_FILE}` | A directory for this run alone, and the file holding the message. |
 | `{MODEL}`, `{TOOLS}`, `{EFFORT}` | What the request asked for, where `options` allows it. |
+| `{DENY_PATH}` | One of the tailbus paths the run should keep away from. The argument is repeated once for each. |
+
+Each run also gets `TAILBUS_DENY_PATHS`: the same paths, one per line. They
+are tailbus's own files, taken from its state directory: the store and its
+`-wal` and `-shm` files, the attachment store, the sockets, the daemon's
+log, other bridges' folders, and this bridge's own records. Never the
+run's own folder, session, working directory or `home`, and not this
+bridge's other requests' folders. The `claude` kind turns each into
+`Read` and `Edit` rules for `--disallowedTools`, which Claude Code's file
+tools obey; its Bash tool doesn't. The other kinds have no flag for it, so
+a wrapper or an extension can read the variable. See the README, "Paths a
+run keeps away from".
 
 A bridge isn't a sandbox: the agent runs as you, with what its own settings
 allow.
