@@ -63,8 +63,11 @@ Docker Desktop is optional. With it, each Linux binary is also run in Alpine
 and Debian containers of its own architecture.
 
 The signing Mac needs the `Developer ID Application` identity in its login
-keychain (`security find-identity -v -p codesigning`), a notarytool profile
-(`TAILBUS_NOTARY_PROFILE`, default `tailbus-notary`), and the minisign key:
+keychain (`security find-identity -v -p codesigning`), a notarytool profile,
+and the minisign key. `scripts/ship-release.sh` uses the profile
+`tailbus-notary`, or `codesmith-notary` (the same Apple team) if that is the
+only one that works. Set `TAILBUS_NOTARY_PROFILE` to use another. A Mac that
+already has `codesmith-notary`, like skeptic-mac, needs no new profile.
 
 ```sh
 xcrun notarytool store-credentials tailbus-notary \

@@ -33,7 +33,8 @@
 #   TAILBUS_BUILT_SUMS_SHA256  hash of BUILT-SHA256SUMS (see above)
 #   TAILBUS_SIGN_IDENTITY      codesign identity (default: the only
 #                                "Developer ID Application" in the keychain)
-#   TAILBUS_NOTARY_PROFILE     notarytool profile (default tailbus-notary)
+#   TAILBUS_NOTARY_PROFILE     notarytool profile (default: tailbus-notary,
+#                                or codesmith-notary if only that one works)
 #   TAILBUS_REPO               GitHub repo (default reka18/tailbus)
 #   TAILBUS_TAP                Homebrew tap repo (default reka18/homebrew-tap)
 #   TAILBUS_APT                apt repository repo (default reka18/apt)
@@ -58,7 +59,9 @@ cd "$root"
 repo=${TAILBUS_REPO:-reka18/tailbus}
 tap=${TAILBUS_TAP:-reka18/homebrew-tap}
 aptrepo=${TAILBUS_APT:-reka18/apt}
-profile=${TAILBUS_NOTARY_PROFILE:-tailbus-notary}
+# Unset, the notary profile is tailbus-notary, or codesmith-notary (the same
+# Apple team) on a Mac that has only that one. Set, it is used as given.
+profile=${TAILBUS_NOTARY_PROFILE:-}
 dist="$root/dist/$version"
 
 # ------------------------------------------------------------- pre-flight
@@ -135,9 +138,21 @@ $ids" ;;
     if printf '%s\n' "$assets" | grep -qx 'SHA256SUMS.minisig'; then need_minisig=0; else need_minisig=1; fi
 
     if [ "$need_macos" = 1 ]; then
-        xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1 \
-            || die "notarytool profile '$profile' is missing or its credentials are rejected. Create it once with:
-  xcrun notarytool store-credentials $profile --apple-id <Apple ID> --team-id $team --password <app-specific password>"
+        if [ -n "$profile" ]; then
+            tried=$profile
+            xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1 || profile=
+        else
+            tried="tailbus-notary, codesmith-notary"
+            for p in tailbus-notary codesmith-notary; do
+                if xcrun notarytool history --keychain-profile "$p" >/dev/null 2>&1; then
+                    profile=$p
+                    break
+                fi
+            done
+        fi
+        [ -n "$profile" ] \
+            || die "no notarytool profile works (tried: $tried); it is missing or its credentials are rejected. Create one once with:
+  xcrun notarytool store-credentials ${TAILBUS_NOTARY_PROFILE:-tailbus-notary} --apple-id <Apple ID> --team-id $team --password <app-specific password>"
         say "notary profile: $profile"
     fi
     if [ "$need_minisig" = 1 ]; then
