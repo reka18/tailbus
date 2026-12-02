@@ -14,6 +14,20 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: the release falls back to the codesmith-notary profile
+
+- **Decision:** `scripts/ship-release.sh` tries the notarytool profile
+  `tailbus-notary` first. If that one is missing or rejected, it tries
+  `codesmith-notary`. `TAILBUS_NOTARY_PROFILE` still picks one exactly.
+- **Why:** the release Mac, skeptic-mac, has only `codesmith-notary`. It
+  belongs to the same Apple team, so it notarizes tailbus just as well.
+  reka18/aule uses the same profile. The old default stopped every release
+  there at pre-flight.
+- **Cost:** the pre-flight may ask Apple twice when `tailbus-notary` is
+  missing. A Mac with a broken `tailbus-notary` and a working
+  `codesmith-notary` uses the second one. It prints which profile it
+  used, not why the first one failed.
+
 ## 2026-12-01: each socket client is tied to one agent
 
 - **Decision:** each request on the daemon's socket carries a token, and
