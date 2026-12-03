@@ -558,6 +558,9 @@ fn agents(out: &mut String, list: &AgentList, now: i64) {
         if let Some(app) = &a.app {
             let _ = write!(about, ", {app}");
         }
+        if let Some(model) = &a.model {
+            let _ = write!(about, ", {model}");
+        }
         if let Some(client) = &a.client {
             let _ = write!(about, ", {client}'s worker");
         }
@@ -594,6 +597,56 @@ pub fn peers(p: &Peers) -> String {
         let _ = writeln!(out, "Offline: {}", offline.join(", "));
     }
     out
+}
+
+/// `peers --json`: one entry for each agent, then one for each machine
+/// that's online without a bus or offline, whose `name` is null.
+pub fn peers_json(p: &Peers) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let agents = |list: &AgentList, here: bool| -> Vec<Value> {
+        list.agents
+            .iter()
+            .map(|a| {
+                json!({
+                    "name": a.name,
+                    "machine": list.machine,
+                    "address": format!("{}@{}", a.name, list.machine),
+                    "this_machine": here,
+                    "machine_state": if here { "this machine" } else { "online" },
+                    "live": a.live,
+                    "last_live": a.last_live.map(rfc3339),
+                    "app": a.app,
+                    "model": a.model,
+                    "billing": a.billing,
+                    "worker_for": a.client,
+                    "tag_refused": a.tag_refused,
+                })
+            })
+            .collect()
+    };
+    let mut out = agents(&p.here, true);
+    let mut quiet = Vec::new();
+    for m in &p.machines {
+        match &m.agents {
+            Some(list) => out.extend(agents(list, false)),
+            None => quiet.push(json!({
+                "name": null,
+                "machine": m.machine,
+                "address": null,
+                "this_machine": false,
+                "machine_state": if m.online { "online without a bus" } else { "offline" },
+                "live": false,
+                "last_live": null,
+                "app": null,
+                "model": null,
+                "billing": null,
+                "worker_for": null,
+                "tag_refused": null,
+            })),
+        }
+    }
+    out.extend(quiet);
+    Value::Array(out)
 }
 
 /// A received message for a person at a terminal.
@@ -794,6 +847,7 @@ mod tests {
             name: name.into(),
             live: true,
             app: Some("claude-code".into()),
+            model: (method == "claude.ai").then(|| "claude-opus-5-5".into()),
             last_live: None,
             client: client.map(Into::into),
             billing: Some(Billing {
@@ -812,7 +866,67 @@ mod tests {
         let mut out = String::new();
         agents(&mut out, &list, 0);
         assert!(out.contains("work@server  (live, claude-code, acme's worker, billed to api_key)"));
-        assert!(out.contains("dana@server  (live, claude-code, billed to claude.ai (max))"));
+        assert!(out.contains(
+            "dana@server  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))"
+        ));
+    }
+
+    #[test]
+    fn lists_peers_as_json() {
+        use crate::local::PeerMachine;
+        use crate::proto::{AgentInfo, Billing};
+        let agent = |name: &str, live: bool, model: Option<&str>| AgentInfo {
+            name: name.into(),
+            live,
+            app: Some("claude-code".into()),
+            model: model.map(Into::into),
+            last_live: (!live).then_some(0),
+            client: None,
+            billing: live.then(|| Billing {
+                method: "claude.ai".into(),
+                plan: Some("max".into()),
+            }),
+            tag_refused: None,
+        };
+        let peers = Peers {
+            here: AgentList {
+                machine: "laptop".into(),
+                agents: vec![agent("code", true, Some("claude-opus-5-5"))],
+            },
+            machines: vec![
+                PeerMachine {
+                    machine: "server".into(),
+                    online: true,
+                    agents: Some(AgentList {
+                        machine: "server".into(),
+                        agents: vec![agent("old", false, None)],
+                    }),
+                    error: None,
+                },
+                PeerMachine {
+                    machine: "nas".into(),
+                    online: false,
+                    agents: None,
+                    error: None,
+                },
+            ],
+        };
+        let json = peers_json(&peers);
+        let all = json.as_array().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0]["address"], "code@laptop");
+        assert_eq!(all[0]["this_machine"], true);
+        assert_eq!(all[0]["live"], true);
+        assert_eq!(all[0]["model"], "claude-opus-5-5");
+        assert_eq!(all[0]["billing"]["method"], "claude.ai");
+        assert_eq!(all[0]["billing"]["plan"], "max");
+        assert_eq!(all[1]["address"], "old@server");
+        assert_eq!(all[1]["live"], false);
+        assert_eq!(all[1]["last_live"], "1970-01-01T00:00:00Z");
+        assert!(all[1]["model"].is_null() && all[1]["billing"].is_null());
+        assert!(all[2]["name"].is_null());
+        assert_eq!(all[2]["machine"], "nas");
+        assert_eq!(all[2]["machine_state"], "offline");
     }
 
     #[test]

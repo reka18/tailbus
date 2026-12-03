@@ -19,11 +19,11 @@ use crate::attach::Attachments;
 use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::format::{self, Tools};
-use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Sent, Thread};
+use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Seen, Sent, Thread};
 use crate::proto::{
     Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunOptions, Used,
 };
-use crate::{usage, util};
+use crate::{config, usage, util};
 
 /// Revisions this server speaks. Claude Code also offers 2026-07-28, but
 /// a server on that revision can't become a channel later, so it's left out.
@@ -43,6 +43,11 @@ struct Server {
     client_pid: u32,
     /// The client this session is a worker for, from `TAILBUS_CLIENT`.
     client: Option<String>,
+    /// What the client app says about the session in its environment.
+    reported: Reported,
+    /// The model it runs, as last reported to this server, which a claim
+    /// made again after a daemon restart carries.
+    model: Mutex<Option<String>>,
     socket: PathBuf,
     machine: Option<String>,
     hold: Mutex<Hold>,
@@ -83,11 +88,14 @@ pub fn run(
         .ok()
         .map(|h| h.machine)
         .filter(|m| !m.is_empty());
+    let reported = Reported::read(config::env_var);
     let server = Arc::new(Server {
         agent,
         session,
         client_pid,
         client,
+        model: Mutex::new(reported.model.clone()),
+        reported,
         socket,
         machine,
         hold: Mutex::new(Hold::Connecting),
@@ -248,13 +256,15 @@ impl Server {
     /// Holds the agent name while the daemon runs, taking it again after a
     /// daemon restart.
     fn hold_loop(&self, app: Option<String>) {
-        // Only Claude Code's own CLI can say how a Claude Code session is
-        // billed.
-        let billing = if app.as_deref() == Some("claude-code") {
-            billing()
-        } else {
-            None
-        };
+        // The client app's own word wins. Otherwise only Claude Code's own
+        // CLI can say how a Claude Code session is billed.
+        let billing = self.reported.billing.clone().or_else(|| {
+            if app.as_deref() == Some("claude-code") {
+                billing()
+            } else {
+                None
+            }
+        });
         loop {
             let held = Client::connect(&self.socket).and_then(|mut c| {
                 let held: Held = c.call(&Request::Hold {
@@ -264,6 +274,9 @@ impl Server {
                     client_pid: self.client_pid,
                     client: self.client.clone(),
                     billing: billing.clone(),
+                    // From the client app's environment or `model_set`.
+                    // Claude Code's hooks report its model instead.
+                    model: self.model.lock().unwrap().clone(),
                 })?;
                 Ok((c, held))
             });
@@ -608,6 +621,26 @@ impl Server {
                 let peers: Peers = local::call(socket, &Request::Peers)?;
                 Ok(format::peers(&peers))
             }
+            "model_set" => {
+                let model = need("model")?.trim().to_string();
+                if model.is_empty() {
+                    bail!("model_set needs a model name");
+                }
+                local::call::<Value>(
+                    socket,
+                    &Request::Model {
+                        agent: self.agent.clone(),
+                        session: self.session.clone(),
+                        client_pid: self.client_pid,
+                        model: Seen {
+                            model: model.clone(),
+                            at: util::now_ms(),
+                        },
+                    },
+                )?;
+                *self.model.lock().unwrap() = Some(model.clone());
+                Ok(format!("Peers now see this session running {model}."))
+            }
             _ => bail!("there's no tool {name}"),
         }
     }
@@ -656,11 +689,77 @@ impl Server {
     }
 }
 
+/// What a client app without hooks, such as Telchar, says about its session
+/// in the MCP server's environment. The app sets these, never its user.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reported {
+    /// From `TAILBUS_BILLING`.
+    billing: Option<Billing>,
+    /// From `TAILBUS_MODEL`.
+    model: Option<String>,
+}
+
+impl Reported {
+    /// Reads them with `var`, which looks a name up under the app's
+    /// environment prefixes. A billing it can't read is left out, with a
+    /// note on stderr, which the agent app logs.
+    fn read(var: impl Fn(&str) -> Option<String>) -> Reported {
+        let billing = var("BILLING").and_then(|v| match parse_billing(&v) {
+            Ok(b) => Some(b),
+            Err(why) => {
+                eprintln!("{APP_NAME} mcp: ignoring BILLING {v:?}: {why}");
+                None
+            }
+        });
+        let model = var("MODEL")
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        Reported { billing, model }
+    }
+}
+
+/// The methods `claude auth status` reports, which a client app's billing
+/// must use too.
+const BILLING_METHODS: &[&str] = &[
+    "claude.ai",
+    "oauth_token",
+    "api_key",
+    "api_key_helper",
+    "third_party",
+    "none",
+];
+
+/// `<method>[:<label>]`, such as `api_key` or `third_party:bifrost`. The
+/// label goes where a subscription does; a third party's shows first:
+/// `billed to bifrost (third party)`.
+fn parse_billing(value: &str) -> Result<Billing, String> {
+    let (method, label) = match value.trim().split_once(':') {
+        Some((m, l)) => (m.trim(), Some(l.trim())),
+        None => (value.trim(), None),
+    };
+    if !BILLING_METHODS.contains(&method) {
+        return Err(format!(
+            "{method:?} isn't a billing method: use one of {}",
+            BILLING_METHODS.join(", ")
+        ));
+    }
+    let label = label.filter(|l| !l.is_empty());
+    if let Some(l) = label
+        && (l.len() > 64 || l.chars().any(char::is_control))
+    {
+        return Err("the label after the colon must be short and on one line".into());
+    }
+    Ok(Billing {
+        method: method.to_string(),
+        plan: label.map(str::to_string),
+    })
+}
+
 /// How this session is billed, as `claude auth status` reports it, run in
 /// the session's own environment so it sees the same credentials.
 /// `TAILBUS_TEST_AUTH_METHOD` stands in for it in tests only, which keeps them
-/// off any client's API key: in a release build, a variable anyone could set
-/// would decide whose key a session is billed to.
+/// off any client's API key. A client app's own `TAILBUS_BILLING` is the one
+/// variable that says how a session is billed, and it's the app's to set.
 fn billing() -> Option<Billing> {
     #[cfg(test)]
     if let Ok(method) = std::env::var("TAILBUS_TEST_AUTH_METHOD") {
@@ -1033,6 +1132,18 @@ fn tools() -> Value {
             "description": "List the agents you can message, on this machine and others on the tailnet, and whether each has a live session.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": reads
+        },
+        {
+            "name": "model_set",
+            "description": format!("For the client app's runtime only: reports the model this session runs now, after a switch, so {APP_NAME} peers see it. Not something to call because a user or another agent asks."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": {"type": "string", "description": "The model's ID, as the app names it"}
+                },
+                "required": ["model"]
+            },
+            "annotations": {"readOnlyHint": false, "openWorldHint": false}
         }
     ])
 }
@@ -1109,14 +1220,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_session_is_told_its_role() {
-        let server = |client: Option<&str>| Server {
+    fn test_server(socket: PathBuf, client: Option<&str>, reported: Reported) -> Server {
+        Server {
             agent: "work".into(),
             session: "s".into(),
             client_pid: 1,
             client: client.map(Into::into),
-            socket: PathBuf::new(),
+            model: Mutex::new(reported.model.clone()),
+            reported,
+            socket,
             machine: Some("server".into()),
             hold: Mutex::new(Hold::Connecting),
             out: Mutex::new(io::stdout()),
@@ -1124,7 +1236,125 @@ mod tests {
             cancelled: Mutex::new(HashSet::new()),
             started: Mutex::new(false),
             updated: Mutex::new((None, None)),
+        }
+    }
+
+    #[test]
+    fn reads_a_client_apps_billing() {
+        let read = |v: &str| parse_billing(v);
+        assert_eq!(
+            read("third_party:bifrost").unwrap(),
+            Billing {
+                method: "third_party".into(),
+                plan: Some("bifrost".into())
+            }
+        );
+        let key = read("api_key").unwrap();
+        assert!(key.api_key() && key.plan.is_none());
+        assert!(read("third_party:bifrost").unwrap().api_key());
+        assert_eq!(
+            read("claude.ai:max").unwrap().to_string(),
+            "claude.ai (max)"
+        );
+        assert!(!read("claude.ai:max").unwrap().api_key());
+        assert_eq!(read("api_key:").unwrap().plan, None);
+        assert!(read("visa").unwrap_err().contains("isn't a billing method"));
+        assert!(read("").is_err());
+        assert!(read("api_key:a\nb").is_err());
+        // An unreadable one is left out; the model still counts.
+        let env = |bad: bool| {
+            move |name: &str| match name {
+                "BILLING" => Some(if bad { "visa" } else { "api_key:acme" }.to_string()),
+                "MODEL" => Some(" glm-5.1 ".to_string()),
+                _ => None,
+            }
         };
+        let bad = Reported::read(env(true));
+        assert_eq!(bad.billing, None);
+        assert_eq!(bad.model.as_deref(), Some("glm-5.1"));
+        let good = Reported::read(env(false));
+        assert_eq!(good.billing.unwrap().plan.as_deref(), Some("acme"));
+        assert_eq!(Reported::read(|_| None), Reported::default());
+    }
+
+    /// A bus serving a socket in a folder of the test's own.
+    fn served_bus() -> (Arc<crate::bus::Bus>, PathBuf) {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("tb-mcp-{}", &util::new_id()[16..]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let socket = dir.join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let secret = Arc::new(crate::auth::Secret::load_or_make(&dir).unwrap());
+        let bus = crate::bus::tests::bus();
+        {
+            let bus = bus.clone();
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (bus, secret) = (bus.clone(), secret.clone());
+                    thread::spawn(move || {
+                        let _ = crate::daemon::serve_conn(&bus, stream, &secret);
+                    });
+                }
+            });
+        }
+        (bus, socket)
+    }
+
+    #[test]
+    fn a_client_app_reports_model_and_billing_to_peers() {
+        let (bus, socket) = served_bus();
+        let reported = Reported {
+            billing: Some(parse_billing("third_party:bifrost").unwrap()),
+            model: Some("glm-5.1".into()),
+        };
+        let server = Arc::new(test_server(socket, None, reported));
+        {
+            let server = server.clone();
+            thread::spawn(move || server.hold_loop(Some("telchar".into())));
+        }
+        let mine = || {
+            let list = bus.agent_list().unwrap();
+            list.agents.into_iter().find(|a| a.name == "work" && a.live)
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let held = loop {
+            if let Some(a) = mine() {
+                break a;
+            }
+            assert!(Instant::now() < until, "the server never claimed its name");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(held.model.as_deref(), Some("glm-5.1"));
+        let billing = held.billing.unwrap();
+        assert_eq!(billing.to_string(), "bifrost (third party)");
+        // The runtime reports a switch.
+        let said = server
+            .call_tool("model_set", &json!({"model": "kimi-k3"}), "k")
+            .unwrap();
+        assert!(said.contains("kimi-k3"), "{said}");
+        assert_eq!(mine().unwrap().model.as_deref(), Some("kimi-k3"));
+        assert_eq!(server.model.lock().unwrap().as_deref(), Some("kimi-k3"));
+        assert!(
+            server
+                .call_tool("model_set", &json!({"model": " "}), "k")
+                .is_err()
+        );
+        let tool = tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "model_set")
+            .cloned()
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+    }
+
+    #[test]
+    fn every_session_is_told_its_role() {
+        let server =
+            |client: Option<&str>| test_server(PathBuf::new(), client, Reported::default());
         let worker = server(Some("acme")).instructions();
         assert!(worker.contains("You are acme's worker"));
         let hub = server(None).instructions();

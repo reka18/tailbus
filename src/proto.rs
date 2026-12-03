@@ -712,6 +712,9 @@ pub struct AgentInfo {
     /// The agent app of its latest session, as that app names itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
+    /// The model its live session runs, as the app reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// When a session last held the name, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_live: Option<i64>,
@@ -752,6 +755,8 @@ impl Billing {
 impl std::fmt::Display for Billing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.plan {
+            // A client app's label names the provider: `bifrost (third party)`.
+            Some(label) if self.method == "third_party" => write!(f, "{label} (third party)"),
             Some(plan) => write!(f, "{} ({plan})", self.method),
             None => write!(f, "{}", self.method),
         }
