@@ -158,7 +158,19 @@ The `@` is required: the shell drops quotes, so it's what tells a name from
 one of tailbus's own commands. `tailbus api claude`, and `tailbus status
 claude`, are refused with the form to use, rather than run as something you
 didn't mean. tailbus starts the app in its own place, with the name set,
-so nothing sits between you and it. Codex and Gemini are to come.
+so nothing sits between you and it.
+
+Codex and Gemini can't be woken for a message from outside, so `tailbus
+@api codex` and `tailbus @api gemini` run them inside a tailbus terminal.
+It passes everything through unchanged, and when a message arrives while
+the session is idle and you haven't typed for a few seconds, it types in a
+one-line prompt to read it. A prompt you type brings waiting messages along
+too. tailbus gives the app its MCP server and hooks for that launch only;
+your own config files aren't changed. The first time you start Codex this
+way, it asks you to review tailbus's hooks: choose "Trust all and
+continue", or trust them later in `/hooks`. Gemini runs hooks only in
+folders it trusts. The terminal is a stopgap until these apps can be woken
+directly ([#55](https://github.com/reka18/tailbus/issues/55)).
 tailbus's own commands take `--as NAME` to act as an agent.
 
 **Telchar** needs Telchar 1.0.0 or later; an older one is refused. Started

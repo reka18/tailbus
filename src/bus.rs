@@ -813,7 +813,19 @@ impl Bus {
         let sessions = self.live_sessions(agent);
         let found = self.db().takeable(agent, session, &sessions, usize::MAX)?;
         let mut live = lock(&self.live);
-        let found: Vec<Incoming> = found
+        let found: Vec<Incoming> = Self::free(&live, found).take(max).collect();
+        if to_wake && !found.iter().any(|m| m.wakes) {
+            return Ok(Vec::new());
+        }
+        live.in_flight
+            .extend(found.iter().map(|m| m.msg.id.clone()));
+        Ok(found)
+    }
+
+    /// Of messages the store would hand to a session, the ones no other
+    /// call has reserved and no blocking call is waiting on.
+    fn free(live: &Live, found: Vec<Incoming>) -> impl Iterator<Item = Incoming> + '_ {
+        found
             .into_iter()
             .filter(|m| !live.in_flight.contains(&m.msg.id))
             .filter(|m| {
@@ -826,14 +838,21 @@ impl Bus {
                     .filter(|_| !m.msg.is_update() && m.msg.cancel().is_none());
                 !answers.is_some_and(|r| live.awaited.contains(r))
             })
-            .take(max)
-            .collect();
-        if to_wake && !found.iter().any(|m| m.wakes) {
+    }
+
+    /// The messages that may wake `session` of `agent` now, as `wait`
+    /// would take them, without taking them: a tailbus terminal watches
+    /// for these and prompts its session to take them itself. None while
+    /// the session waits in `msg_wait`, which takes them, or while the
+    /// agent is paused.
+    pub fn waking(&self, agent: &str, session: &str) -> Result<Vec<Incoming>> {
+        if lock(&self.live).receivers.contains_key(agent) || self.paused(agent).is_some() {
             return Ok(Vec::new());
         }
-        live.in_flight
-            .extend(found.iter().map(|m| m.msg.id.clone()));
-        Ok(found)
+        let sessions = self.live_sessions(agent);
+        let found = self.db().takeable(agent, session, &sessions, usize::MAX)?;
+        let live = lock(&self.live);
+        Ok(Self::free(&live, found).filter(|m| m.wakes).collect())
     }
 
     /// Frees messages `take` reserved, whether or not they were delivered.

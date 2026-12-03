@@ -14,6 +14,48 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: Codex and Gemini run in a tailbus terminal
+
+- **Decision:** `tailbus @name codex|gemini [args]` runs the app on a
+  pseudo-terminal of tailbus's own and passes every byte through both ways
+  unchanged. The app's hooks report turns and permission prompts to it over
+  a socket in the state folder, and it watches the bus with a new daemon
+  request, `Pending`, which says what may wake the session without taking
+  it. When a message is waiting, the session is idle, no prompt is open and
+  the user hasn't typed for 3 seconds, it pastes one line (bracketed paste)
+  telling the session to read it with `msg_recv`, then presses Enter. It
+  prompts once per message, and not again until the turn it started ends.
+  A turn with no output for 20 seconds counts as ended, since neither app
+  runs a hook when a turn fails. Each launch gets the MCP server and the
+  hooks without touching the user's config files: Codex through `-c`
+  overrides, Gemini through a system-defaults file of the launch's own
+  (`GEMINI_CLI_SYSTEM_DEFAULTS_PATH`) that includes the real one. The MCP
+  server is given the terminal's session ID (`TAILBUS_SESSION`), so it and
+  the hooks are the same session. The terminal reports the model the hooks
+  name (Codex's `model`, Gemini's BeforeModel `llm_request.model`) with
+  the daemon's Model request, only when it changes, from a thread of its
+  own so the hook never waits. The pty is `libc`'s openpty, termios and
+  poll, not a crate such as `portable-pty`.
+- **Why:** neither app can be woken from outside the way Claude Code's
+  `asyncRewake` hook wakes it, and typing a prompt in is the one input both
+  take. `Pending` takes nothing, so a message is taken by the session's own
+  `msg_recv` and counts toward the handoff limit, as a woken Claude Code
+  session's does. Per-launch config means nothing to install or undo, and
+  nothing left behind in a user's files. `libc` is already linked and the
+  job is a handful of system calls; a pty crate would add a dependency tree
+  for less control over signals and the session leader.
+- **Cost:** Codex keeps trust in hooks that aren't managed, so on the first
+  launch the user has to choose "Trust all and continue" when Codex asks to
+  review tailbus's hooks; tailbus says so once. The hook commands name only
+  the tailbus binary, so the trust lasts until its path changes. Codex runs
+  its SessionStart hook only as the first turn starts, so a fresh session
+  counts as idle once its screen has been still 5 seconds, and only after
+  its hooks have run once. Gemini runs hooks only in folders it trusts.
+  Codex's `-c` overrides keep the session off a running `codex app-server`
+  daemon, so its hooks run in the session. A prompt typed in can land in
+  the middle of something the hooks don't report. This is a stopgap until
+  the apps can be woken directly (#55).
+
 ## 2026-12-02: sessions send asks, and a cancel reaches a session
 
 - **Decision:** a session serving a request can ask the user behind it
