@@ -160,8 +160,7 @@ claude`, are refused with the form to use, rather than run as something you
 didn't mean. tailbus starts `claude` in its own place, with the name set,
 so nothing sits between you and Claude Code. Codex, Gemini and Telchar are
 to come.
-Setting `TAILBUS_AGENT` (or `ACRBUS_AGENT`, still read) before the app, or
-passing `--as` to a tailbus command, still works too.
+tailbus's own commands take `--as NAME` to act as an agent.
 
 Only one live session can hold a name at a time. A second session with the
 same name is refused, and has to choose a name of its own. An agent's
