@@ -418,6 +418,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             client,
             billing,
             model,
+            team,
         } => match bus.hold(
             &agent,
             &Claim {
@@ -427,6 +428,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
                 client: client.as_deref(),
                 billing: billing.as_ref(),
                 model: model.as_deref(),
+                team,
             },
         )? {
             Err(reason) => conn.write(&Held {
@@ -700,6 +702,18 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             } else {
                 bus.subagent_refused(&agent, transcript.as_ref(), &tool_use_id)?
             };
+            conn.write(&Verdict {
+                output: refused.map(|why| permission::refuse_tool(&why)),
+            })?;
+        }
+        Request::TeamTool {
+            agent,
+            tool,
+            input,
+            cwd,
+        } => {
+            check_name(&agent)?;
+            let refused = bus.team_tool_refused(&agent, &tool, &input, &cwd)?;
             conn.write(&Verdict {
                 output: refused.map(|why| permission::refuse_tool(&why)),
             })?;

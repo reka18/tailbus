@@ -348,6 +348,37 @@ pub fn subagent(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// PreToolUse, for every tool, in a session started with `--team`: while
+/// it serves a teammate's request, refuses anything but reading in its
+/// folder and answering. Any other session returns at once. With the
+/// daemon down the call is refused too, since nothing else can hold it to
+/// reading then.
+pub fn team(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
+    if !in_claude_code() || crate::config::env_var("TEAM").as_deref() != Some("1") {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let input = input();
+    let verdict = local::call::<Verdict>(
+        socket,
+        &Request::TeamTool {
+            agent: agent_for(explicit, &input),
+            tool: input.tool_name.clone(),
+            input: input.tool_input.clone(),
+            cwd: input.cwd.clone(),
+        },
+    );
+    let output = match verdict {
+        Ok(Verdict { output }) => output,
+        Err(e) => Some(permission::refuse_tool(&format!(
+            "{APP_NAME} can't check this call for team mode ({e:#}), so it's refused"
+        ))),
+    };
+    if let Some(output) = output {
+        println!("{output}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// The background wait: exits 2 with the messages when some arrive, or 0
 /// when a newer wait replaces this one.
 pub fn wait(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {

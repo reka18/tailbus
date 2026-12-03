@@ -141,6 +141,41 @@ names in `~/.config/tailbus/config.toml`:
 allow = ["someone@example.com", "build-box"]
 ```
 
+### Team mode
+
+`allow` gives another login everything your own machines get. To let
+teammates on the same tailnet ask your sessions for information, and
+nothing more, name their Tailscale logins in `team` instead, and start the
+sessions they may reach with `--team`:
+
+```toml
+team = ["alice@example.com", "bob@example.com"]
+team_rate = 30         # messages each teammate may send here in an hour
+team_max_body = 8192   # the largest message a teammate may send, in bytes
+```
+
+```sh
+tailbus @api claude --team
+```
+
+- Teammates see only your live `--team` sessions in `peers`, with their
+  app and model, not how they're billed. Your other sessions are invisible
+  to them, and messages to them are refused, except a reply to a message
+  one of them sent the teammate.
+- A teammate can send requests, notices, replies, progress notes and cancels
+  of their own requests. Not `/pipe` tasks, run options, asks, answers,
+  attachments, or answers to your dialogs.
+- Their messages arrive marked with their login (`team="…"`), and the session
+  is told it's a teammate's.
+- Until the session answers a teammate's request it was handed, tailbus lets
+  it only read files in its own folder (Read, Grep, Glob) and use the bus's
+  message tools: no commands, edits, web or other tools, and no message but
+  its reply. Claude Code's tool hook enforces it, so only Claude Code takes
+  `--team`; tailbus refuses it for other apps. Run `tailbus setup refresh`
+  once after updating, so the plugin has the hook.
+- Both sides need each other in `team`: your bus decides what a teammate's
+  machine may do here, and theirs decides what yours may do there.
+
 The same file sets the [handoff limit](#requests-responses-and-the-handoff-limit)
 (`handoff_limit = 6`, or `0` for none), and `alerts = false` stops this Mac
 showing tailbus's dialogs. A `[clients]` table tags

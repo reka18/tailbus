@@ -64,6 +64,11 @@ pub struct Extras {
     /// The human's answer to an ask, from the agent it was sent to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<RunAnswer>,
+    /// The teammate it came from: their Tailscale login. Only the receiving
+    /// bus sets it, from who Tailscale says sent it, and it overwrites
+    /// whatever the sender put here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 /// What a headless run asks the human behind its request: a permission, or
@@ -571,6 +576,12 @@ impl Message {
     /// An answer to an ask.
     pub fn answer(&self) -> Option<&RunAnswer> {
         self.ext.as_ref().and_then(|e| e.answer.as_ref())
+    }
+
+    /// The teammate it came from, when it came from one: see
+    /// [`Extras::team`].
+    pub fn team(&self) -> Option<&str> {
+        self.ext.as_ref().and_then(|e| e.team.as_deref())
     }
 
     /// The request a cancel is for: its sender cancelling it.

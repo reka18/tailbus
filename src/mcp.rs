@@ -312,6 +312,7 @@ impl Server {
                     // From the client app's environment or `model_set`.
                     // Claude Code's hooks report its model instead.
                     model: self.model.lock().unwrap().clone(),
+                    team: self.reported.team,
                 })?;
                 Ok((c, held))
             });
@@ -836,6 +837,8 @@ struct Reported {
     billing: Option<Billing>,
     /// From `TAILBUS_MODEL`.
     model: Option<String>,
+    /// From `TAILBUS_TEAM`, which `tailbus @name claude --team` sets.
+    team: bool,
 }
 
 impl Reported {
@@ -853,7 +856,12 @@ impl Reported {
         let model = var("MODEL")
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        Reported { billing, model }
+        let team = var("TEAM").is_some_and(|v| v == "1");
+        Reported {
+            billing,
+            model,
+            team,
+        }
     }
 }
 
@@ -1537,6 +1545,7 @@ mod tests {
         let reported = Reported {
             billing: Some(parse_billing("third_party:bifrost").unwrap()),
             model: Some("glm-5.1".into()),
+            team: false,
         };
         let server = Arc::new(test_server(socket, None, reported));
         {

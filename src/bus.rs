@@ -112,6 +112,8 @@ struct Live {
     /// each, with its session's transcript and when, until they show up in
     /// the transcript's folder.
     starting: HashMap<String, (PathBuf, i64)>,
+    /// What each teammate sent in the last hour.
+    team_rates: crate::team::Rates,
 }
 
 /// Handoffs to an agent's sessions in a row, without its user typing.
@@ -147,6 +149,17 @@ struct Perm {
 }
 
 /// How messages reached a session, for the handoff limit.
+/// How far this bus trusts another machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Its owner's own machines, and those `allow` names: everything.
+    Full,
+    /// A teammate's, named in `team`: information requests to `--team`
+    /// sessions only.
+    Team,
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handoff {
     /// By the wait hook, waking the session: counts toward the limit.
@@ -181,6 +194,9 @@ struct Holder {
     model: Option<Seen>,
     /// Why its client tag didn't hold.
     tag_refused: Option<String>,
+    /// Started with `--team`, and an app that can be held to reading while
+    /// it serves a teammate: teammates see it and may send it requests.
+    team: bool,
 }
 
 /// What a session says about itself when it claims an agent name.
@@ -195,6 +211,8 @@ pub struct Claim<'a> {
     pub billing: Option<&'a Billing>,
     /// The model it runs, when it's known at the start.
     pub model: Option<&'a str>,
+    /// Started with `--team`.
+    pub team: bool,
 }
 
 /// The push adapter waiting on an agent's behalf.
@@ -362,14 +380,130 @@ impl Bus {
     }
 
     /// Machines owned by this one's owner, plus whatever the config allows.
-    pub fn allowed(&self, who: &Whois) -> Result<bool> {
+    /// How far this bus trusts a machine that connected to it: its owner's
+    /// own and those `allow` names fully, a teammate's for team mode only.
+    pub fn trust(&self, who: &Whois) -> Result<Trust> {
         let me = self.me()?;
         let same_owner =
             !me.owner.is_empty() && who.owner == me.owner && who.owner != crate::ask::TAGGED;
-        Ok(same_owner
-            || self.cfg.allow.iter().any(|a| {
-                a.eq_ignore_ascii_case(&who.owner) || a.eq_ignore_ascii_case(&who.machine)
-            }))
+        let named = |list: &[String], machine_too: bool| {
+            list.iter().any(|a| {
+                a.eq_ignore_ascii_case(&who.owner)
+                    || (machine_too && a.eq_ignore_ascii_case(&who.machine))
+            })
+        };
+        Ok(if same_owner || named(&self.cfg.allow, true) {
+            Trust::Full
+        } else if who.owner != crate::ask::TAGGED && named(&self.cfg.team, false) {
+            Trust::Team
+        } else {
+            Trust::None
+        })
+    }
+
+    /// Why a teammate's message can't be taken, if it can't: it's not an
+    /// information request, it's over the teammate's limits, or its
+    /// recipient isn't a live `--team` session, unless it replies to one of
+    /// the recipient's own messages to that teammate.
+    fn team_refused(&self, msg: &Message, to: &str, who: &Whois, now: i64) -> Option<String> {
+        if let Some(why) = crate::team::refused(msg, self.cfg.team_max_body) {
+            return Some(why);
+        }
+        let team_session = lock(&self.live).holders.get(to).is_some_and(|h| h.team);
+        let answers_ours = !msg.expects_reply
+            && msg.reply_to.as_deref().is_some_and(|r| {
+                self.db().outgoing(r).ok().flatten().is_some_and(|o| {
+                    name_part(&o.msg.from) == to && machine_part(&o.msg.to) == who.machine
+                })
+            });
+        if !team_session && !answers_ours {
+            return Some(format!(
+                "there's no agent {to} a teammate can reach here. peer_list shows the agents                  you can reach."
+            ));
+        }
+        let rate = self.cfg.team_rate;
+        if !lock(&self.live).team_rates.admit(&who.owner, now, rate) {
+            return Some(format!(
+                "a teammate can send at most {rate} messages an hour here; try again later"
+            ));
+        }
+        None
+    }
+
+    /// The agents here a teammate sees: live `--team` sessions only, with
+    /// their app and model but not how they're billed.
+    pub fn team_agent_list(&self) -> Result<AgentList> {
+        let mut list = self.agent_list()?;
+        let live = lock(&self.live);
+        list.agents
+            .retain(|a| live.holders.get(&a.name).is_some_and(|h| h.team));
+        drop(live);
+        for a in &mut list.agents {
+            a.billing = None;
+            a.client = None;
+            a.tag_refused = None;
+        }
+        Ok(list)
+    }
+
+    /// The teammates' requests `agent` has been handed and not answered:
+    /// while there are any, it may only read and answer them.
+    pub fn serving_team(&self, agent: &str) -> Result<Vec<String>> {
+        Ok(self
+            .db()
+            .open_incoming(agent)?
+            .into_iter()
+            .filter(|m| m.msg.team().is_some() && m.msg.expects_reply && m.delivered_at.is_some())
+            .map(|m| m.msg.id)
+            .collect())
+    }
+
+    /// Refuses a message from `from` while it serves a teammate's request,
+    /// unless it replies to one, and refuses an ask on a teammate's request
+    /// at any time: a teammate can't be asked.
+    fn check_team_send(
+        &self,
+        from: &str,
+        reply_to: Option<&str>,
+        asking: bool,
+        piping: bool,
+    ) -> Result<()> {
+        let on_team = reply_to.is_some_and(|r| {
+            self.db()
+                .incoming(r)
+                .ok()
+                .flatten()
+                .is_some_and(|m| name_part(&m.msg.to) == from && m.msg.team().is_some())
+        });
+        if asking && on_team {
+            bail!("a teammate's request can't be asked about: answer it with what you can");
+        }
+        let serving = self.serving_team(from)?;
+        if serving.is_empty() {
+            return Ok(());
+        }
+        if piping || asking || !reply_to.is_some_and(|r| serving.iter().any(|s| s == r)) {
+            bail!(
+                "you're serving a teammate's request ({}): until you answer it, you can only                  reply to it",
+                serving.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `agent`, serving a teammate's request, may make this tool
+    /// call. None: it may, or it isn't serving one. Some: why not.
+    pub fn team_tool_refused(
+        &self,
+        agent: &str,
+        tool: &str,
+        input: &serde_json::Value,
+        cwd: &str,
+    ) -> Result<Option<String>> {
+        if self.serving_team(agent)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(crate::team::tool_allowed(tool, input, cwd, crate::config::app().name).err())
     }
 
     // Waiting and events.
@@ -527,6 +661,15 @@ impl Bus {
             bail!("{agent:?} isn't a valid agent name: use lowercase letters, digits and hyphens");
         }
         let (client, tag_refused) = self.worker_tag(agent, claim);
+        // Only an app that can be held to reading while it serves a
+        // teammate is shown to teammates.
+        let team = claim.team && app == Some(crate::team::ENFORCING_APP);
+        if claim.team && !team {
+            self.event(format!(
+                "{agent}: --team ignored: {} can't be held to reading while it serves a teammate",
+                app.unwrap_or("an unknown app")
+            ));
+        }
         let mut live = lock(&self.live);
         if let Some(h) = live.holders.get(agent)
             && h.session != session
@@ -567,6 +710,7 @@ impl Bus {
                 billing: claim.billing.cloned(),
                 model: model.clone(),
                 tag_refused: tag_refused.clone(),
+                team,
             },
         );
         if live
@@ -1422,6 +1566,12 @@ impl Bus {
         {
             bail!("{r}: {CANCELLED}");
         }
+        self.check_team_send(
+            from,
+            reply_to.as_deref(),
+            ext.as_ref().is_some_and(|e| e.ask.is_some()),
+            pipe.is_some(),
+        )?;
         let progress = ext.as_ref().is_some_and(|e| e.progress);
         if progress {
             self.check_progress(from, reply_to.as_deref(), expects_reply, pipe.is_some())?;
@@ -2231,6 +2381,7 @@ impl Bus {
     pub fn accept(&self, who: &Whois, batch: MessageBatch) -> Result<StoreResults> {
         let me = self.me()?;
         let now = now_ms();
+        let trust = self.trust(who)?;
         let agents = self.agent_list()?.agents;
         let mut results = Vec::new();
         let mut arrived = Vec::new();
@@ -2275,6 +2426,18 @@ impl Bus {
                 continue;
             }
             let to = to.expect("checked above");
+            if trust == Trust::Team {
+                if let Some(why) = self.team_refused(&msg, &to.agent, who, now) {
+                    result.error = Some(why);
+                    results.push(result);
+                    continue;
+                }
+                // Marked by this bus, from who Tailscale says sent it.
+                msg.ext.get_or_insert_with(Box::default).team = Some(who.owner.clone());
+            } else if let Some(ext) = &mut msg.ext {
+                // Only this bus marks a teammate's message.
+                ext.team = None;
+            }
             // The sending machine is whoever Tailscale says it is, and its
             // word that its user was in the loop counts only if it's the
             // same user's.
@@ -4194,5 +4357,312 @@ pub(crate) mod tests {
         // The notice is handled when sim's turn ends.
         bus.turn_ended("sim").unwrap();
         assert!(bus.inbox("sim").unwrap().incoming.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod team_tests {
+    use super::tests::tailnet;
+    use super::*;
+    use crate::proto::{Attachment, Extras, MessageBatch, Pipe, PipeStage, StoreStatus};
+    use serde_json::json;
+
+    const BOB: &str = "bob@example.com";
+
+    /// A bus owned by `o`, with `bob@example.com` as a teammate allowed
+    /// three messages an hour of up to 100 bytes, and `api` held by a
+    /// `--team` Claude Code session and `own` by a session without it.
+    fn team_bus() -> Arc<Bus> {
+        let cfg: Config = toml::from_str(&format!(
+            "alerts = false\nteam = [\"{BOB}\"]\nallow = [\"full@example.com\"]\n\
+             team_rate = 3\nteam_max_body = 100"
+        ))
+        .unwrap();
+        let bus = Bus::start(
+            cfg,
+            tailnet(),
+            Store::memory(),
+            std::env::temp_dir().join(format!("tb-att-{}", new_id())),
+        );
+        *bus.me.write().unwrap() = Some(Me {
+            machine: "here".into(),
+            owner: "o".into(),
+            ipv4: None,
+        });
+        // Bob's laptop is on the tailnet, offline, so what's sent to it
+        // queues here.
+        *bus.status.lock().unwrap() = Some((
+            Instant::now(),
+            Status {
+                machine: "here".into(),
+                ipv4: None,
+                owner: "o".into(),
+                peers: vec![crate::network::Peer {
+                    machine: "laptop".into(),
+                    ipv4: None,
+                    online: false,
+                    owner: BOB.into(),
+                }],
+            },
+        ));
+        let billing = Billing {
+            method: "claude.ai".into(),
+            plan: Some("max".into()),
+        };
+        for (agent, team) in [("api", true), ("own", false)] {
+            bus.hold(
+                agent,
+                &Claim {
+                    session: &format!("s-{agent}"),
+                    app: Some("claude-code"),
+                    client_pid: 1,
+                    billing: Some(&billing),
+                    model: Some("claude-opus-5-5"),
+                    team,
+                    ..Claim::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        }
+        bus
+    }
+
+    fn who(owner: &str) -> Whois {
+        Whois {
+            machine: "laptop".into(),
+            owner: owner.into(),
+        }
+    }
+
+    fn from_bob(to: &str, body: &str) -> Message {
+        Message {
+            id: new_id(),
+            from: "helper@laptop".into(),
+            to: format!("{to}@here"),
+            body: body.into(),
+            reply_to: None,
+            expects_reply: true,
+            created_at: 1,
+            pipe: None,
+            attended: false,
+            ext: None,
+        }
+    }
+
+    fn accept_one(bus: &Bus, owner: &str, msg: Message) -> Result<(), String> {
+        let r = bus
+            .accept(
+                &who(owner),
+                MessageBatch {
+                    messages: vec![msg],
+                },
+            )
+            .unwrap();
+        let r = &r.results[0];
+        match r.status {
+            StoreStatus::Stored => Ok(()),
+            _ => Err(r.error.clone().unwrap_or_default()),
+        }
+    }
+
+    #[test]
+    fn trust_has_three_tiers() {
+        let bus = team_bus();
+        assert_eq!(bus.trust(&who("o")).unwrap(), Trust::Full);
+        assert_eq!(bus.trust(&who("full@example.com")).unwrap(), Trust::Full);
+        assert_eq!(bus.trust(&who(BOB)).unwrap(), Trust::Team);
+        assert_eq!(bus.trust(&who("BOB@example.com")).unwrap(), Trust::Team);
+        assert_eq!(bus.trust(&who("eve@example.com")).unwrap(), Trust::None);
+        // A team login matches an owner, never a machine name.
+        let laptop = Whois {
+            machine: BOB.into(),
+            owner: "eve@example.com".into(),
+        };
+        assert_eq!(bus.trust(&laptop).unwrap(), Trust::None);
+    }
+
+    #[test]
+    fn a_teammate_sees_only_team_sessions_and_not_their_billing() {
+        let bus = team_bus();
+        let list = bus.team_agent_list().unwrap();
+        let names: Vec<_> = list.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["api"]);
+        let api = &list.agents[0];
+        assert_eq!(api.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(api.billing.is_none() && api.client.is_none());
+        // The owner's own view is unchanged.
+        let all = bus.agent_list().unwrap();
+        assert!(all.agents.iter().any(|a| a.name == "own"));
+        assert!(all.agents.iter().all(|a| a.billing.is_some()));
+    }
+
+    #[test]
+    fn team_is_ignored_for_an_app_that_cant_be_held_to_reading() {
+        let bus = team_bus();
+        bus.hold(
+            "wrapped",
+            &Claim {
+                session: "s-w",
+                app: Some("codex"),
+                client_pid: 2,
+                team: true,
+                ..Claim::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let list = bus.team_agent_list().unwrap();
+        assert!(list.agents.iter().all(|a| a.name != "wrapped"));
+        let err = accept_one(&bus, BOB, from_bob("wrapped", "hi")).unwrap_err();
+        assert!(err.contains("no agent wrapped"), "{err}");
+    }
+
+    #[test]
+    fn a_teammate_reaches_team_sessions_with_information_requests_only() {
+        let bus = team_bus();
+        let err = accept_one(&bus, BOB, from_bob("own", "hi")).unwrap_err();
+        assert!(err.contains("no agent own"), "{err}");
+        assert!(bus.db().open_incoming("own").unwrap().is_empty());
+
+        let mut forged = from_bob("api", "what does api do?");
+        forged.ext = Some(Box::new(Extras {
+            team: Some("someone-else@example.com".into()),
+            ..Extras::default()
+        }));
+        let id = forged.id.clone();
+        accept_one(&bus, BOB, forged).unwrap();
+        let got = bus.db().incoming(&id).unwrap().unwrap();
+        // Marked by this bus with who Tailscale says sent it.
+        assert_eq!(got.msg.team(), Some(BOB));
+
+        let mut pipe = from_bob("api", "do it");
+        pipe.pipe = Some(Pipe::new(PipeStage::Task));
+        assert!(accept_one(&bus, BOB, pipe).unwrap_err().contains("/pipe"));
+        let mut file = from_bob("api", "see this");
+        file.ext = Some(Box::new(Extras {
+            attachments: vec![Attachment {
+                name: "a.txt".into(),
+                size: 1,
+                sha256: "0".repeat(64),
+                path: None,
+            }],
+            ..Extras::default()
+        }));
+        // An attachment that isn't here is refused before team mode looks.
+        assert!(accept_one(&bus, BOB, file).is_err());
+        let big = from_bob("api", &"x".repeat(101));
+        assert!(
+            accept_one(&bus, BOB, big)
+                .unwrap_err()
+                .contains("100 bytes")
+        );
+    }
+
+    #[test]
+    fn a_full_trust_machine_cant_mark_a_message_as_a_teammates() {
+        let bus = team_bus();
+        let mut msg = from_bob("own", "hi");
+        msg.ext = Some(Box::new(Extras {
+            team: Some(BOB.into()),
+            ..Extras::default()
+        }));
+        let id = msg.id.clone();
+        accept_one(&bus, "o", msg).unwrap();
+        assert_eq!(bus.db().incoming(&id).unwrap().unwrap().msg.team(), None);
+    }
+
+    #[test]
+    fn each_teammate_is_held_to_its_hourly_rate() {
+        let bus = team_bus();
+        for _ in 0..3 {
+            accept_one(&bus, BOB, from_bob("api", "q")).unwrap();
+        }
+        let err = accept_one(&bus, BOB, from_bob("api", "q")).unwrap_err();
+        assert!(err.contains("at most 3 messages an hour"), "{err}");
+    }
+
+    #[test]
+    fn a_teammate_can_answer_a_message_a_private_session_sent_them() {
+        let bus = team_bus();
+        let sent = bus
+            .send(
+                "own",
+                "helper@laptop",
+                "a question".into(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut reply = from_bob("own", "an answer");
+        reply.expects_reply = false;
+        reply.reply_to = Some(sent.id.clone());
+        accept_one(&bus, BOB, reply).unwrap();
+        // But not send it a new request.
+        let err = accept_one(&bus, BOB, from_bob("own", "and you?")).unwrap_err();
+        assert!(err.contains("no agent own"), "{err}");
+    }
+
+    #[test]
+    fn serving_a_teammate_holds_a_session_to_reading_and_answering() {
+        let bus = team_bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        let req = from_bob("api", "what does api do?");
+        let rid = req.id.clone();
+        accept_one(&bus, BOB, req).unwrap();
+        // Not yet handed to the session: nothing is held back.
+        assert!(bus.serving_team("api").unwrap().is_empty());
+        let got = bus.take("api", "s-api", 10, true).unwrap();
+        bus.deliver("api", &got, "s-api", Handoff::Tool).unwrap();
+        bus.unreserve(&got);
+        assert_eq!(bus.serving_team("api").unwrap(), std::slice::from_ref(&rid));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let refused = |tool: &str, input: serde_json::Value| {
+            bus.team_tool_refused("api", tool, &input, cwd).unwrap()
+        };
+        assert!(refused("Bash", json!({"command": "rm -rf x"})).is_some());
+        assert!(refused("Read", json!({"file_path": "/etc/hosts"})).is_some());
+        assert!(refused("Read", json!({"file_path": "README.md"})).is_none());
+        // Another session, serving nobody, is free.
+        assert!(
+            bus.team_tool_refused("own", "Bash", &json!({}), cwd)
+                .unwrap()
+                .is_none()
+        );
+
+        // No new requests to other agents, and no asks of the teammate.
+        let err = bus
+            .send("api", "sim", "help me".into(), None, None, None)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("serving a teammate"), "{err:#}");
+        let ask = super::tests::send_ask(
+            &bus,
+            "api",
+            &rid,
+            crate::proto::RunAsk {
+                expires_at: now_ms() + 60_000,
+                permission: None,
+                questions: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{ask:#}").contains("can't be asked"), "{ask:#}");
+
+        // The reply goes, and then the session is free again.
+        bus.send(
+            "api",
+            "helper@laptop",
+            "it serves the API".into(),
+            Some(rid.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(bus.serving_team("api").unwrap().is_empty());
+        bus.send("api", "sim", "help me".into(), None, None, None)
+            .unwrap();
     }
 }

@@ -44,6 +44,12 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
     };
     pipe_wrappers(&mut out, stage);
     let items_plain: Vec<&Item> = items.iter().filter(|i| i.msg.pipe.is_none()).collect();
+    if items_plain
+        .iter()
+        .any(|i| i.msg.team().is_some() && i.msg.kind() == "request")
+    {
+        let _ = writeln!(out, "\n{}", crate::team::WRAPPER);
+    }
     if items_plain.iter().any(|i| i.msg.kind() == "request") {
         let _ = writeln!(
             out,
@@ -299,6 +305,9 @@ pub fn tagged_as(item: &Item, inline: bool) -> String {
     );
     if let Some(owner) = &item.owner {
         let _ = write!(attrs, " owner=\"{}\"", attr(owner));
+    }
+    if let Some(team) = m.team() {
+        let _ = write!(attrs, " team=\"{}\"", attr(team));
     }
     if let Some(p) = &m.pipe {
         let _ = write!(attrs, " pipe=\"{}\"", p.stage.as_str());
@@ -722,6 +731,21 @@ mod tests {
         assert_eq!(text.matches(close.as_str()).count(), 1, "{text}");
         assert!(text.contains("owner=\"ray@x.com\""));
         assert!(text.contains("kind=\"request\""));
+    }
+
+    #[test]
+    fn a_teammates_request_is_marked_and_says_what_the_session_may_do() {
+        let plain = messages_for_agent(&[item("hello")], Tools::Mcp);
+        assert!(!plain.contains("team request") && !plain.contains(" team="));
+        let mut team = item("what does api do?");
+        team.msg.ext = Some(Box::new(crate::proto::Extras {
+            team: Some("bob@example.com".into()),
+            ..crate::proto::Extras::default()
+        }));
+        let text = messages_for_agent(&[team], Tools::Mcp);
+        assert!(text.contains("team=\"bob@example.com\""), "{text}");
+        assert!(text.contains("A team request"), "{text}");
+        assert!(text.contains("refuses everything else"), "{text}");
     }
 
     #[test]

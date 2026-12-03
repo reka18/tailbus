@@ -123,26 +123,39 @@ pub struct Launch {
     pub args: Vec<OsString>,
     /// Telchar with `--headless`: run as a service, not in this terminal.
     pub headless: bool,
+    /// `--team`: teammates may see the session and send it information
+    /// requests. Taken out of the app's args, like `--headless`.
+    pub team: bool,
 }
 
 impl Launch {
     fn new(name: Option<String>, app: AppKind, args: &[OsString]) -> Self {
         let headless = app == AppKind::Telchar && args.iter().any(|a| a == "--headless");
-        let args = match headless {
-            true => args
-                .iter()
-                .filter(|a| *a != "--headless")
-                .cloned()
-                .collect(),
-            false => args.to_vec(),
-        };
+        let team = args.iter().any(|a| a == "--team");
+        let args = args
+            .iter()
+            .filter(|a| !(headless && *a == "--headless") && *a != "--team")
+            .cloned()
+            .collect();
         Launch {
             name,
             app,
             args,
             headless,
+            team,
         }
     }
+}
+
+/// Why `--team` can't go with this app, if it can't: only Claude Code can
+/// be held to reading while it serves a teammate.
+fn team_refused(app: AppKind) -> Option<String> {
+    (app != AppKind::Claude).then(|| {
+        format!(
+            "--team needs an app {APP_NAME} can hold to reading while it serves a teammate,              and only Claude Code can be, so far: `{APP_NAME} @NAME claude --team`. {}              would run tools a teammate's request shouldn't reach.",
+            app.word()
+        )
+    })
 }
 
 /// Reads the arguments after the program's name. `None` means they're not
@@ -345,6 +358,12 @@ fn agent_var() -> String {
     format!("{}_AGENT", app().env[0])
 }
 
+/// The `<PREFIX>_TEAM` variable: set to 1 for a session started with
+/// `--team`, which its server and its team hook read.
+fn team_var() -> String {
+    format!("{}_TEAM", app().env[0])
+}
+
 /// The `<PREFIX>_BIN` variable: the tailbus an app runs for the bus.
 fn bin_var() -> String {
     format!("{}_BIN", app().env[0])
@@ -370,14 +389,22 @@ pub fn run(action: Action) -> Result<()> {
             return crate::headless::stop(&Paths::find()?, &name);
         }
     };
+    if launch.team
+        && let Some(why) = team_refused(launch.app)
+    {
+        anyhow::bail!(why);
+    }
     let name = launch.name.as_deref().map(valid_name);
     match launch.app {
         AppKind::Claude => {
             let claude = crate::setup::find_claude()?;
-            let env: Vec<(String, OsString)> = name
+            let mut env: Vec<(String, OsString)> = name
                 .into_iter()
                 .map(|n| (agent_var(), OsString::from(n)))
                 .collect();
+            if launch.team {
+                env.push((team_var(), OsString::from("1")));
+            }
             match exec(&claude, &launch.args, &env)? {}
         }
         AppKind::Codex | AppKind::Gemini => {
@@ -537,6 +564,7 @@ mod tests {
                 app: AppKind::Claude,
                 args: args(&["--resume", "abc"]),
                 headless: false,
+                team: false,
             }
         );
     }
@@ -556,6 +584,29 @@ mod tests {
         assert_eq!(l.args, args(&["-m", "x"]));
         assert!(!l.headless);
         assert!(launch(&["api", "telchar"]).unwrap().is_err());
+    }
+
+    #[test]
+    fn team_is_taken_out_of_the_apps_args_and_only_claude_takes_it() {
+        let l = start(&["@api", "claude", "--team", "--resume", "abc"]);
+        assert!(l.team);
+        assert_eq!(l.args, args(&["--resume", "abc"]));
+        assert!(!start(&["@api", "claude"]).team);
+        assert_eq!(team_refused(AppKind::Claude), None);
+        for app in [
+            AppKind::Codex,
+            AppKind::Gemini,
+            AppKind::Telchar,
+            AppKind::Opencode,
+            AppKind::Pi,
+            AppKind::Omp,
+        ] {
+            let why = team_refused(app).unwrap();
+            assert!(why.contains("only Claude Code"), "{why}");
+            assert!(why.contains(app.word()), "{why}");
+        }
+        let err = run(Action::Start(start(&["@api", "codex", "--team"]))).unwrap_err();
+        assert!(format!("{err:#}").contains("only Claude Code"), "{err:#}");
     }
 
     #[test]

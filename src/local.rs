@@ -41,6 +41,10 @@ pub enum Request {
         /// is. Hooks report a Claude Code session's later.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Started with `--team`: teammates may see it and send it
+        /// information requests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        team: bool,
     },
     Send {
         agent: String,
@@ -163,6 +167,18 @@ pub enum Request {
         #[serde(default)]
         tool_use_id: String,
     },
+    /// The team hook, before each tool call of a `--team` session: whether
+    /// it may make the call while it serves a teammate's request. The reply
+    /// is a `Verdict`, with the hook's refusal if it may not.
+    TeamTool {
+        agent: String,
+        tool: String,
+        #[serde(default)]
+        input: serde_json::Value,
+        /// The session's folder, which it may read in.
+        #[serde(default)]
+        cwd: String,
+    },
     /// A tailbus terminal's watch on its session: returns the IDs of the
     /// messages that may wake `session` once they differ from `known`, or
     /// when `wait_secs` pass. Takes nothing: the session takes them itself.
@@ -239,6 +255,7 @@ impl Request {
             | Request::ToolDone { agent, .. }
             | Request::Model { agent, .. }
             | Request::Subagent { agent, .. }
+            | Request::TeamTool { agent, .. }
             | Request::Pending { agent, .. }
             | Request::TurnEnded { agent }
             | Request::Progress { agent, .. }

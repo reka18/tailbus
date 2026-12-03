@@ -282,9 +282,16 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
                      "timeout": PERMISSION_HOOK_TIMEOUT_SECS}
                 ]}],
                 // Holds a /pipe task to its cap on subagents running at once.
-                "PreToolUse": [{"matcher": "Agent|Task", "hooks": [
-                    {"type": "command", "command": exe, "args": ["hook", "subagent"], "timeout": 10}
-                ]}],
+                "PreToolUse": [
+                    {"matcher": "Agent|Task", "hooks": [
+                        {"type": "command", "command": exe, "args": ["hook", "subagent"], "timeout": 10}
+                    ]},
+                    // Holds a --team session to reading while it serves a
+                    // teammate. Any other session returns at once.
+                    {"hooks": [
+                        {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
+                    ]}
+                ],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],
                 // Keeps the model peers see current (Claude Code 2.1.251+).
