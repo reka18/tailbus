@@ -21,7 +21,7 @@ use crate::config::{Config, Paths};
 use crate::format::{self, Tools};
 use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Seen, Sent, Thread};
 use crate::proto::{
-    Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunOptions, Used,
+    Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunAsk, RunOptions, Used,
 };
 use crate::{config, usage, util};
 
@@ -60,6 +60,8 @@ struct Server {
     /// When the daemon's version was last asked, and the notice it called
     /// for: a newer daemon means this session's server is out of date.
     updated: Mutex<(Option<std::time::Instant>, Option<String>)>,
+    /// The agent app, as `initialize` named it.
+    app: Mutex<Option<String>>,
 }
 
 /// How often a session's server asks the daemon its version.
@@ -104,6 +106,7 @@ pub fn run(
         cancelled: Mutex::new(HashSet::new()),
         started: Mutex::new(false),
         updated: Mutex::new((None, None)),
+        app: Mutex::new(None),
     });
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -145,6 +148,7 @@ impl Server {
                     .find(|v| **v == asked)
                     .unwrap_or(&PROTOCOLS[0]);
                 let app = params["clientInfo"]["name"].as_str().map(str::to_string);
+                *server.app.lock().unwrap() = app.clone();
                 server.reply(
                     &id,
                     json!({
@@ -162,7 +166,9 @@ impl Server {
                 }
             }
             (Some("ping"), Some(id)) => server.reply(&id, json!({})),
-            (Some("tools/list"), Some(id)) => server.reply(&id, json!({"tools": tools()})),
+            (Some("tools/list"), Some(id)) => {
+                server.reply(&id, json!({"tools": server.tools()}));
+            }
             (Some("tools/call"), Some(id)) => {
                 let server = server.clone();
                 thread::spawn(move || {
@@ -173,18 +179,7 @@ impl Server {
                     if server.cancelled.lock().unwrap().remove(&key) {
                         return;
                     }
-                    let (text, is_error) = match result {
-                        Ok(text) => (text, false),
-                        Err(e) => (format!("{e:#}"), true),
-                    };
-                    let text = match server.notice() {
-                        Some(notice) => format!("{text}\n\n{notice}"),
-                        None => text,
-                    };
-                    server.reply(
-                        &id,
-                        json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
-                    );
+                    server.reply(&id, server.tool_reply(result));
                 });
             }
             (Some("notifications/cancelled"), None) => {
@@ -220,6 +215,43 @@ impl Server {
         updated.1.clone()
     }
 
+    /// A `tools/call` result for this client, with the update notice if
+    /// there is one, and structured content only where it's wanted.
+    fn tool_reply(&self, result: Result<(String, Option<Value>)>) -> Value {
+        let (text, structured, is_error) = match result {
+            Ok((text, structured)) => (text, structured, false),
+            Err(e) => (format!("{e:#}"), None, true),
+        };
+        let text = match self.notice() {
+            Some(notice) => format!("{text}\n\n{notice}"),
+            None => text,
+        };
+        let structured = structured.filter(|_| self.structured());
+        tool_result(text, structured, is_error)
+    }
+
+    /// Whether tool results carry structured content, with the output
+    /// schemas that say so: for a runtime that acts on messages itself,
+    /// such as Telchar's. Claude Code's results stay text only.
+    fn structured(&self) -> bool {
+        self.app.lock().unwrap().as_deref() != Some("claude-code")
+    }
+
+    /// The tools, as this client gets them.
+    fn tools(&self) -> Value {
+        let mut list = tools();
+        if !self.structured()
+            && let Some(tools) = list.as_array_mut()
+        {
+            for tool in tools {
+                if let Some(tool) = tool.as_object_mut() {
+                    tool.remove("outputSchema");
+                }
+            }
+        }
+        list
+    }
+
     fn instructions(&self) -> String {
         let me = match &self.machine {
             Some(m) => format!("{}@{m}", self.agent),
@@ -246,10 +278,13 @@ impl Server {
              progress notes on it as you go (msg_send with progress and reply_to): they show \
              under the request without answering it. A response or progress note: use it, \
              and if you asked for your user, tell them what it says, but don't reply to it, \
-             thank or follow up. An ask (kind=\"ask\") is a headless run you started asking \
-             your user: show it to them exactly with your question UI, send their answer \
-             with ask_answer, and never answer it yourself. At session start, call msg_inbox. \
-             {role}"
+             thank or follow up. An ask (kind=\"ask\") is an agent working on your request \
+             asking your user: show it to them exactly with your question UI, send their \
+             answer with ask_answer, and never answer it yourself. If you can't go on with a \
+             request without its sender's user deciding something, ask with ask_send \
+             (reply_to: the request's id); their answer comes back as kind=\"answer\". A \
+             cancel (kind=\"cancel\") means a request's sender cancelled it: stop working on \
+             it and don't answer it. At session start, call msg_inbox. {role}"
         )
     }
 
@@ -318,7 +353,49 @@ impl Server {
         }
     }
 
-    fn call_tool(&self, name: &str, args: &Value, key: &str) -> Result<String> {
+    /// A tool's text, and for `msg_recv` and `msg_wait` the messages as
+    /// structured content too, for a runtime that acts on them without a
+    /// model reading them.
+    fn call_tool(&self, name: &str, args: &Value, key: &str) -> Result<(String, Option<Value>)> {
+        match name {
+            "msg_recv" | "msg_wait" => {
+                self.ready()?;
+                let got = self.receive(name, args, key)?;
+                let structured = structured(&got);
+                let text = match got.paused {
+                    Some(why) => why,
+                    None if got.messages.is_empty() => match name {
+                        "msg_recv" => "No new messages.".into(),
+                        _ => format!("No messages arrived in {} seconds.", wait_secs(args)),
+                    },
+                    None => format::messages_for_agent(&got.messages, Tools::Mcp),
+                };
+                Ok((text, Some(structured)))
+            }
+            _ => self.call_text(name, args).map(|text| (text, None)),
+        }
+    }
+
+    /// What `msg_recv` or `msg_wait` takes.
+    fn receive(&self, name: &str, args: &Value, key: &str) -> Result<local::Messages> {
+        let mut c = Client::connect(&self.socket)?;
+        if name == "msg_recv" {
+            let max = args["max"]
+                .as_u64()
+                .unwrap_or(10)
+                .clamp(1, MAX_BATCH as u64);
+            return local::recv(&mut c, &self.recv(max as usize, 0));
+        }
+        self.waiting
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), c.socket()?);
+        let got = local::recv(&mut c, &self.recv(10, wait_secs(args)));
+        self.waiting.lock().unwrap().remove(key);
+        got
+    }
+
+    fn call_text(&self, name: &str, args: &Value) -> Result<String> {
         let str_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let need = |k: &str| str_arg(k).ok_or_else(|| anyhow!("{name} needs `{k}`"));
         if name != "peer_list" {
@@ -383,44 +460,10 @@ impl Server {
                     },
                 )?;
                 Ok(format!(
-                    "{} The bridge answers this, and run {run_id}'s own reply comes with status \
-                     cancelled.",
+                    "{} A bridge answers this, and run {run_id}'s own reply comes with status \
+                     cancelled. A session is told to stop, and doesn't answer {run_id}.",
                     format::sent(&sent)
                 ))
-            }
-            "msg_recv" => {
-                let max = args["max"]
-                    .as_u64()
-                    .unwrap_or(10)
-                    .clamp(1, MAX_BATCH as u64);
-                let mut c = Client::connect(socket)?;
-                let got = local::recv(&mut c, &self.recv(max as usize, 0))?;
-                Ok(match got.paused {
-                    Some(why) => why,
-                    None if got.messages.is_empty() => "No new messages.".into(),
-                    None => format::messages_for_agent(&got.messages, Tools::Mcp),
-                })
-            }
-            "msg_wait" => {
-                let secs = args["timeout"]
-                    .as_u64()
-                    .unwrap_or(300)
-                    .clamp(1, MAX_WAIT_SECS);
-                let mut c = Client::connect(socket)?;
-                self.waiting
-                    .lock()
-                    .unwrap()
-                    .insert(key.to_string(), c.socket()?);
-                let got = local::recv(&mut c, &self.recv(10, secs));
-                self.waiting.lock().unwrap().remove(key);
-                let got = got?;
-                Ok(match got.paused {
-                    Some(why) => why,
-                    None if got.messages.is_empty() => {
-                        format!("No messages arrived in {secs} seconds.")
-                    }
-                    None => format::messages_for_agent(&got.messages, Tools::Mcp),
-                })
             }
             "pipe_send" => {
                 let sent: Sent = local::call(
@@ -571,6 +614,35 @@ impl Server {
                     },
                 )
             }
+            "ask_send" => {
+                let reply_to = need("reply_to")?;
+                let ask: RunAsk = serde_json::from_value(args["ask"].clone())
+                    .map_err(|e| anyhow!("`ask` isn't an ask: {e}"))?;
+                ask.check()
+                    .map_err(|why| anyhow!("that ask can't be shown: {why}"))?;
+                let sent: Sent = local::call(
+                    socket,
+                    &Request::Call {
+                        agent: self.agent.clone(),
+                        to: String::new(),
+                        body: format::ask(&self.agent, &reply_to, &ask),
+                        reply_to: Some(reply_to),
+                        expects_reply: Some(true),
+                        ext: Some(Box::new(Extras {
+                            ask: Some(Box::new(ask)),
+                            ..Extras::default()
+                        })),
+                        wait_secs: None,
+                    },
+                )?;
+                Ok(format!(
+                    "{} Ask id: {}. The answer comes back as a message of kind \"answer\" with \
+                     reply_to {}; until it expires, keep on with the request if you can.",
+                    format::sent(&sent),
+                    sent.id,
+                    sent.id
+                ))
+            }
             "ask_answer" => {
                 let reply_to = need("reply_to")?;
                 let answer = answer_of(args)?;
@@ -590,7 +662,7 @@ impl Server {
                     },
                 )?;
                 Ok(format!(
-                    "{} The run goes on with your user's answer.",
+                    "{} The agent that asked goes on with your user's answer.",
                     format::sent(&sent)
                 ))
             }
@@ -687,6 +759,73 @@ impl Server {
             wait_secs,
         }
     }
+}
+
+/// How long `msg_wait` waits, in seconds.
+fn wait_secs(args: &Value) -> u64 {
+    args["timeout"]
+        .as_u64()
+        .unwrap_or(300)
+        .clamp(1, MAX_WAIT_SECS)
+}
+
+/// A `tools/call` result: the text, and structured content beside it when
+/// the tool has some.
+fn tool_result(text: String, structured: Option<Value>, is_error: bool) -> Value {
+    let mut result = json!({"content": [{"type": "text", "text": text}], "isError": is_error});
+    if let Some(structured) = structured {
+        result["structuredContent"] = structured;
+    }
+    result
+}
+
+/// Messages taken, as structured content: each as it travels on the
+/// socket, with attachments' local paths, plus its `kind` and the sending
+/// machine's `owner`; and why none were handed over, if the agent is
+/// paused.
+fn structured(got: &local::Messages) -> Value {
+    let messages: Vec<Value> = got
+        .messages
+        .iter()
+        .map(|item| {
+            let mut m = serde_json::to_value(&item.msg).unwrap_or_default();
+            m["kind"] = item.msg.kind().into();
+            m["owner"] = item.owner.clone().map_or(Value::Null, Value::String);
+            m
+        })
+        .collect();
+    json!({"messages": messages, "paused": got.paused})
+}
+
+/// The `outputSchema` of `msg_recv` and `msg_wait`.
+fn messages_schema() -> Value {
+    let text = json!({"type": "string"});
+    json!({
+        "type": "object",
+        "properties": {
+            "messages": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "description": "A message as it travels between buses, plus kind and owner. Fields that are empty are left out, apart from owner.",
+                    "properties": {
+                        "id": text, "from": text, "to": text, "body": text,
+                        "reply_to": text,
+                        "expects_reply": {"type": "boolean"},
+                        "created_at": {"type": "integer", "description": "Unix milliseconds"},
+                        "kind": {"type": "string", "enum": ["request", "response", "progress", "notice", "ask", "answer", "cancel"]},
+                        "owner": {"type": ["string", "null"], "description": "Who owns the sending machine"},
+                        "attended": {"type": "boolean"},
+                        "pipe": {"type": "object", "description": "A /pipe step: stage, task and the rest"},
+                        "ext": {"type": "object", "description": "What travels beside the text: options, attachments (each with its local path), result, cancel, progress, ask and answer"}
+                    },
+                    "required": ["id", "from", "to", "body", "expects_reply", "created_at", "kind", "owner"]
+                }
+            },
+            "paused": {"type": ["string", "null"], "description": "Why nothing was handed over: the handoff limit paused this agent"}
+        },
+        "required": ["messages", "paused"]
+    })
 }
 
 /// What a client app without hooks, such as Telchar, says about its session
@@ -857,6 +996,7 @@ fn answer_of(args: &Value) -> Result<RunAnswer> {
 fn answer_text(answer: &RunAnswer) -> String {
     match (&answer.reply, &answer.answers) {
         (Some(r), _) if r == "once" => "Allowed once.".into(),
+        (Some(r), _) if r == "session" => "Allowed for the rest of the session.".into(),
         (Some(r), _) if r == "reject" => "Rejected.".into(),
         (Some(r), _) => format!("Replied {r}."),
         (None, Some(lists)) => lists
@@ -909,6 +1049,46 @@ fn tools() -> Value {
     let acts = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
     let reads = json!({"readOnlyHint": true, "openWorldHint": false});
     let id = json!({"type": "string", "description": "A message id"});
+    let ask_schema = json!({
+        "type": "object",
+        "description": "Exactly one of permission or questions",
+        "properties": {
+            "expires_at": {"type": "integer", "description": "When the ask lapses, in Unix milliseconds"},
+            "permission": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "What kind of thing it is, such as bash or external_directory"},
+                    "access": {"type": "string", "enum": ["read", "write"]},
+                    "resource": {"type": "string", "description": "The file, folder or URL, verbatim"},
+                    "command": {"type": "string", "description": "The command, verbatim"},
+                    "offer": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["once", "session", "reject"]}, "description": "The replies offered: once allows it this one time, session for the rest of your session, reject refuses it"}
+                },
+                "required": ["action", "offer"]
+            },
+            "questions": {
+                "type": "array", "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "header": {"type": "string", "maxLength": 12},
+                        "options": {
+                            "type": "array", "minItems": 2, "maxItems": 4,
+                            "description": "Leave out for an answer in the user's own words only",
+                            "items": {
+                                "type": "object",
+                                "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
+                                "required": ["label"]
+                            }
+                        },
+                        "multiSelect": {"type": "boolean"}
+                    },
+                    "required": ["question", "header"]
+                }
+            }
+        },
+        "required": ["expires_at"]
+    });
     json!([
         {
             "name": "msg_send",
@@ -943,7 +1123,7 @@ fn tools() -> Value {
         },
         {
             "name": "msg_cancel",
-            "description": "Cancel a run of yours on a bridge agent, by its run ID, which is the id msg_send gave your request. It kills the whole process tree, and the run's reply comes with status cancelled. You can't cancel another sender's run.",
+            "description": "Cancel a request of yours, by the id msg_send gave it. On a bridge agent, it kills the run's whole process tree, and the run's reply comes with status cancelled. On an agent served by a session, the session gets a cancel notice (kind=\"cancel\") and stops; no answer comes, and its bus refuses one. You can't cancel another sender's request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -960,6 +1140,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {"max": {"type": "integer", "description": "The most to take (default 10)"}}
             },
+            "outputSchema": messages_schema(),
             "annotations": acts
         },
         {
@@ -969,6 +1150,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {"timeout": {"type": "integer", "description": "Seconds to wait, at most 600 (default 300)"}}
             },
+            "outputSchema": messages_schema(),
             "annotations": acts
         },
         {
@@ -1095,13 +1277,26 @@ fn tools() -> Value {
             "annotations": acts
         },
         {
+            "name": "ask_send",
+            "description": "Ask the user behind a request you're working on: a permission, or questions. reply_to is the id of an open request sent to you. The ask goes to the request's sender, whose session shows it to its user; their answer comes back as a message of kind \"answer\" with reply_to the ask's id, carrying exactly one of reply, answers or dismissed. Returns the ask's id. The request stays open meanwhile, and you may send more asks on it. After expires_at, an answer is dropped. If the request is cancelled, the ask is refused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reply_to": {"type": "string", "description": "The id of the request you're working on"},
+                    "ask": ask_schema
+                },
+                "required": ["reply_to", "ask"]
+            },
+            "annotations": acts
+        },
+        {
             "name": "ask_answer",
-            "description": "Send your user's answer to an ask (kind=\"ask\"): a headless run you started asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as two options, Allow once (reply \"once\") or Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
+            "description": "Send your user's answer to an ask (kind=\"ask\"): an agent working on your request (a headless run or a session) asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as one option per reply it offers, Allow once (reply \"once\"), Allow for the rest of that session (reply \"session\") and Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "reply_to": {"type": "string", "description": "The id of the ask"},
-                    "reply": {"type": "string", "enum": ["once", "reject"], "description": "For a permission: once for Allow once, reject for Reject"},
+                    "reply": {"type": "string", "enum": ["once", "session", "reject"], "description": "For a permission, one of the replies it offers: once for Allow once, session for Allow for the rest of that session, reject for Reject"},
                     "answers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "For questions: one list per question, in order, each with the labels your user chose, or their own words as a one-item list"},
                     "dismissed": {"type": "boolean", "description": "True if your user dismissed it without answering"}
                 },
@@ -1220,6 +1415,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ask_send_takes_an_ask_in_the_shape_its_schema_gives() {
+        let tools = tools();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ask_send")
+            .unwrap();
+        let schema = &tool["inputSchema"]["properties"]["ask"]["properties"];
+        assert_eq!(
+            schema["permission"]["properties"]["offer"]["items"]["enum"],
+            json!(["once", "session", "reject"])
+        );
+        let ask: RunAsk = serde_json::from_value(json!({
+            "expires_at": 1_800_000_000_000_i64,
+            "questions": [{"question": "Which branch?", "header": "Branch",
+                           "options": [{"label": "main"}, {"label": "dev", "description": "d"}],
+                           "multiSelect": false}]
+        }))
+        .unwrap();
+        assert!(ask.check().is_ok());
+        let ask: RunAsk = serde_json::from_value(json!({
+            "expires_at": 1, "permission": {"action": "bash", "command": "ls", "offer": ["session"]}
+        }))
+        .unwrap();
+        assert!(ask.check().is_ok());
+        let session = answer_of(&json!({"reply": "session"})).unwrap();
+        assert_eq!(
+            answer_text(&session),
+            "Allowed for the rest of the session."
+        );
+    }
+
     fn test_server(socket: PathBuf, client: Option<&str>, reported: Reported) -> Server {
         Server {
             agent: "work".into(),
@@ -1236,6 +1465,7 @@ mod tests {
             cancelled: Mutex::new(HashSet::new()),
             started: Mutex::new(false),
             updated: Mutex::new((None, None)),
+            app: Mutex::new(None),
         }
     }
 
@@ -1331,7 +1561,8 @@ mod tests {
         // The runtime reports a switch.
         let said = server
             .call_tool("model_set", &json!({"model": "kimi-k3"}), "k")
-            .unwrap();
+            .unwrap()
+            .0;
         assert!(said.contains("kimi-k3"), "{said}");
         assert_eq!(mine().unwrap().model.as_deref(), Some("kimi-k3"));
         assert_eq!(server.model.lock().unwrap().as_deref(), Some("kimi-k3"));
@@ -1361,5 +1592,202 @@ mod tests {
         assert!(hub.contains("You are a hub") && hub.contains("/pipe"));
         assert!(hub.len() < 4096 && worker.len() < 4096);
         assert!(hub.contains("ask_answer") && hub.contains("never answer it yourself"));
+        assert!(hub.contains("ask_send") && hub.contains("kind=\"cancel\""));
+    }
+
+    /// A daemon on a socket of its own, with agents `api` and `sim`.
+    fn daemon() -> (Arc<crate::bus::Bus>, PathBuf) {
+        let (bus, socket) = served_bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        (bus, socket)
+    }
+
+    /// A session's server for `agent` that holds its name, in `app`.
+    fn session(agent: &str, socket: &Path, app: &str) -> Server {
+        let mut server = test_server(socket.to_path_buf(), None, Reported::default());
+        server.agent = agent.into();
+        server.session = format!("s-{agent}");
+        server.machine = Some("here".into());
+        server.hold = Mutex::new(Hold::Held);
+        server.app = Mutex::new(Some(app.into()));
+        server
+    }
+
+    /// Each structured message, which reads back as the message it was,
+    /// with its kind beside it.
+    fn round_trip(structured: &Value, bus: &crate::bus::Bus) -> Vec<String> {
+        let list = structured["messages"].as_array().unwrap();
+        list.iter()
+            .map(|m| {
+                let msg: crate::proto::Message = serde_json::from_value(m.clone()).unwrap();
+                let stored = bus.db().incoming(&msg.id).unwrap().unwrap();
+                assert_eq!(msg, stored.msg);
+                assert_eq!(m["kind"], msg.kind());
+                assert_eq!(m["owner"], "o");
+                m["kind"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_asks_gets_its_answer_and_is_cancelled_through_its_tools() {
+        let (bus, socket) = daemon();
+        let api = session("api", &socket, "telchar");
+        let sim = session("sim", &socket, "claude-code");
+        // sim's session sends api's session a request.
+        let request = bus
+            .send("sim", "api@here", "fix the build".into(), None, None, None)
+            .unwrap()
+            .id;
+        let (text, structured) = api.call_tool("msg_recv", &json!({}), "1").unwrap();
+        let structured = structured.unwrap();
+        assert!(text.contains("kind=\"request\""), "{text}");
+        assert_eq!(round_trip(&structured, &bus), ["request"]);
+        assert_eq!(structured["paused"], Value::Null);
+        assert_eq!(structured["messages"][0]["id"], request.as_str());
+
+        // api asks sim's user, on the request.
+        let ask = json!({"expires_at": util::now_ms() + 60_000, "permission": {
+            "action": "bash", "command": "cargo test", "offer": ["once", "session", "reject"]}});
+        let (text, none) = api
+            .call_tool("ask_send", &json!({"reply_to": request, "ask": ask}), "2")
+            .unwrap();
+        assert!(none.is_none());
+        let (text2, structured) = sim.call_tool("msg_recv", &json!({}), "3").unwrap();
+        let structured = structured.unwrap();
+        assert_eq!(round_trip(&structured, &bus), ["ask"]);
+        let ask_id = structured["messages"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains(&format!("Ask id: {ask_id}")), "{text}");
+        assert!(
+            text2.contains("Allow for the rest of the session"),
+            "{text2}"
+        );
+        assert_eq!(
+            structured["messages"][0]["ext"]["ask"]["permission"]["offer"],
+            json!(["once", "session", "reject"])
+        );
+        // Asking about someone else's request is refused.
+        let err = sim
+            .call_tool("ask_send", &json!({"reply_to": request, "ask": ask}), "4")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no request"), "{err:#}");
+
+        // sim's user allows it for the session, and then sim cancels.
+        let (text, _) = sim
+            .call_tool(
+                "ask_answer",
+                &json!({"reply_to": ask_id, "reply": "session"}),
+                "5",
+            )
+            .unwrap();
+        assert!(text.contains("goes on with your user's answer"), "{text}");
+        let (text, _) = sim
+            .call_tool("msg_cancel", &json!({"run_id": request}), "6")
+            .unwrap();
+        assert!(text.contains("A session is told to stop"), "{text}");
+
+        // Both reach api, the answer on its ask and the cancel on the
+        // request.
+        let (text, structured) = api
+            .call_tool("msg_wait", &json!({"timeout": 1}), "7")
+            .unwrap();
+        let structured = structured.unwrap();
+        assert_eq!(round_trip(&structured, &bus), ["answer", "cancel"]);
+        let (answer, cancel) = (&structured["messages"][0], &structured["messages"][1]);
+        assert_eq!(answer["reply_to"], ask_id.as_str());
+        assert_eq!(answer["ext"]["answer"], json!({"reply": "session"}));
+        assert_eq!(cancel["reply_to"], request.as_str());
+        assert_eq!(cancel["ext"]["cancel"], request.as_str());
+        assert_eq!(cancel["expects_reply"], false);
+        assert!(text.contains("A cancel (kind=\"cancel\")"), "{text}");
+
+        // Now api can't answer the request, or ask about it.
+        let err = api
+            .call_tool(
+                "msg_send",
+                &json!({"to": "", "body": "done", "reply_to": request}),
+                "8",
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("the request was cancelled by its sender"));
+        let err = api
+            .call_tool("ask_send", &json!({"reply_to": request, "ask": ask}), "9")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled by its sender"));
+
+        // Nothing waiting is an empty list, with the text as before.
+        let (text, structured) = api.call_tool("msg_recv", &json!({}), "10").unwrap();
+        assert_eq!(text, "No new messages.");
+        assert_eq!(structured.unwrap(), json!({"messages": [], "paused": null}));
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_client_other_than_claude_code_gets_structured_content() {
+        let (bus, socket) = daemon();
+        let telchar = session("api", &socket, "telchar");
+        let claude = session("sim", &socket, "claude-code");
+        let has_schema = |server: &Server| {
+            server
+                .tools()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "msg_recv" && t.get("outputSchema").is_some())
+        };
+        assert!(has_schema(&telchar));
+        assert!(!has_schema(&claude));
+        let none = tools();
+        let stripped = claude.tools();
+        assert_eq!(
+            none.as_array().unwrap().len(),
+            stripped.as_array().unwrap().len()
+        );
+
+        bus.send("sim", "api@here", "for telchar".into(), None, None, None)
+            .unwrap();
+        bus.send("api", "sim@here", "for claude".into(), None, None, None)
+            .unwrap();
+        let reply = telchar.tool_reply(telchar.call_tool("msg_recv", &json!({}), "1"));
+        assert_eq!(reply["isError"], false);
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("for telchar")
+        );
+        assert_eq!(
+            reply["structuredContent"]["messages"][0]["body"],
+            "for telchar"
+        );
+
+        let reply = claude.tool_reply(claude.call_tool("msg_recv", &json!({}), "2"));
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("for claude"), "{text}");
+        // Exactly the result it got before: text, and whether it's an error.
+        let keys: Vec<&String> = reply.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["content", "isError"]);
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn a_result_carries_text_and_structured_content_both() {
+        let structured = json!({"messages": [], "paused": null});
+        let result = tool_result("No new messages.".into(), Some(structured.clone()), false);
+        assert_eq!(result["content"][0]["text"], "No new messages.");
+        assert_eq!(result["structuredContent"], structured);
+        let plain = tool_result("Marked handled.".into(), None, false);
+        assert!(plain.get("structuredContent").is_none());
+        for name in ["msg_recv", "msg_wait"] {
+            let tools = tools();
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
+            assert_eq!(
+                tool.unwrap()["outputSchema"]["required"],
+                json!(["messages", "paused"])
+            );
+        }
     }
 }

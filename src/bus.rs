@@ -29,6 +29,9 @@ use crate::usage;
 use crate::util::{Address, is_id, new_id, now_ms, valid_name};
 
 const DAY_MS: i64 = 86_400_000;
+/// Why a request's recipient can't answer it, or ask about it.
+pub const CANCELLED: &str =
+    "the request was cancelled by its sender, so don't answer it or ask about it";
 /// How long a `/pipe` task can stay open, waiting for its result.
 const TASK_DAYS: i64 = 7;
 /// How long a subagent the hook let start may take to show up in its
@@ -826,9 +829,13 @@ impl Bus {
             .into_iter()
             .filter(|m| !live.in_flight.contains(&m.msg.id))
             .filter(|m| {
-                // An answer goes to the call waiting on it. A progress note
-                // or an ask isn't one, so it comes here.
-                let answers = m.msg.reply_to.as_ref().filter(|_| !m.msg.is_update());
+                // An answer goes to the call waiting on it. A progress note,
+                // an ask or a cancel isn't one, so it comes here.
+                let answers = m
+                    .msg
+                    .reply_to
+                    .as_ref()
+                    .filter(|_| !m.msg.is_update() && m.msg.cancel().is_none());
                 !answers.is_some_and(|r| live.awaited.contains(r))
             })
     }
@@ -1309,13 +1316,29 @@ impl Bus {
     }
 
     /// An ask goes only on an open request `from` was sent, as a progress
-    /// note does, and asks for an answer.
-    fn check_ask(&self, from: &str, reply_to: Option<&str>, piped: bool) -> Result<()> {
+    /// note does, and asks for an answer. It has to be one its sender's
+    /// session can show, and not expired yet.
+    fn check_ask(
+        &self,
+        from: &str,
+        reply_to: Option<&str>,
+        piped: bool,
+        ask: &crate::proto::RunAsk,
+    ) -> Result<()> {
         let Some(r) = reply_to else {
-            bail!("an ask needs reply_to: the id of the request whose run asks");
+            bail!("an ask needs reply_to: the id of the request it's about");
         };
         if piped {
             bail!("a /pipe step can't be an ask");
+        }
+        ask.check()
+            .map_err(|why| anyhow::anyhow!("that ask can't be shown: {why}"))?;
+        if ask.expires_at <= now_ms() {
+            bail!(
+                "the ask expires at {}, which has passed: expires_at is a time to come, in Unix \
+                 milliseconds",
+                crate::util::rfc3339(ask.expires_at)
+            );
         }
         match self.db().incoming(r)? {
             Some(m) if name_part(&m.msg.to) == from && m.msg.expects_reply => {
@@ -1390,13 +1413,22 @@ impl Bus {
         {
             bail!("{r:?} isn't a message ID");
         }
+        // A request its sender cancelled takes nothing more from its
+        // recipient: no answer, progress note or ask.
+        if let Some(r) = &reply_to
+            && let Some(m) = self.db().incoming(r)?
+            && name_part(&m.msg.to) == from
+            && m.cancelled_at.is_some()
+        {
+            bail!("{r}: {CANCELLED}");
+        }
         let progress = ext.as_ref().is_some_and(|e| e.progress);
         if progress {
             self.check_progress(from, reply_to.as_deref(), expects_reply, pipe.is_some())?;
         }
         let asking = ext.as_ref().is_some_and(|e| e.ask.is_some());
-        if asking {
-            self.check_ask(from, reply_to.as_deref(), pipe.is_some())?;
+        if let Some(ask) = ext.as_ref().and_then(|e| e.ask.as_deref()) {
+            self.check_ask(from, reply_to.as_deref(), pipe.is_some(), ask)?;
         }
         if let Some(answer) = ext.as_ref().and_then(|e| e.answer.as_ref()) {
             self.check_answer(from, reply_to.as_deref(), answer)?;
@@ -1456,8 +1488,12 @@ impl Bus {
         }
         let (state, warning) = dispatched?;
         // A reply acknowledges the message it answers. A progress note or
-        // an ask leaves it open.
-        if let Some(r) = msg.reply_to.as_ref().filter(|_| !msg.is_update()) {
+        // an ask leaves it open, and a cancel is about its sender's own.
+        if let Some(r) = msg
+            .reply_to
+            .as_ref()
+            .filter(|_| !msg.is_update() && msg.cancel().is_none())
+        {
             let acked = self.db().ack(from, r, now)?;
             if let Acked::Now { sender } = acked {
                 self.receipt(&sender, r, SendState::Acknowledged)?;
@@ -1511,7 +1547,16 @@ impl Bus {
         now: i64,
     ) -> Result<(SendState, Option<String>)> {
         if to.machine == me.machine {
-            let stored = self.db().store_incoming(msg, &me.owner, now)?;
+            let mut arriving = msg.clone();
+            let cancels = self
+                .cancel_arriving(&mut arriving)
+                .map_err(|why| anyhow::anyhow!("{why}"))?;
+            let stored = self.db().store_incoming(&arriving, &me.owner, now)?;
+            if stored == Stored::New
+                && let Some(r) = &cancels
+            {
+                self.cancelled(r, now)?;
+            }
             if stored == Stored::UnknownAgent {
                 bail!(
                     "there's no agent {} on {}. peer_list shows the agents you can reach.",
@@ -1645,13 +1690,25 @@ impl Bus {
             .with_context(|| format!("{agent} sent no message {id}"))
     }
 
+    /// Cancels request `run` that `agent` sent. A bridge kills its run and
+    /// answers the cancel; an agent served by a session gets the cancel as
+    /// a notice, and its bus refuses an answer or ask on the request from
+    /// then on. Asks on it still open with `agent` are closed.
     pub fn cancel_run(&self, agent: &str, run: &str) -> Result<Sent> {
         let sent = self
             .db()
             .outgoing(run)?
             .filter(|o| name_part(&o.msg.from) == agent)
             .with_context(|| format!("{agent} has no run {run}"))?;
+        let asks: Vec<String> = self
+            .db()
+            .open_incoming(agent)?
+            .into_iter()
+            .filter(|m| m.msg.reply_to.as_deref() == Some(run) && m.msg.ask().is_some())
+            .map(|m| m.msg.id)
+            .collect();
         let draft = Draft {
+            reply_to: Some(run.to_string()),
             expects_reply: Some(true),
             ext: Some(Box::new(Extras {
                 cancel: Some(run.to_string()),
@@ -1659,7 +1716,109 @@ impl Bus {
             })),
             ..Draft::default()
         };
-        self.send_draft(agent, &sent.msg.to, format!("Cancel run {run}."), draft)
+        let cancel = self.send_draft(
+            agent,
+            &sent.msg.to,
+            format!("Cancel request {run}: stop working on it, and don't answer it."),
+            draft,
+        )?;
+        for ask in asks {
+            self.ack(agent, &ask)?;
+        }
+        Ok(cancel)
+    }
+
+    /// Whether a bridge serves `agent`, which answers a cancel itself: its
+    /// config names it, the request went to a bridge's session, or a
+    /// bridge held the name last.
+    fn bridged(&self, agent: &str, request: Option<&Incoming>) -> bool {
+        self.cfg.bridges.contains_key(agent)
+            || request
+                .and_then(|r| r.session.as_deref())
+                .is_some_and(|s| s.starts_with(crate::local::BRIDGE_SESSION))
+            || self.db().agents().is_ok_and(|list| {
+                list.iter().any(|a| {
+                    a.name == agent
+                        && a.app.as_deref() == Some(crate::bridge::bridge_app().as_str())
+                })
+            })
+    }
+
+    /// Readies a cancel arriving for an agent here. A bridge takes it as it
+    /// is. For an agent served by a session, it has to name an open request
+    /// its sender sent the agent, and it reaches the session as a notice
+    /// on that request: returns the request, for [`Bus::cancelled`] to
+    /// mark once the cancel is stored. Err says why it's refused.
+    fn cancel_arriving(&self, msg: &mut Message) -> Result<Option<String>, String> {
+        let Some(r) = msg.cancel().map(str::to_string) else {
+            return Ok(None);
+        };
+        let agent = name_part(&msg.to).to_string();
+        let found = self.db().incoming(&r).map_err(|e| format!("{e:#}"))?;
+        let request = found.filter(|m| {
+            name_part(&m.msg.to) == agent && m.msg.from == msg.from && m.msg.expects_reply
+        });
+        if self.bridged(&agent, request.as_ref()) {
+            return Ok(None);
+        }
+        let Some(request) = request else {
+            return Err(format!("{} has no request {r} from {}", msg.to, msg.from));
+        };
+        if request.cancelled_at.is_some() {
+            return Err(format!("request {r} is already cancelled"));
+        }
+        if request.acked_at.is_some() {
+            return Err(format!(
+                "request {r} is already answered or handled, so there's nothing to cancel"
+            ));
+        }
+        msg.expects_reply = false;
+        msg.reply_to = Some(r.clone());
+        Ok(Some(r))
+    }
+
+    /// Marks request `r` cancelled, which handles it: its sender hears so.
+    fn cancelled(&self, r: &str, now: i64) -> Result<()> {
+        let sender = self.db().incoming(r)?.map(|m| m.msg.from);
+        self.db().cancel_incoming(r, now)?;
+        if let Some(sender) = sender {
+            self.receipt(&sender, r, SendState::Acknowledged)?;
+            self.event(format!("{sender}: cancelled {r}"));
+        }
+        Ok(())
+    }
+
+    /// Checks an answer arriving from another machine against the ask it
+    /// answers, which this machine sent: from the agent asked, in time,
+    /// and fitting it. A bus checks its own agents' answers as they send.
+    fn answer_arriving(&self, msg: &Message, now: i64) -> Result<(), String> {
+        let Some(answer) = msg.answer() else {
+            return Ok(());
+        };
+        let Some(r) = msg.reply_to.as_deref() else {
+            return Err("an answer needs reply_to: the id of the ask".into());
+        };
+        let sent = self.db().outgoing(r).map_err(|e| format!("{e:#}"))?;
+        let Some((sent, ask)) = sent
+            .as_ref()
+            .filter(|o| name_part(&o.msg.from) == name_part(&msg.to))
+            .and_then(|o| o.msg.ask().map(|a| (o, a)))
+        else {
+            return Err(format!("{} sent no ask {r}", msg.to));
+        };
+        if sent.msg.to != msg.from {
+            return Err(format!("only {} can answer ask {r}", sent.msg.to));
+        }
+        if now > ask.expires_at + CLOCK_SLACK_MS {
+            return Err(format!(
+                "ask {r} expired at {}, so it went on without an answer: tell your user it \
+                 expired",
+                crate::util::rfc3339(ask.expires_at)
+            ));
+        }
+        answer
+            .check(ask)
+            .map_err(|why| format!("that doesn't answer ask {r}: {why}"))
     }
 
     /// Checks a `/pipe` step, and fills in what its bus sets rather than its
@@ -2123,7 +2282,23 @@ impl Bus {
                     a.path = None;
                 }
             }
+            let cancels = match self
+                .answer_arriving(&msg, now)
+                .and_then(|()| self.cancel_arriving(&mut msg))
+            {
+                Ok(cancels) => cancels,
+                Err(why) => {
+                    result.error = Some(why);
+                    results.push(result);
+                    continue;
+                }
+            };
             let stored = self.db().store_incoming(&msg, &who.owner, now)?;
+            if stored == Stored::New
+                && let Some(r) = &cancels
+            {
+                self.cancelled(r, now)?;
+            }
             match stored {
                 Stored::UnknownAgent => {
                     result.status = StoreStatus::UnknownAgent;
@@ -3767,5 +3942,244 @@ pub(crate) mod tests {
             .unwrap();
         let sim = bus.take("sim", "s2", 10, true).unwrap();
         assert!(sim.is_empty(), "{:?}", ids(&sim));
+    }
+
+    /// A permission ask expiring `ms` from now, offering `offer`.
+    pub fn permission_ask(offer: &[&str], ms: i64) -> crate::proto::RunAsk {
+        crate::proto::RunAsk {
+            expires_at: now_ms() + ms,
+            permission: Some(crate::proto::AskPermission {
+                action: "bash".into(),
+                access: None,
+                resource: None,
+                command: Some("cargo test".into()),
+                offer: offer.iter().map(|o| o.to_string()).collect(),
+            }),
+            questions: Vec::new(),
+        }
+    }
+
+    /// `from`'s ask on request `on`, as `ask_send` sends it.
+    pub fn send_ask(bus: &Bus, from: &str, on: &str, ask: crate::proto::RunAsk) -> Result<Sent> {
+        let body = format::ask(from, on, &ask);
+        bus.send_draft(
+            from,
+            "",
+            body,
+            Draft {
+                reply_to: Some(on.into()),
+                expects_reply: Some(true),
+                ext: Some(Box::new(Extras {
+                    ask: Some(Box::new(ask)),
+                    ..Extras::default()
+                })),
+                ..Draft::default()
+            },
+        )
+    }
+
+    /// `from`'s reply to ask `ask`, as `ask_answer` sends it.
+    pub fn send_answer(bus: &Bus, from: &str, ask: &str, reply: &str) -> Result<Sent> {
+        bus.send_draft(
+            from,
+            "",
+            format!("Replied {reply}."),
+            Draft {
+                reply_to: Some(ask.into()),
+                expects_reply: Some(false),
+                ext: Some(Box::new(Extras {
+                    answer: Some(crate::proto::RunAnswer {
+                        reply: Some(reply.into()),
+                        ..Default::default()
+                    }),
+                    ..Extras::default()
+                })),
+                ..Draft::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_session_asks_the_user_behind_a_request_and_gets_the_answer_back() {
+        let bus = bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        // api's session sends sim's session a request.
+        let request = bus
+            .send("api", "sim", "fix the build".into(), None, None, None)
+            .unwrap();
+        // Only the agent the request went to can ask about it.
+        let ask = || permission_ask(&["once", "session", "reject"], 60_000);
+        let err = send_ask(&bus, "api", &request.id, ask()).unwrap_err();
+        assert!(format!("{err:#}").contains("no request"), "{err:#}");
+        bus.db().add_agent("mallory", 1).unwrap();
+        let err = send_ask(&bus, "mallory", &request.id, ask()).unwrap_err();
+        assert!(format!("{err:#}").contains("no request"), "{err:#}");
+        // Nor one it can't show, or already expired.
+        let err = send_ask(
+            &bus,
+            "sim",
+            &request.id,
+            permission_ask(&["always"], 60_000),
+        );
+        assert!(format!("{:#}", err.unwrap_err()).contains("can't be shown"));
+        let err = send_ask(&bus, "sim", &request.id, permission_ask(&["once"], -1));
+        assert!(format!("{:#}", err.unwrap_err()).contains("has passed"));
+
+        // Two asks at once, and the request stays open with both out.
+        let first = send_ask(&bus, "sim", &request.id, ask()).unwrap();
+        assert_eq!(first.kind, "ask");
+        assert_eq!(first.to, "api@here");
+        let second = send_ask(&bus, "sim", &request.id, ask()).unwrap();
+        let shown = bus.take("api", "s1", 10, true).unwrap();
+        assert_eq!(ids(&shown), [first.id.as_str(), second.id.as_str()]);
+        assert_eq!(
+            shown[0]
+                .msg
+                .ask()
+                .unwrap()
+                .permission
+                .as_ref()
+                .unwrap()
+                .offer
+                .len(),
+            3
+        );
+        bus.unreserve(&shown);
+
+        // api's user allows it for the session: the answer reaches sim, on
+        // the ask, and wakes it.
+        let answer = send_answer(&bus, "api", &first.id, "session").unwrap();
+        assert_eq!(answer.kind, "answer");
+        assert_eq!(answer.to, "sim@here");
+        let got = bus.take("sim", "s2", 10, true).unwrap();
+        assert_eq!(ids(&got), [request.id.as_str(), answer.id.as_str()]);
+        let back = &got[1];
+        assert!(back.wakes);
+        assert_eq!(back.msg.reply_to.as_deref(), Some(first.id.as_str()));
+        assert_eq!(back.msg.kind(), "answer");
+        assert_eq!(back.msg.answer().unwrap().reply.as_deref(), Some("session"));
+        bus.unreserve(&got);
+        // An ask takes one answer, and one it offers.
+        let err = send_answer(&bus, "api", &first.id, "once").unwrap_err();
+        assert!(format!("{err:#}").contains("already answered"), "{err:#}");
+        let err = send_answer(&bus, "api", &second.id, "always").unwrap_err();
+        assert!(format!("{err:#}").contains("doesn't answer"), "{err:#}");
+
+        // The request is still sim's to answer, with an ask open.
+        let done = bus
+            .send(
+                "sim",
+                "",
+                "fixed".into(),
+                Some(request.id.clone()),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(done.kind, "response");
+        // And no more asks once it's answered.
+        let err = send_ask(&bus, "sim", &request.id, ask()).unwrap_err();
+        assert!(format!("{err:#}").contains("already answered"), "{err:#}");
+    }
+
+    #[test]
+    fn an_answer_after_the_ask_expires_is_dropped() {
+        let bus = bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        let request = bus
+            .send("api", "sim", "fix it".into(), None, None, None)
+            .unwrap();
+        let ask = send_ask(
+            &bus,
+            "sim",
+            &request.id,
+            permission_ask(&["once", "reject"], 50),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let err = send_answer(&bus, "api", &ask.id, "once").unwrap_err();
+        assert!(format!("{err:#}").contains("expired"), "{err:#}");
+        let got = bus.take("sim", "s2", 10, false).unwrap();
+        assert!(
+            got.iter().all(|m| m.msg.answer().is_none()),
+            "{:?}",
+            ids(&got)
+        );
+    }
+
+    #[test]
+    fn a_cancel_tells_the_serving_session_to_stop_and_closes_the_request() {
+        let bus = bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        let request = bus
+            .send("api", "sim", "fix the build".into(), None, None, None)
+            .unwrap();
+        let ask = send_ask(&bus, "sim", &request.id, permission_ask(&["once"], 60_000)).unwrap();
+        // Only the request's own sender can cancel it.
+        bus.db().add_agent("mallory", 1).unwrap();
+        let err = bus.cancel_run("mallory", &request.id).unwrap_err();
+        assert!(format!("{err:#}").contains("no run"), "{err:#}");
+        let forged = Draft {
+            reply_to: Some(request.id.clone()),
+            ext: Some(Box::new(Extras {
+                cancel: Some(request.id.clone()),
+                ..Extras::default()
+            })),
+            ..Draft::default()
+        };
+        let err = bus
+            .send_draft("mallory", "sim@here", "stop".into(), forged)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no request"), "{err:#}");
+
+        let cancel = bus.cancel_run("api", &request.id).unwrap();
+        assert_eq!(cancel.kind, "cancel");
+        // It reaches sim as a notice on the request, and wakes it.
+        let got = bus.take("sim", "s2", 10, true).unwrap();
+        let notice = got.iter().find(|m| m.msg.id == cancel.id).unwrap();
+        assert_eq!(notice.msg.kind(), "cancel");
+        assert_eq!(notice.msg.reply_to.as_deref(), Some(request.id.as_str()));
+        assert_eq!(notice.msg.cancel(), Some(request.id.as_str()));
+        assert!(!notice.msg.expects_reply);
+        bus.deliver("sim", &got, "s2", Handoff::Tool).unwrap();
+        bus.unreserve(&got);
+        // The request is handled, and api's open ask on it closed.
+        let row = bus.db().incoming(&request.id).unwrap().unwrap();
+        assert!(row.cancelled_at.is_some() && row.acked_at.is_some());
+        assert_eq!(
+            bus.own_outgoing("api", &request.id).unwrap().state,
+            SendState::Acknowledged
+        );
+        assert!(
+            bus.db()
+                .incoming(&ask.id)
+                .unwrap()
+                .unwrap()
+                .acked_at
+                .is_some()
+        );
+        // sim can't answer it, send progress on it, or ask about it now.
+        let err = bus
+            .send(
+                "sim",
+                "",
+                "done".into(),
+                Some(request.id.clone()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the request was cancelled by its sender"),
+            "{err:#}"
+        );
+        let err = send_ask(&bus, "sim", &request.id, permission_ask(&["once"], 60_000));
+        assert!(format!("{:#}", err.unwrap_err()).contains("cancelled by its sender"));
+        // A second cancel says it's done already.
+        let err = bus.cancel_run("api", &request.id).unwrap_err();
+        assert!(format!("{err:#}").contains("already cancelled"), "{err:#}");
+        // The notice is handled when sim's turn ends.
+        bus.turn_ended("sim").unwrap();
+        assert!(bus.inbox("sim").unwrap().incoming.is_empty());
     }
 }
