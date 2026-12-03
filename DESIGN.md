@@ -183,18 +183,29 @@ Each decision has a short why, so it survives later simplification.
     - The receiving bus marks each of their messages with the login
       Tailscale reported (`team` on the message), overwriting anything the
       sender put there, and clears the mark on anything else.
-    - While a `--team` session holds a teammate's request it was handed and
-      hasn't answered, Claude Code's `PreToolUse` hook lets it only read
-      in its folder (Read, Grep, Glob, with links resolved) and use the
-      bus's message tools, and the bus takes only its reply to that
-      request: no new request to another agent, and no ask of the
-      teammate. With the daemon down, the hook refuses the call.
+    - In the turns a teammate's request starts, a `--team` session that
+      holds the request (handed, unanswered) may only read in its folder
+      (Read, Grep, Glob, with links resolved) and use the bus's message
+      tools, through Claude Code's `PreToolUse` hook; the bus takes only its
+      reply to that request, and no ask of the teammate. A turn its user
+      typed or answered a question in keeps every tool. With the daemon
+      down, the hook refuses the call.
+    - **Approve to act:** to do what a teammate asks, the session calls
+      `team_approve` with what it would do. Its user gets Allow / Reject on
+      their Macs through the same dialogs as permission alerts. Allow lifts
+      reading-only for that request alone, until it's answered; Reject
+      answers the teammate that the user declined. With no Mac to ask, it
+      stays read-only.
+    - `peers` names the teammate who owns a machine on each of its agents,
+      and marks this machine's sessions open to teammates.
     - Only Claude Code can be held to that, so the launcher refuses `--team`
       for every other app, and the bus ignores the flag from one.
-    - *Why:* the request text is untrusted, so a teammate's reach is
-      limited by what the session can do, not by what it's told. Both
-      sides list each other in `team`; it's per session so nothing is
-      exposed by accident.
+    - *Why:* to "allow agent fleets across users to coordinate development
+      ... without letting one user's agents drive another's without that
+      user's oversight" (Ray, on #68). The request text is untrusted, so a
+      teammate's reach is limited by what the session can do, and acting
+      needs the owner's click. Both sides list each other in `team`; it's
+      per session so nothing is exposed by accident.
 
 ## Components
 
@@ -1263,7 +1274,7 @@ user runs on their repos, which follows the essay.
 - **Who can send:** machines owned by the same Tailscale account by default,
   plus an explicit allowlist. Teammates named in `team` can reach only
   `--team` sessions, with information requests only, and a session serving
-  one can only read and reply (decision 14). Each message records the
+  one can only read and reply unless its owner allows it to act (decision 14). Each message records the
   sender's machine and owner as Tailscale reported them.
 - **What a message can do:** become text in the recipient's conversation,
   nothing more. Agent apps keep their own permission prompts in force.

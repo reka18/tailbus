@@ -167,12 +167,22 @@ tailbus @api claude --team
   attachments, or answers to your dialogs.
 - Their messages arrive marked with their login (`team="…"`), and the session
   is told it's a teammate's.
-- Until the session answers a teammate's request it was handed, tailbus lets
-  it only read files in its own folder (Read, Grep, Glob) and use the bus's
-  message tools: no commands, edits, web or other tools, and no message but
-  its reply. Claude Code's tool hook enforces it, so only Claude Code takes
-  `--team`; tailbus refuses it for other apps. Run `tailbus setup refresh`
-  once after updating, so the plugin has the hook.
+- A `--team` session answers teammates on its own, by reading: in the turns
+  a teammate's request starts, tailbus lets it only read files in its own
+  folder (Read, Grep, Glob) and use the bus's message tools, with no
+  message but its reply. A turn you typed in that session keeps every tool.
+  Claude Code's tool hook enforces it, so only Claude Code takes `--team`;
+  tailbus refuses it for other apps. Run `tailbus setup refresh` once after
+  updating, so the plugin has the hook.
+- When a teammate asks it to act, such as to change files or run commands,
+  the session asks you first with `team_approve`: a dialog on your Macs says
+  who asked, what they asked, and what the session would do, with **Allow**
+  and **Reject**. Allow lets it do that request's work with your usual
+  permissions. Reject tells the teammate you declined. With no Mac to show
+  the dialog, the session stays read-only.
+- `peers` names the teammate who owns each of their sessions, such as
+  `web@laptop (…, team: alice@example.com)`, and marks yours that are open to
+  teammates.
 - Both sides need each other in `team`: your bus decides what a teammate's
   machine may do here, and theirs decides what yours may do there.
 
