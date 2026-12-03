@@ -35,11 +35,17 @@ Each entry says what was decided, why, and what it costs or rules out.
     a turn its user didn't start, through Claude Code's `PreToolUse` hook,
     and the bus takes only its reply to that request. A turn its user typed
     keeps every tool. With the daemon down the hook refuses.
-  - **Approve to act:** the session asks its user with `team_approve`, which
-    puts Allow / Reject on their Macs through the existing ask dialogs.
-    Allow lifts reading-only for that request only; Reject answers the
-    teammate that the user declined. Answers that only inform go out
-    directly, never held for approval.
+  - **Approve to act, one mechanism:** the session asks its owner with
+    `team_approve`. That makes one approval record, kept in the store of the
+    bus on the session's machine. Every surface shows it and the first
+    answer counts, closing the rest: `tailbus approvals` / `approve <id>` /
+    `reject <id>` on any of the owner's machines, the Mac dialog, an ask in
+    each of the owner's live Claude Code sessions (counted only in a turn
+    the user is in), and `notify-send` on Linux. Only the owner's own
+    machines can answer, and an agent's token can't. Allow lifts
+    reading-only for that request only; Reject answers the teammate that
+    the owner declined. Answers that only inform go out directly, never
+    held for approval.
   - **`peers` names teammates:** `team: <login>` on each agent of a
     teammate's machine; this machine's `--team` sessions say they're open to
     teammates.
@@ -51,16 +57,19 @@ Each entry says what was decided, why, and what it costs or rules out.
   same tailnet "with added protections; e.g. information requests only, no
   execution requests." Then, deciding #68: "allow agent fleets across users
   to coordinate development ... without letting one user's agents drive
-  another's without that user's oversight." The request text is untrusted,
+  another's without that user's oversight", and "We need a unified way of
+  doing this across platforms." The request text is untrusted,
   so the protection is in what the session can do while it serves one, and
   acting takes the owner's click.
 - **Cost:** every Claude Code tool call in a `--team` session costs one
   local daemon call. A turn its user typed has every tool even with a
   teammate's request in its context, since the user is there to oversee it.
-  Approvals are kept in memory: a daemon restart forgets them, and the
-  session asks again. A Linux-only owner has no dialog to click, so their
-  sessions can't be approved to act. Teammates need `tailbus setup refresh`
-  for the hook, and both sides must list each other.
+  A Mac dialog that was up when the daemon restarted isn't shown again, but
+  the approval is kept, and the CLI and sessions still answer it. Sessions
+  and notifications on the owner's other machines get an approval only if
+  those machines are online when it's made. Teammates need
+  `tailbus setup refresh` for the hook, and both sides must list each
+  other.
 
 ## 2026-12-03: A program that only shares an app's name doesn't fail `setup all`
 
