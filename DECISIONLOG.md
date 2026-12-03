@@ -14,6 +14,34 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: Telchar starts by name, in a terminal or headless as a service
+
+- **Decision:** `tailbus @name telchar [args]` checks that `telchar
+  --version` is 1.0.0 or later, then replaces itself with `telchar`, with
+  the name and the installed tailbus's path set for it. Telchar adds
+  tailbus's MCP server itself from there. `tailbus telchar` gives it the
+  folder's name, since Telchar joins the bus only when it's named.
+  `tailbus @name telchar --headless [args]` doesn't start it here: it writes
+  and starts a service for that agent, a launchd agent
+  `com.skepticdogsoftware.tailbus.agent.<name>` or a systemd user unit
+  `tailbus-agent-<name>.service`, which runs `telchar --headless [args]`
+  directly, in the folder the command was run from, restarting it if it
+  stops, with its output in `agents/<name>.log` in the state folder.
+  Running it again replaces the service; it's refused while a live session
+  other than that service holds the name. `tailbus @name --stop` stops and
+  removes the service, and is the only flag that can follow a name with no
+  app. No older Telchar and no bridge setup is supported here.
+- **Why:** users start every registered session one way, `tailbus @name
+  <app>`, and never set an environment variable. A headless agent is a
+  long-running session, not one run per message, so it gets a service of
+  its own, like the daemon's, rather than a bridge. The folder it was
+  started from is where a user expects it to work. Stopping is by name,
+  the same name that started it.
+- **Cost:** one service per headless agent to keep track of; a moved or
+  deleted folder breaks its service until it's started again from
+  elsewhere. Telchar before 1.0.0 can't be started by tailbus at all. A
+  first argument of `--stop` after a name can never be an app.
+
 ## 2026-12-02: client apps report their own model and billing
 
 - **Decision:** `tailbus mcp` reads `TAILBUS_BILLING`
@@ -59,8 +87,8 @@ Each entry says what was decided, why, and what it costs or rules out.
   A name must start with `@`. A bare word before an app's name, such as
   `tailbus api claude` or `tailbus status claude`, is refused with the
   marked form. Codex and Gemini are recognized, and refused until tailbus
-  can run them in a terminal of its own; Telchar too, until tailbus can
-  start a session already shared and relayed to.
+  can run them in a terminal of its own. Telchar starts as in the next
+  entry.
 - **Why:** one command to start any agent, in place of an environment
   variable in front of each app, so later apps that need wrapping start
   the same way. The marker is `@` because the shell drops quotes, so
