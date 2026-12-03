@@ -342,7 +342,8 @@ pub(crate) fn request(
     }
 }
 
-/// Cancels one of `agent`'s runs, and says how the bridge took it.
+/// Cancels one of `agent`'s requests, and says how its bridge or session
+/// took it.
 pub fn cancel(paths: &Paths, agent: String, run: &str) -> ExitCode {
     let socket = paths.socket();
     let asked = cancel_run(&socket, &agent, run).and_then(|sent| {
@@ -359,9 +360,18 @@ pub fn cancel(paths: &Paths, agent: String, run: &str) -> ExitCode {
             ExitCode::from(item.msg.result().map_or(0, |r| exit_code(r.status)))
         }
         Ok(Awaited::Undelivered { why }) => say(UNDELIVERED, why),
-        Ok(Awaited::Unanswered | Awaited::TimedOut) => {
-            say(UNDELIVERED, anyhow!("the agent hasn't answered"))
+        // A session takes a cancel without answering it.
+        Ok(Awaited::Unanswered) => {
+            println!("Cancelled request {run}: its agent's session was told to stop.");
+            ExitCode::SUCCESS
         }
+        Ok(Awaited::TimedOut) => say(
+            UNDELIVERED,
+            anyhow!(
+                "the agent hasn't answered. A bridge answers a cancel; a session is told to \
+                 stop when it next takes messages, and doesn't answer"
+            ),
+        ),
         Err(e) if e.is::<local::Refused>() => say(REFUSED, format!("{e:#}")),
         Err(e) => say(UNDELIVERED, format!("{e:#}")),
     }

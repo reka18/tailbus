@@ -21,7 +21,7 @@ use crate::config::{Config, Paths};
 use crate::format::{self, Tools};
 use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Sent, Thread};
 use crate::proto::{
-    Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunOptions, Used,
+    Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunAsk, RunOptions, Used,
 };
 use crate::{usage, util};
 
@@ -238,10 +238,13 @@ impl Server {
              progress notes on it as you go (msg_send with progress and reply_to): they show \
              under the request without answering it. A response or progress note: use it, \
              and if you asked for your user, tell them what it says, but don't reply to it, \
-             thank or follow up. An ask (kind=\"ask\") is a headless run you started asking \
-             your user: show it to them exactly with your question UI, send their answer \
-             with ask_answer, and never answer it yourself. At session start, call msg_inbox. \
-             {role}"
+             thank or follow up. An ask (kind=\"ask\") is an agent working on your request \
+             asking your user: show it to them exactly with your question UI, send their \
+             answer with ask_answer, and never answer it yourself. If you can't go on with a \
+             request without its sender's user deciding something, ask with ask_send \
+             (reply_to: the request's id); their answer comes back as kind=\"answer\". A \
+             cancel (kind=\"cancel\") means a request's sender cancelled it: stop working on \
+             it and don't answer it. At session start, call msg_inbox. {role}"
         )
     }
 
@@ -370,8 +373,8 @@ impl Server {
                     },
                 )?;
                 Ok(format!(
-                    "{} The bridge answers this, and run {run_id}'s own reply comes with status \
-                     cancelled.",
+                    "{} A bridge answers this, and run {run_id}'s own reply comes with status \
+                     cancelled. A session is told to stop, and doesn't answer {run_id}.",
                     format::sent(&sent)
                 ))
             }
@@ -558,6 +561,35 @@ impl Server {
                     },
                 )
             }
+            "ask_send" => {
+                let reply_to = need("reply_to")?;
+                let ask: RunAsk = serde_json::from_value(args["ask"].clone())
+                    .map_err(|e| anyhow!("`ask` isn't an ask: {e}"))?;
+                ask.check()
+                    .map_err(|why| anyhow!("that ask can't be shown: {why}"))?;
+                let sent: Sent = local::call(
+                    socket,
+                    &Request::Call {
+                        agent: self.agent.clone(),
+                        to: String::new(),
+                        body: format::ask(&self.agent, &reply_to, &ask),
+                        reply_to: Some(reply_to),
+                        expects_reply: Some(true),
+                        ext: Some(Box::new(Extras {
+                            ask: Some(Box::new(ask)),
+                            ..Extras::default()
+                        })),
+                        wait_secs: None,
+                    },
+                )?;
+                Ok(format!(
+                    "{} Ask id: {}. The answer comes back as a message of kind \"answer\" with \
+                     reply_to {}; until it expires, keep on with the request if you can.",
+                    format::sent(&sent),
+                    sent.id,
+                    sent.id
+                ))
+            }
             "ask_answer" => {
                 let reply_to = need("reply_to")?;
                 let answer = answer_of(args)?;
@@ -577,7 +609,7 @@ impl Server {
                     },
                 )?;
                 Ok(format!(
-                    "{} The run goes on with your user's answer.",
+                    "{} The agent that asked goes on with your user's answer.",
                     format::sent(&sent)
                 ))
             }
@@ -758,6 +790,7 @@ fn answer_of(args: &Value) -> Result<RunAnswer> {
 fn answer_text(answer: &RunAnswer) -> String {
     match (&answer.reply, &answer.answers) {
         (Some(r), _) if r == "once" => "Allowed once.".into(),
+        (Some(r), _) if r == "session" => "Allowed for the rest of the session.".into(),
         (Some(r), _) if r == "reject" => "Rejected.".into(),
         (Some(r), _) => format!("Replied {r}."),
         (None, Some(lists)) => lists
@@ -810,6 +843,46 @@ fn tools() -> Value {
     let acts = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
     let reads = json!({"readOnlyHint": true, "openWorldHint": false});
     let id = json!({"type": "string", "description": "A message id"});
+    let ask_schema = json!({
+        "type": "object",
+        "description": "Exactly one of permission or questions",
+        "properties": {
+            "expires_at": {"type": "integer", "description": "When the ask lapses, in Unix milliseconds"},
+            "permission": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "What kind of thing it is, such as bash or external_directory"},
+                    "access": {"type": "string", "enum": ["read", "write"]},
+                    "resource": {"type": "string", "description": "The file, folder or URL, verbatim"},
+                    "command": {"type": "string", "description": "The command, verbatim"},
+                    "offer": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["once", "session", "reject"]}, "description": "The replies offered: once allows it this one time, session for the rest of your session, reject refuses it"}
+                },
+                "required": ["action", "offer"]
+            },
+            "questions": {
+                "type": "array", "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "header": {"type": "string", "maxLength": 12},
+                        "options": {
+                            "type": "array", "minItems": 2, "maxItems": 4,
+                            "description": "Leave out for an answer in the user's own words only",
+                            "items": {
+                                "type": "object",
+                                "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
+                                "required": ["label"]
+                            }
+                        },
+                        "multiSelect": {"type": "boolean"}
+                    },
+                    "required": ["question", "header"]
+                }
+            }
+        },
+        "required": ["expires_at"]
+    });
     json!([
         {
             "name": "msg_send",
@@ -844,7 +917,7 @@ fn tools() -> Value {
         },
         {
             "name": "msg_cancel",
-            "description": "Cancel a run of yours on a bridge agent, by its run ID, which is the id msg_send gave your request. It kills the whole process tree, and the run's reply comes with status cancelled. You can't cancel another sender's run.",
+            "description": "Cancel a request of yours, by the id msg_send gave it. On a bridge agent, it kills the run's whole process tree, and the run's reply comes with status cancelled. On an agent served by a session, the session gets a cancel notice (kind=\"cancel\") and stops; no answer comes, and its bus refuses one. You can't cancel another sender's request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -996,13 +1069,26 @@ fn tools() -> Value {
             "annotations": acts
         },
         {
+            "name": "ask_send",
+            "description": "Ask the user behind a request you're working on: a permission, or questions. reply_to is the id of an open request sent to you. The ask goes to the request's sender, whose session shows it to its user; their answer comes back as a message of kind \"answer\" with reply_to the ask's id, carrying exactly one of reply, answers or dismissed. Returns the ask's id. The request stays open meanwhile, and you may send more asks on it. After expires_at, an answer is dropped. If the request is cancelled, the ask is refused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reply_to": {"type": "string", "description": "The id of the request you're working on"},
+                    "ask": ask_schema
+                },
+                "required": ["reply_to", "ask"]
+            },
+            "annotations": acts
+        },
+        {
             "name": "ask_answer",
-            "description": "Send your user's answer to an ask (kind=\"ask\"): a headless run you started asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as two options, Allow once (reply \"once\") or Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
+            "description": "Send your user's answer to an ask (kind=\"ask\"): an agent working on your request (a headless run or a session) asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as one option per reply it offers, Allow once (reply \"once\"), Allow for the rest of that session (reply \"session\") and Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "reply_to": {"type": "string", "description": "The id of the ask"},
-                    "reply": {"type": "string", "enum": ["once", "reject"], "description": "For a permission: once for Allow once, reject for Reject"},
+                    "reply": {"type": "string", "enum": ["once", "session", "reject"], "description": "For a permission, one of the replies it offers: once for Allow once, session for Allow for the rest of that session, reject for Reject"},
                     "answers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "For questions: one list per question, in order, each with the labels your user chose, or their own words as a one-item list"},
                     "dismissed": {"type": "boolean", "description": "True if your user dismissed it without answering"}
                 },
@@ -1110,6 +1196,40 @@ mod tests {
     }
 
     #[test]
+    fn ask_send_takes_an_ask_in_the_shape_its_schema_gives() {
+        let tools = tools();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "ask_send")
+            .unwrap();
+        let schema = &tool["inputSchema"]["properties"]["ask"]["properties"];
+        assert_eq!(
+            schema["permission"]["properties"]["offer"]["items"]["enum"],
+            json!(["once", "session", "reject"])
+        );
+        let ask: RunAsk = serde_json::from_value(json!({
+            "expires_at": 1_800_000_000_000_i64,
+            "questions": [{"question": "Which branch?", "header": "Branch",
+                           "options": [{"label": "main"}, {"label": "dev", "description": "d"}],
+                           "multiSelect": false}]
+        }))
+        .unwrap();
+        assert!(ask.check().is_ok());
+        let ask: RunAsk = serde_json::from_value(json!({
+            "expires_at": 1, "permission": {"action": "bash", "command": "ls", "offer": ["session"]}
+        }))
+        .unwrap();
+        assert!(ask.check().is_ok());
+        let session = answer_of(&json!({"reply": "session"})).unwrap();
+        assert_eq!(
+            answer_text(&session),
+            "Allowed for the rest of the session."
+        );
+    }
+
+    #[test]
     fn every_session_is_told_its_role() {
         let server = |client: Option<&str>| Server {
             agent: "work".into(),
@@ -1131,5 +1251,6 @@ mod tests {
         assert!(hub.contains("You are a hub") && hub.contains("/pipe"));
         assert!(hub.len() < 4096 && worker.len() < 4096);
         assert!(hub.contains("ask_answer") && hub.contains("never answer it yourself"));
+        assert!(hub.contains("ask_send") && hub.contains("kind=\"cancel\""));
     }
 }

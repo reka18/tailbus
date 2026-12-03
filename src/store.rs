@@ -99,6 +99,8 @@ pub struct Incoming {
     /// one of the recipient's requests. Anything else waits for the
     /// session's next turn.
     pub wakes: bool,
+    /// When its sender cancelled it, if it's a request they did.
+    pub cancelled_at: Option<i64>,
 }
 
 /// A message a local agent sent.
@@ -162,7 +164,8 @@ impl ThreadEntry {
 
 // Columns added later go at the end of each list, so earlier indexes hold.
 const INCOMING: &str = "id, sender, recipient, body, reply_to, expects_reply, created_at, \
-                        owner, delivered_at, session, acked_at, wakes, pipe, attended, ext";
+                        owner, delivered_at, session, acked_at, wakes, pipe, attended, ext, \
+                        cancelled_at";
 const OUTGOING: &str = "id, sender, recipient, body, reply_to, expects_reply, created_at, \
                         state, error, pipe, attended, ext";
 
@@ -203,6 +206,7 @@ fn incoming(r: &Row) -> rusqlite::Result<Incoming> {
         session: r.get(9)?,
         acked_at: r.get(10)?,
         wakes: r.get(11)?,
+        cancelled_at: r.get(15)?,
     })
 }
 
@@ -286,6 +290,7 @@ impl Store {
             ("sent", "ext", "TEXT"),
             ("inbox", "stale_at", "INTEGER"),
             ("agents", "session", "TEXT"),
+            ("inbox", "cancelled_at", "INTEGER"),
         ] {
             let has = db
                 .prepare(&format!(
@@ -482,7 +487,9 @@ impl Store {
         }
         // The recipient's own messages are in this machine's sent history,
         // so whether a reply answers one of its requests is known here.
+        // A cancel wakes too: the session may be at work on the request.
         let wakes = msg.expects_reply
+            || msg.cancel().is_some()
             || match &msg.reply_to {
                 Some(r) => self
                     .db
@@ -702,6 +709,17 @@ impl Store {
                 Ok(Acked::Now { sender })
             }
         }
+    }
+
+    /// Marks request `id` cancelled by its sender, and so handled.
+    pub fn cancel_incoming(&self, id: &str, now: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE inbox SET cancelled_at = ?2, acked_at = coalesce(acked_at, ?2),
+                 delivered_at = coalesce(delivered_at, ?2)
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
     }
 
     /// Marks handled the messages handed to `agent` that ask for nothing

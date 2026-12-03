@@ -14,6 +14,33 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: sessions send asks, and a cancel reaches a session
+
+- **Decision:** a session serving a request can ask the user behind it
+  with `ask_send`, as a bridge's run does: the ask goes to the request's
+  sender, threaded under the request, and the answer from `ask_answer`
+  comes back to the asking agent as a message of kind `answer`, with
+  `reply_to` the ask's id. A permission may offer `once`, `session` (the
+  rest of the asking session) and `reject`. `msg_cancel` now also cancels
+  a request an agent served by a session was sent: that agent's bus marks
+  the request cancelled and handled, and passes the cancel on as a message
+  of kind `cancel` with `reply_to` the request's id. From then on it
+  refuses an answer, progress note or ask on that request. The bus tells a
+  bridge from a session by its config, by the session the request went to,
+  and by the app that last held the name; a bridge gets the cancel as
+  before. The asking machine checks an answer that arrives from another
+  machine against its ask: from the agent asked, in time, and fitting it.
+- **Why:** headless agents are moving from bridges to native long-lived
+  sessions, such as Telchar's, whose permission prompts and questions have
+  to reach the agent that called them, and which have to hear when a
+  caller gives up. Reusing the bridge's ask and cancel messages keeps one
+  shape on the wire, which carries across machines like any message.
+- **Cost:** a cancel to a session gets no reply, so `tailbus cancel` can
+  only say the session was told to stop. A session has to act on the
+  `cancel` notice itself: the bus refuses its answer, but can't stop work
+  already under way. `session` lets one answer allow more than one action,
+  so the session asking has to keep to what was asked.
+
 ## 2026-12-02: agents start as `tailbus @name <app>`
 
 - **Decision:** `tailbus @name <app> [args]` starts an agent app on the bus

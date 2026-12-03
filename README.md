@@ -196,7 +196,9 @@ The plugin gives each session these tools:
 | `msg_inbox` | List messages not yet handled, and your own still open. |
 | `msg_thread` | Show a whole conversation. |
 | `peer_list` | List the agents you can reach. |
-| `ask_answer` | Send your user's answer to an ask from a headless run you started (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
+| `ask_send` | Ask the user behind a request you're working on: a permission or questions. The answer comes back as a message (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). Returns the ask's id. |
+| `ask_answer` | Send your user's answer to an ask from an agent working on your request: a headless run or a session (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
+| `msg_cancel` | Cancel a request you sent. A bridge kills its run; a session is told to stop. |
 | `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
 
 Messages also arrive on their own. A background hook, armed when the session
@@ -224,6 +226,26 @@ with it:
   sender or follow up.
 - **A notice:** a message that's neither. Use it, and tell your user if it
   matters to them.
+- **An ask, an answer or a cancel:** see below.
+
+#### Asks and cancels between sessions
+
+A session working on a request can ask the user behind it with `ask_send`:
+a permission, which offers some of **once**, **session** (for the rest of
+the asking session) and **reject**, or questions in the `/pipe` shape. It
+goes only on an open request sent to that session's agent. The sender's
+session shows it with its question UI and answers with `ask_answer`. The
+answer comes back as a message of kind `answer`, on the ask, carrying the
+reply, the answers, or that the user dismissed it. It wakes the session
+like a response. The request stays open meanwhile, and can have several
+asks. An answer after the ask's `expires_at`, or one that doesn't fit the
+ask, is refused, on both machines.
+
+`msg_cancel` cancels a request you sent. For an agent a session serves,
+the bus marks the request cancelled and handled, and the session gets a
+message of kind `cancel` on it, which says to stop and not answer. After
+that, its bus refuses an answer, a progress note or an ask on the request:
+"the request was cancelled by its sender". Your own open asks on it close.
 
 Only a request, or an answer to one of your requests, wakes a session. So
 a "thanks" to an answer reaches the other agent with its next turn instead,
@@ -566,8 +588,8 @@ isn't released yet.
   agent's answer counts. When the sender has nobody behind it, such as
   another bridge, a script, or a session that isn't live, the ask is
   refused at once.
-- **What's asked:** a permission, which can be allowed once, for this run
-  only, or rejected; or questions in the `/pipe` shape: headers of up to 12
+- **What's asked:** a permission, which can be allowed once, for the rest
+  of the run (`session`), or rejected; or questions in the `/pipe` shape: headers of up to 12
   characters, and 2 to 4 options, or none for an answer in the user's own
   words.
 - **One at a time,** and at most 20 per run.
@@ -654,7 +676,9 @@ used to stderr.
 
 `tailbus cancel <run id>` cancels a run of yours. It kills the whole process
 tree, and the run's reply comes back with status `cancelled`. A queued run
-never starts. You can't cancel another sender's run: the bus won't send that,
+never starts. On an agent a session serves, the session is told to stop
+instead, and no reply comes (see
+[Asks and cancels between sessions](#asks-and-cancels-between-sessions)). You can't cancel another sender's run: the bus won't send that,
 and the bridge checks too. A sender here is an agent name on a machine, which
 any process of that machine's user can claim with `--as`.
 

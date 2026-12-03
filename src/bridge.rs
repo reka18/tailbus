@@ -49,7 +49,7 @@ use crate::util::{LOG_KEEP, LOG_MAX, ago, is_id, new_id, now_ms, valid_name};
 
 /// What `tailbus status` shows a bridge's sessions as.
 /// How a bridge names itself to the bus: `<program>-bridge`.
-fn bridge_app() -> String {
+pub(crate) fn bridge_app() -> String {
     format!("{APP_NAME}-bridge")
 }
 /// How long one receive waits. Coming back empty is normal.
@@ -7259,7 +7259,7 @@ mod tests {
         };
         let always =
             serde_json::json!({"action": "bash", "command": "ls", "offer": ["once", "always"]});
-        assert!(ask(&mut run, always).contains("once and reject"));
+        assert!(ask(&mut run, always).contains("once, session or reject"));
         let fine =
             serde_json::json!({"action": "bash", "command": "ls", "offer": ["once", "reject"]});
         let why = ask(&mut run, fine.clone());
