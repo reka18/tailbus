@@ -17,6 +17,7 @@ pub mod config;
 mod daemon;
 mod door;
 mod format;
+mod headless;
 mod hook;
 mod launch;
 mod local;

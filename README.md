@@ -157,10 +157,25 @@ tailbus claude                      # under the default name, like plain `claude
 The `@` is required: the shell drops quotes, so it's what tells a name from
 one of tailbus's own commands. `tailbus api claude`, and `tailbus status
 claude`, are refused with the form to use, rather than run as something you
-didn't mean. tailbus starts `claude` in its own place, with the name set,
-so nothing sits between you and Claude Code. Codex, Gemini and Telchar are
-to come.
+didn't mean. tailbus starts the app in its own place, with the name set,
+so nothing sits between you and it. Codex and Gemini are to come.
 tailbus's own commands take `--as NAME` to act as an agent.
+
+**Telchar** needs Telchar 1.0.0 or later; an older one is refused. Started
+by tailbus, it joins the bus on its own and takes requests between your
+prompts:
+
+```sh
+tailbus @api telchar                # in this terminal, on the bus as api
+tailbus @api telchar --headless     # with no terminal, as a service
+tailbus @api --stop                 # stop and remove that service
+```
+
+`--headless` runs Telchar as a service of its own (a launchd agent on macOS,
+a systemd user unit on Linux) in the folder you ran it from. It starts at
+login, restarts if it stops, and writes to `agents/api.log` in tailbus's
+state folder. Running it again replaces it. It's refused while a live
+session holds the name. `--stop` leaves the agent's queue and history.
 
 Only one live session can hold a name at a time. A second session with the
 same name is refused, and has to choose a name of its own. An agent's

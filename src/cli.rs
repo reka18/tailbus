@@ -269,12 +269,13 @@ enum ServiceCmd {
 pub fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
     if let Some(launch) = crate::launch::parse(&args) {
-        let err = match launch.and_then(crate::launch::run) {
-            Ok(never) => match never {},
-            Err(e) => e,
+        return match launch.and_then(crate::launch::run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{APP_NAME}: {err:#}");
+                ExitCode::FAILURE
+            }
         };
-        eprintln!("{APP_NAME}: {err:#}");
-        return ExitCode::FAILURE;
     }
     match run(parse()) {
         Ok(code) => code,
@@ -294,7 +295,7 @@ fn parse() -> Cli {
         .bin_name(app.name)
         .about(app.about)
         .after_help(format!(
-            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude (codex, gemini and telchar to come).",
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude or telchar (Telchar 1.0.0 or later; codex and gemini to come).\n  {n} @<name> telchar --headless   run Telchar with no terminal, as a service, in this folder\n  {n} @<name> --stop               stop and remove that service",
             n = app.name
         ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
