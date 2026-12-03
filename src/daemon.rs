@@ -417,6 +417,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             client_pid,
             client,
             billing,
+            model,
         } => match bus.hold(
             &agent,
             &Claim {
@@ -425,6 +426,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
                 client_pid,
                 client: client.as_deref(),
                 billing: billing.as_ref(),
+                model: model.as_deref(),
             },
         )? {
             Err(reason) => conn.write(&Held {
@@ -581,7 +583,11 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             agent,
             session,
             client_pid,
+            model,
         } => {
+            if let Some(seen) = model {
+                bus.saw_model(&agent, &session, client_pid, seen);
+            }
             let (token, session) = match bus.add_waiter(&agent, &session, client_pid)? {
                 Ok(granted) => granted,
                 Err(reason) => return Ok(conn.write(&Woken::Refused { reason })?),
@@ -608,8 +614,12 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             session,
             client_pid,
             typed,
+            model,
         } => {
             check_name(&agent)?;
+            if let Some(seen) = model {
+                bus.saw_model(&agent, &session, client_pid, seen);
+            }
             let Some(session) = bus.turn(&agent, &session, client_pid, typed) else {
                 return Ok(conn.write(&Messages::default())?);
             };
@@ -654,9 +664,29 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             bus.perm_close(&id);
             conn.write(&Verdict { output: verdict? })?;
         }
-        Request::ToolDone { agent, tool, input } => {
+        Request::ToolDone {
+            agent,
+            tool,
+            input,
+            session,
+            client_pid,
+            model,
+        } => {
             check_name(&agent)?;
+            if let Some(seen) = model {
+                bus.saw_model(&agent, &session, client_pid, seen);
+            }
             bus.tool_done(&agent, &tool, &serde_json::to_string(&input)?);
+            conn.write(&serde_json::json!({}))?;
+        }
+        Request::Model {
+            agent,
+            session,
+            client_pid,
+            model,
+        } => {
+            check_name(&agent)?;
+            bus.saw_model(&agent, &session, client_pid, model);
             conn.write(&serde_json::json!({}))?;
         }
         Request::Subagent {

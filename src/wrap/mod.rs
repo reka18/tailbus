@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use self::core::{App, Core, Signal};
 use crate::config::{APP_NAME, Paths, app};
-use crate::local::{self, Client, Request, Waiting};
+use crate::local::{self, Client, Request, Seen, Waiting};
 use crate::util;
 
 /// What a hook tells the terminal, one JSON line on its socket.
@@ -70,22 +70,9 @@ fn var(name: &str) -> String {
 /// Finds `word`'s program where a shell would, then where installers put
 /// it that a shell started without a login PATH misses.
 pub fn find_app(word: &str) -> Result<PathBuf> {
-    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|p| env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
-    }
-    dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    for dir in dirs {
-        let candidate = dir.join(word);
-        if fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        {
-            return Ok(candidate);
-        }
-    }
-    bail!("can't find the `{word}` command: install it, or put it on your PATH")
+    crate::setup::find_program(word).with_context(|| {
+        format!("can't find the `{word}` command: install it, or put it on your PATH")
+    })
 }
 
 /// Files that last only as long as the terminal.
@@ -337,6 +324,29 @@ fn turn_ended(who: &Answer) {
     });
 }
 
+/// Tells the daemon the session's model, off the hook's path, so a slow
+/// daemon never holds up the app.
+fn report_model(who: &Answer, model: String) -> thread::JoinHandle<()> {
+    let req = Request::Model {
+        agent: who.agent.clone(),
+        session: who.session.clone(),
+        client_pid: who.pid,
+        model: Seen {
+            model,
+            at: util::now_ms(),
+        },
+    };
+    let socket = who.socket.clone();
+    thread::spawn(move || {
+        if let Ok(mut c) = Client::connect(&socket)
+            && let Ok(s) = c.socket()
+        {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = c.call::<serde_json::Value>(&req);
+        }
+    })
+}
+
 /// Answers the app's hooks on the terminal's socket.
 fn listen(
     listener: UnixListener,
@@ -361,13 +371,13 @@ fn listen(
         let signal = core::classify(app_kind, &report.event, report.notification_type.as_deref());
         let outcome = {
             let mut c = lock(core);
-            if let Some(m) = &report.model {
-                c.set_model(m);
-            }
-            c.signal(signal)
+            let model = report.model.as_deref().and_then(|m| c.set_model(m));
+            (c.signal(signal), model)
         };
-        // TODO(#54): report the model to the daemon with its Model request
-        // once the model-in-peers change is on main.
+        let (outcome, model) = outcome;
+        if let Some(model) = model {
+            report_model(who, model);
+        }
         if outcome.ended {
             turn_ended(who);
         }
@@ -413,5 +423,37 @@ fn watch(core: &Mutex<Core>, who: &Answer) {
             // The daemon is down or restarting: try again in a while.
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_goes_to_the_daemon_as_this_session_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let who = Answer {
+            agent: "api".into(),
+            session: "wrap-1-x".into(),
+            socket: socket.clone(),
+            pid: 42,
+            typed: true,
+        };
+        let sent = report_model(&who, "gpt-5.5".into());
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let mut stream = stream;
+        writeln!(stream, "{{\"ok\":true,\"data\":{{}}}}").unwrap();
+        sent.join().unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["op"], "model");
+        assert_eq!(req["agent"], "api");
+        assert_eq!(req["session"], "wrap-1-x");
+        assert_eq!(req["client_pid"], 42);
+        assert_eq!(req["model"]["model"], "gpt-5.5");
     }
 }

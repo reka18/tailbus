@@ -1,6 +1,8 @@
 //! `tailbus @name <app> [args…]`: start an agent app on the bus under a
 //! name. `tailbus <app> [args…]` starts it under its default name, the
-//! folder's, as running the app plainly does.
+//! folder's, as running the app plainly does. `tailbus @name telchar
+//! --headless` runs a Telchar session as a service instead, and
+//! `tailbus @name --stop` stops it.
 //!
 //! A name is always marked with `@`, because the shell drops quotes, and a
 //! bare first word is always one of tailbus's own commands. So
@@ -8,12 +10,22 @@
 //! command or as an agent named status.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
-use crate::config::{APP_NAME, app};
+use crate::config::{APP_NAME, Paths, app};
 use crate::util;
+
+/// The first Telchar that adds tailbus's MCP server itself when it's
+/// started under a name, and can run headless.
+const TELCHAR_FLOOR: Version = Version {
+    major: 1,
+    minor: 0,
+    patch: 0,
+    release: true,
+};
 
 /// The apps tailbus can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +37,9 @@ pub enum AppKind {
     /// inside a terminal of its own (`wrap`).
     Codex,
     Gemini,
-    /// Telchar, whose open sessions take bus requests through its relay.
-    /// Starting one already shared and relayed to is not yet built.
+    /// Telchar, from 1.0.0: started under a name, it joins the bus itself
+    /// and takes requests in its own loop. It can also run headless, as a
+    /// service.
     Telchar,
 }
 
@@ -51,20 +64,51 @@ impl AppKind {
     }
 }
 
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Start(Launch),
+    /// `@name --stop`: stop and remove the agent's headless service.
+    Stop(String),
+}
+
 /// A launch the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Launch {
     /// The agent's name, or none for the app's default.
     pub name: Option<String>,
     pub app: AppKind,
-    /// Everything after the app's name, passed to it untouched.
+    /// Everything after the app's name, passed to it untouched, but
+    /// Telchar's `--headless`.
     pub args: Vec<OsString>,
+    /// Telchar with `--headless`: run as a service, not in this terminal.
+    pub headless: bool,
+}
+
+impl Launch {
+    fn new(name: Option<String>, app: AppKind, args: &[OsString]) -> Self {
+        let headless = app == AppKind::Telchar && args.iter().any(|a| a == "--headless");
+        let args = match headless {
+            true => args
+                .iter()
+                .filter(|a| *a != "--headless")
+                .cloned()
+                .collect(),
+            false => args.to_vec(),
+        };
+        Launch {
+            name,
+            app,
+            args,
+            headless,
+        }
+    }
 }
 
 /// Reads the arguments after the program's name. `None` means they're not
 /// a launch, and go to tailbus's own commands; `Some(Err)` is a launch
 /// written wrong.
-pub fn parse(args: &[OsString]) -> Option<Result<Launch>> {
+pub fn parse(args: &[OsString]) -> Option<Result<Action>> {
     let first = args.first()?.to_str()?;
     let second = args.get(1).and_then(|a| a.to_str());
 
@@ -72,11 +116,7 @@ pub fn parse(args: &[OsString]) -> Option<Result<Launch>> {
         return Some(named(raw, second, &args[1..]));
     }
     if let Some(app) = AppKind::from_word(first) {
-        return Some(Ok(Launch {
-            name: None,
-            app,
-            args: args[1..].to_vec(),
-        }));
+        return Some(Ok(Action::Start(Launch::new(None, app, &args[1..]))));
     }
     // A bare word before an app's name: a name left unmarked, or one of
     // tailbus's commands followed by an app. Neither is run as written.
@@ -94,7 +134,7 @@ pub fn parse(args: &[OsString]) -> Option<Result<Launch>> {
     None
 }
 
-fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Launch> {
+fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Action> {
     if raw.is_empty() {
         bail!("say the name after @: {APP_NAME} @api claude");
     }
@@ -107,14 +147,93 @@ fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Launch> {
     let Some(word) = second else {
         bail!("say which app to start as {raw}: {APP_NAME} @{raw} claude");
     };
+    if word == "--stop" {
+        if rest.len() > 1 {
+            bail!("`{APP_NAME} @{raw} --stop` takes nothing after it");
+        }
+        return Ok(Action::Stop(raw.to_string()));
+    }
+    if word.starts_with('-') {
+        bail!(
+            "say which app to start as {raw}, such as {APP_NAME} @{raw} claude. `{word}` \
+             can't go straight after a name: only --stop can, which stops its headless service"
+        );
+    }
     let Some(app) = AppKind::from_word(word) else {
         bail!("{APP_NAME} can start claude, codex, gemini or telchar, not `{word}`");
     };
-    Ok(Launch {
-        name: Some(raw.to_string()),
+    Ok(Action::Start(Launch::new(
+        Some(raw.to_string()),
         app,
-        args: rest[1..].to_vec(),
+        &rest[1..],
+    )))
+}
+
+/// An app's version, as `major.minor.patch`, and whether it's a release
+/// rather than a pre-release of that version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    release: bool,
+}
+
+/// Finds the version in an app's `--version` output, such as `telchar
+/// 1.0.0 (abcdef)`: the first word that's one. Returns it with the word.
+fn parse_version(out: &str) -> Option<(Version, String)> {
+    out.split_whitespace().find_map(|word| {
+        let bare = word.strip_prefix('v').unwrap_or(word);
+        let core = bare.split('+').next()?;
+        let (numbers, pre) = match core.split_once('-') {
+            Some((numbers, _)) => (numbers, true),
+            None => (core, false),
+        };
+        let mut parts = numbers.split('.').map(|p| p.parse::<u64>().ok());
+        let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let version = Version {
+            major,
+            minor,
+            patch,
+            release: !pre,
+        };
+        Some((version, bare.to_string()))
     })
+}
+
+/// Refuses a Telchar older than the floor, or one whose version can't be
+/// read. `command` is how the launch was written, for the message.
+fn check_telchar(telchar: &Path, command: &str) -> Result<()> {
+    let out = std::process::Command::new(telchar)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {} --version", telchar.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let need = "Telchar 1.0.0 or later";
+    match parse_version(&text) {
+        Some((version, _)) if out.status.success() && version >= TELCHAR_FLOOR => Ok(()),
+        Some((_, shown)) => bail!("{command} needs {need}; this is {shown}"),
+        None => bail!(
+            "{command} needs {need}, and `{} --version` didn't say which it is: {:?}",
+            telchar.display(),
+            text.trim()
+        ),
+    }
+}
+
+/// The tailbus a started app runs for the bus: the installed one, or else
+/// this one.
+fn tailbus_bin() -> Result<PathBuf> {
+    if let Ok(exe) = Paths::find().and_then(|p| crate::setup::installed_exe(&p)) {
+        return Ok(exe);
+    }
+    let exe = std::env::current_exe().context("finding this program")?;
+    Ok(exe.canonicalize().unwrap_or(exe))
 }
 
 /// The `<PREFIX>_AGENT` variable the app's tailbus plugin reads.
@@ -122,20 +241,40 @@ fn agent_var() -> String {
     format!("{}_AGENT", app().env[0])
 }
 
-/// Starts the app, replacing this process, so the app has the terminal
-/// and its signals to itself. Returns only if it couldn't start.
-pub fn run(launch: Launch) -> Result<std::convert::Infallible> {
-    let name = launch.name.as_deref().map(|raw| {
-        let name = util::as_agent_name(raw);
-        if name != raw {
-            eprintln!("{APP_NAME}: `{raw}` isn't a valid agent name, so this runs as {name}");
+/// The `<PREFIX>_BIN` variable: the tailbus an app runs for the bus.
+fn bin_var() -> String {
+    format!("{}_BIN", app().env[0])
+}
+
+/// A name as given, made valid, saying so when it changes.
+fn valid_name(raw: &str) -> String {
+    let name = util::as_agent_name(raw);
+    if name != raw {
+        eprintln!("{APP_NAME}: `{raw}` isn't a valid agent name, so this runs as {name}");
+    }
+    name
+}
+
+/// Does what the command line asks. Starting an app in this terminal
+/// replaces this process, so the app has the terminal and its signals to
+/// itself, and returns only if it couldn't start.
+pub fn run(action: Action) -> Result<()> {
+    let launch = match action {
+        Action::Start(launch) => launch,
+        Action::Stop(raw) => {
+            let name = valid_name(&raw);
+            return crate::headless::stop(&Paths::find()?, &name);
         }
-        name
-    });
+    };
+    let name = launch.name.as_deref().map(valid_name);
     match launch.app {
         AppKind::Claude => {
             let claude = crate::setup::find_claude()?;
-            exec(&claude, &launch.args, name.as_deref())
+            let env: Vec<(String, OsString)> = name
+                .into_iter()
+                .map(|n| (agent_var(), OsString::from(n)))
+                .collect();
+            match exec(&claude, &launch.args, &env)? {}
         }
         AppKind::Codex | AppKind::Gemini => {
             let app =
@@ -143,40 +282,55 @@ pub fn run(launch: Launch) -> Result<std::convert::Infallible> {
             let code = crate::wrap::run(app, name, launch.args)?;
             std::process::exit(code)
         }
-        AppKind::Telchar => bail!(
-            "{APP_NAME} can't start telchar yet: until it can, share the session with \
-             `/bus share NAME` and relay to it with a bridge (Telchar's docs, \"tailbus\")"
-        ),
+        AppKind::Telchar => {
+            let command = match &launch.name {
+                Some(raw) => format!("{APP_NAME} @{raw} telchar"),
+                None => format!("{APP_NAME} telchar"),
+            };
+            let telchar = crate::setup::find_program("telchar")
+                .context("can't find the `telchar` command; install Telchar 1.0.0 or later")?;
+            check_telchar(&telchar, &command)?;
+            // Telchar joins the bus only when it's given a name, so the
+            // default one is given too.
+            let name = match name {
+                Some(name) => name,
+                None => util::derive_agent_name(&std::env::current_dir()?),
+            };
+            let tailbus = tailbus_bin()?;
+            if launch.headless {
+                let paths = Paths::find()?;
+                return crate::headless::install(&paths, &name, &telchar, &tailbus, &launch.args);
+            }
+            let env = [
+                (agent_var(), OsString::from(name)),
+                (bin_var(), tailbus.into_os_string()),
+            ];
+            match exec(&telchar, &launch.args, &env)? {}
+        }
     }
 }
 
 #[cfg(unix)]
 fn exec(
-    program: &PathBuf,
+    program: &Path,
     args: &[OsString],
-    name: Option<&str>,
+    env: &[(String, OsString)],
 ) -> Result<std::convert::Infallible> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    if let Some(name) = name {
-        cmd.env(agent_var(), name);
-    }
+    cmd.args(args).envs(env.iter().map(|(k, v)| (k, v)));
     let err = cmd.exec();
     bail!("starting {}: {err}", program.display())
 }
 
 #[cfg(not(unix))]
 fn exec(
-    program: &PathBuf,
+    program: &Path,
     args: &[OsString],
-    name: Option<&str>,
+    env: &[(String, OsString)],
 ) -> Result<std::convert::Infallible> {
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    if let Some(name) = name {
-        cmd.env(agent_var(), name);
-    }
+    cmd.args(args).envs(env.iter().map(|(k, v)| (k, v)));
     let status = cmd.status()?;
     std::process::exit(status.code().unwrap_or(1));
 }
@@ -189,28 +343,37 @@ mod tests {
         words.iter().map(OsString::from).collect()
     }
 
-    fn launch(words: &[&str]) -> Option<Result<Launch>> {
+    fn launch(words: &[&str]) -> Option<Result<Action>> {
         parse(&args(words))
+    }
+
+    fn start(words: &[&str]) -> Launch {
+        match launch(words).unwrap().unwrap() {
+            Action::Start(l) => l,
+            other => panic!("not a start: {other:?}"),
+        }
+    }
+
+    fn refused(words: &[&str]) -> String {
+        launch(words).unwrap().unwrap_err().to_string()
     }
 
     #[test]
     fn a_marked_name_starts_the_app_under_it_with_its_args() {
-        let l = launch(&["@api", "claude", "--resume", "abc"])
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            l,
+            start(&["@api", "claude", "--resume", "abc"]),
             Launch {
                 name: Some("api".into()),
                 app: AppKind::Claude,
                 args: args(&["--resume", "abc"]),
+                headless: false,
             }
         );
     }
 
     #[test]
     fn an_app_alone_starts_under_its_default_name() {
-        let l = launch(&["claude", "-c"]).unwrap().unwrap();
+        let l = start(&["claude", "-c"]);
         assert_eq!(l.name, None);
         assert_eq!(l.app, AppKind::Claude);
         assert_eq!(l.args, args(&["-c"]));
@@ -218,30 +381,69 @@ mod tests {
 
     #[test]
     fn telchar_is_an_app() {
-        let l = launch(&["@api", "telchar"]).unwrap().unwrap();
+        let l = start(&["@api", "telchar", "-m", "x"]);
         assert_eq!(l.app, AppKind::Telchar);
+        assert_eq!(l.args, args(&["-m", "x"]));
+        assert!(!l.headless);
         assert!(launch(&["api", "telchar"]).unwrap().is_err());
     }
 
     #[test]
+    fn telchar_headless_is_taken_out_of_its_args() {
+        let l = start(&["@api", "telchar", "--headless", "-m", "x"]);
+        assert!(l.headless);
+        assert_eq!(l.name.as_deref(), Some("api"));
+        assert_eq!(l.args, args(&["-m", "x"]));
+        let later = start(&["@api", "telchar", "-m", "x", "--headless"]);
+        assert!(later.headless);
+        assert_eq!(later.args, args(&["-m", "x"]));
+        let unnamed = start(&["telchar", "--headless"]);
+        assert!(unnamed.headless);
+        assert_eq!(unnamed.name, None);
+    }
+
+    #[test]
+    fn headless_is_only_telchars() {
+        let l = start(&["@api", "claude", "--headless"]);
+        assert!(!l.headless);
+        assert_eq!(l.args, args(&["--headless"]));
+    }
+
+    #[test]
+    fn a_marked_name_and_stop_stops_its_service() {
+        assert_eq!(
+            launch(&["@api", "--stop"]).unwrap().unwrap(),
+            Action::Stop("api".into())
+        );
+        let extra = refused(&["@api", "--stop", "now"]);
+        assert!(extra.contains("nothing after"), "{extra}");
+    }
+
+    #[test]
+    fn another_flag_after_a_name_is_refused() {
+        let err = refused(&["@api", "--headless"]);
+        assert!(err.contains("which app"), "{err}");
+        assert!(err.contains("--stop"), "{err}");
+        let err = refused(&["@api", "-c"]);
+        assert!(err.contains("`-c`"), "{err}");
+    }
+
+    #[test]
     fn a_name_named_like_a_command_is_fine_when_marked() {
-        let l = launch(&["@status", "codex"]).unwrap().unwrap();
+        let l = start(&["@status", "codex"]);
         assert_eq!(l.name.as_deref(), Some("status"));
         assert_eq!(l.app, AppKind::Codex);
     }
 
     #[test]
     fn a_command_followed_by_an_app_is_refused_not_run() {
-        let err = launch(&["status", "claude"])
-            .unwrap()
-            .unwrap_err()
-            .to_string();
+        let err = refused(&["status", "claude"]);
         assert!(err.contains("@status claude"), "{err}");
     }
 
     #[test]
     fn an_unmarked_name_is_refused_and_shown_marked() {
-        let err = launch(&["api", "gemini"]).unwrap().unwrap_err().to_string();
+        let err = refused(&["api", "gemini"]);
         assert!(err.contains("@api gemini"), "{err}");
     }
 
@@ -252,25 +454,61 @@ mod tests {
         assert!(launch(&["peers"]).is_none());
         assert!(launch(&["help", "claude"]).is_none());
         assert!(launch(&["--as", "x", "inbox"]).is_none());
+        assert!(launch(&["--stop"]).is_none());
         assert!(launch(&[]).is_none());
     }
 
     #[test]
     fn a_marked_name_needs_a_known_app_after_it() {
-        let none = launch(&["@api"]).unwrap().unwrap_err().to_string();
+        let none = refused(&["@api"]);
         assert!(none.contains("which app"), "{none}");
-        let unknown = launch(&["@api", "vim"]).unwrap().unwrap_err().to_string();
+        let unknown = refused(&["@api", "vim"]);
         assert!(unknown.contains("not `vim`"), "{unknown}");
-        let empty = launch(&["@", "claude"]).unwrap().unwrap_err().to_string();
+        let empty = refused(&["@", "claude"]);
         assert!(empty.contains("after @"), "{empty}");
     }
 
     #[test]
     fn an_address_is_not_a_name() {
-        let err = launch(&["@api@laptop", "claude"])
-            .unwrap()
-            .unwrap_err()
-            .to_string();
+        let err = refused(&["@api@laptop", "claude"]);
         assert!(err.contains("@api claude"), "{err}");
+    }
+
+    fn version(text: &str) -> Option<Version> {
+        parse_version(text).map(|(v, _)| v)
+    }
+
+    #[test]
+    fn telchars_version_is_read_from_its_output() {
+        let (v, shown) = parse_version("telchar 1.0.0 (abcdef)").unwrap();
+        assert_eq!(
+            v,
+            Version {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                release: true
+            }
+        );
+        assert_eq!(shown, "1.0.0");
+        assert_eq!(parse_version("telchar v0.9.12\n").unwrap().1, "0.9.12");
+        assert!(!version("telchar 1.0.0-rc.1 (abc)").unwrap().release);
+        assert!(version("telchar 1.2.3+build.5").unwrap().release);
+        assert_eq!(version("telchar (abc)"), None);
+        assert_eq!(version("telchar 1.0"), None);
+        assert_eq!(version("telchar 1.0.0.0"), None);
+        assert_eq!(version(""), None);
+    }
+
+    #[test]
+    fn telchar_needs_one_point_oh_or_later() {
+        let meets = |text: &str| version(text).unwrap() >= TELCHAR_FLOOR;
+        assert!(meets("telchar 1.0.0 (abcdef)"));
+        assert!(meets("telchar 1.0.1"));
+        assert!(meets("telchar 1.1.0-beta"));
+        assert!(meets("telchar 2.0.0"));
+        assert!(!meets("telchar 0.9.99 (abc)"));
+        assert!(!meets("telchar 0.99.0"));
+        assert!(!meets("telchar 1.0.0-rc.2"));
     }
 }

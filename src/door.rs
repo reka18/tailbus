@@ -192,6 +192,7 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
             agent,
             app,
             client_pid,
+            model,
             ..
         } => {
             mine(&agent)?;
@@ -203,6 +204,7 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
                 // Never a client's worker: nothing can be piped to it.
                 client: None,
                 billing: None,
+                model,
             }
         }
         Request::Recv {
@@ -312,6 +314,7 @@ pub fn check_main(bus: &Bus, req: &Request) -> Result<()> {
         | Request::Recv { agent, .. }
         | Request::Wait { agent, .. }
         | Request::Turn { agent, .. }
+        | Request::Model { agent, .. }
         | Request::Send { agent, .. }
         | Request::Call { agent, .. }
         | Request::Progress { agent, .. }
@@ -490,6 +493,7 @@ mod tests {
                 client_pid: std::process::id(),
                 client: Some("acme".into()),
                 billing: None,
+                model: None,
             })
             .unwrap();
         assert!(held.held);
@@ -761,6 +765,7 @@ mod tests {
                 client_pid: 1,
                 client: None,
                 billing: None,
+                model: None,
             },
             Request::Recv {
                 agent: "oss".into(),

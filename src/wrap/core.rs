@@ -176,17 +176,19 @@ impl Core {
     }
 
     /// The model the hooks last named.
-    // TODO(#54): the terminal reports this with the daemon's Model request
-    // once the model-in-peers change is on main.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }
 
-    pub fn set_model(&mut self, model: &str) {
-        if !model.is_empty() {
-            self.model = Some(model.to_string());
+    /// Notes the model a hook named. Returns it when it's new, to report.
+    pub fn set_model(&mut self, model: &str) -> Option<String> {
+        let model = model.trim();
+        if model.is_empty() || self.model.as_deref() == Some(model) {
+            return None;
         }
+        self.model = Some(model.to_string());
+        self.model.clone()
     }
 
     /// The user typed.
@@ -515,6 +517,16 @@ mod tests {
         assert!(c.signal(Signal::Busy).typed);
         assert!(c.signal(Signal::Idle).ended);
         assert!(!c.signal(Signal::Idle).ended, "already idle");
+    }
+
+    #[test]
+    fn a_model_is_reported_only_when_it_changes() {
+        let (mut c, _) = idle();
+        assert_eq!(c.set_model("gpt-5.5").as_deref(), Some("gpt-5.5"));
+        assert_eq!(c.set_model("gpt-5.5"), None);
+        assert_eq!(c.set_model(" "), None);
+        assert_eq!(c.model(), Some("gpt-5.5"));
+        assert_eq!(c.set_model("gpt-5.5-mini").as_deref(), Some("gpt-5.5-mini"));
     }
 
     #[test]

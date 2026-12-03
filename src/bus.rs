@@ -16,7 +16,7 @@ use crate::attach::Attachments;
 use crate::config::APP_NAME;
 use crate::config::Config;
 use crate::format;
-use crate::local::{Awaited, Event, Inbox, Item, Moved, PeerMachine, Peers, Sent};
+use crate::local::{Awaited, Event, Inbox, Item, Moved, PeerMachine, Peers, Seen, Sent};
 use crate::net;
 use crate::network::{Network, Status, Whois};
 use crate::proto::{
@@ -84,6 +84,9 @@ struct Live {
     /// Bumped on every change anyone might be waiting for.
     generation: u64,
     holders: HashMap<String, Holder>,
+    /// A model a hook reported before the session's server claimed its
+    /// name, with that session and its app's process, by agent.
+    early_models: HashMap<String, (String, u32, Seen)>,
     waiters: HashMap<String, Waiter>,
     /// Open `recv --wait` calls per agent.
     receivers: HashMap<String, usize>,
@@ -171,6 +174,8 @@ struct Holder {
     /// The client it's a worker for, once the tag has been checked.
     client: Option<String>,
     billing: Option<Billing>,
+    /// The model it runs, as last seen.
+    model: Option<Seen>,
     /// Why its client tag didn't hold.
     tag_refused: Option<String>,
 }
@@ -185,6 +190,8 @@ pub struct Claim<'a> {
     pub client: Option<&'a str>,
     /// How it's billed, from `claude auth status`.
     pub billing: Option<&'a Billing>,
+    /// The model it runs, when it's known at the start.
+    pub model: Option<&'a str>,
 }
 
 /// The push adapter waiting on an agent's behalf.
@@ -528,6 +535,22 @@ impl Bus {
                 h.client_pid
             )));
         }
+        // Claimed again, it keeps what its hooks reported; claimed after
+        // them, it takes what they reported early.
+        let early = live
+            .early_models
+            .remove(agent)
+            .filter(|(s, pid, _)| s == session || *pid == client_pid)
+            .map(|(_, _, seen)| seen);
+        let model = claim
+            .model
+            .and_then(clean_model)
+            .map(|model| Seen {
+                model,
+                at: now_ms(),
+            })
+            .or_else(|| live.holders.get(agent).and_then(|h| h.model.clone()))
+            .or(early);
         live.next_token += 1;
         let token = live.next_token;
         live.holders.insert(
@@ -539,6 +562,7 @@ impl Bus {
                 client_pid,
                 client: client.clone(),
                 billing: claim.billing.cloned(),
+                model: model.clone(),
                 tag_refused: tag_refused.clone(),
             },
         );
@@ -563,6 +587,9 @@ impl Bus {
             }
         }
         let mut about = app.unwrap_or("unknown app").to_string();
+        if let Some(seen) = &model {
+            about.push_str(&format!(", {}", seen.model));
+        }
         if let Some(billing) = claim.billing {
             about.push_str(&format!(", billed to {billing}"));
         }
@@ -608,6 +635,45 @@ impl Bus {
                     "tagged for {client}, but how the session is billed couldn't be checked"
                 )),
             ),
+        }
+    }
+
+    /// A hook saw `agent`'s session run `seen`. It counts only for the
+    /// session holding the name, or about to, and only if it's newer than
+    /// what was seen before.
+    pub fn saw_model(&self, agent: &str, session: &str, client_pid: u32, seen: Seen) {
+        let Some(model) = clean_model(&seen.model) else {
+            return;
+        };
+        let seen = Seen { model, at: seen.at };
+        let mut live = lock(&self.live);
+        let changed = match live.holders.get_mut(agent) {
+            Some(h) if h.session == session || h.client_pid == client_pid => {
+                if h.model.as_ref().is_some_and(|m| m.at > seen.at) {
+                    return;
+                }
+                let changed = h.model.as_ref().is_none_or(|m| m.model != seen.model);
+                h.model = Some(seen.clone());
+                changed
+            }
+            Some(_) => false,
+            None => {
+                let newer = live
+                    .early_models
+                    .get(agent)
+                    .is_none_or(|(_, _, m)| m.at <= seen.at);
+                if newer {
+                    live.early_models.insert(
+                        agent.to_string(),
+                        (session.to_string(), client_pid, seen.clone()),
+                    );
+                }
+                false
+            }
+        };
+        drop(live);
+        if changed {
+            self.event(format!("{agent}: running {}", seen.model));
         }
     }
 
@@ -2128,6 +2194,7 @@ impl Bus {
                     AgentInfo {
                         live: is_live,
                         app,
+                        model: holder.and_then(|h| h.model.as_ref().map(|m| m.model.clone())),
                         last_live: if is_live { Some(now) } else { r.last_live },
                         client: holder.and_then(|h| h.client.clone()),
                         billing: holder.and_then(|h| h.billing.clone()),
@@ -2366,6 +2433,17 @@ impl Bus {
             Err(e) => self.event(format!("pruning attachments failed: {e:#}")),
         }
     }
+}
+
+/// A model name as an app reported it, if it's fit to list: short, on one
+/// line, and not the placeholder Claude Code writes for its own notices.
+fn clean_model(raw: &str) -> Option<String> {
+    let model = raw.trim();
+    let fit = !model.is_empty()
+        && model.len() <= 100
+        && !model.chars().any(char::is_control)
+        && model != "<synthetic>";
+    fit.then(|| model.to_string())
 }
 
 /// The models and efforts a pipe task may ask for, as Claude Code names
@@ -2794,6 +2872,58 @@ pub(crate) mod tests {
         bus.hold("both", &claim("s3")).unwrap().unwrap();
         bus.hold("also", &claim("s3")).unwrap().unwrap();
         assert!(bus.db().has_agent("both").unwrap());
+    }
+
+    #[test]
+    fn lists_the_model_a_session_was_last_seen_running() {
+        let bus = bus();
+        let model_of = |agent: &str| {
+            let list = bus.agent_list().unwrap();
+            let a = list.agents.iter().find(|a| a.name == agent).unwrap();
+            a.model.clone()
+        };
+        let seen = |model: &str, at| Seen {
+            model: model.into(),
+            at,
+        };
+        // Reported before the session's server claims the name.
+        bus.saw_model("code", "s1", 100, seen("claude-sonnet-5-5", 10));
+        let claim = Claim {
+            session: "s1",
+            app: Some("claude-code"),
+            client_pid: 100,
+            ..Claim::default()
+        };
+        let token = bus.hold("code", &claim).unwrap().unwrap();
+        assert_eq!(model_of("code").as_deref(), Some("claude-sonnet-5-5"));
+        // A switch, then the transcript's last reply from before it: the
+        // switch stands.
+        bus.saw_model("code", "s1", 100, seen("claude-opus-5", 30));
+        bus.saw_model("code", "s1", 100, seen("claude-sonnet-5-5", 20));
+        assert_eq!(model_of("code").as_deref(), Some("claude-opus-5"));
+        // A reply since, matched by the app's process after /clear.
+        bus.saw_model("code", "s2", 100, seen("claude-opus-5-5", 40));
+        assert_eq!(model_of("code").as_deref(), Some("claude-opus-5-5"));
+        // Another session's hooks, and names unfit to list, change nothing.
+        bus.saw_model("code", "s9", 999, seen("other", 50));
+        bus.saw_model("code", "s1", 100, seen("<synthetic>", 60));
+        bus.saw_model("code", "s1", 100, seen("a\nb", 60));
+        assert_eq!(model_of("code").as_deref(), Some("claude-opus-5-5"));
+        // Claimed again after a daemon hiccup, it keeps the model.
+        bus.hold("code", &claim).unwrap().unwrap();
+        assert_eq!(model_of("code").as_deref(), Some("claude-opus-5-5"));
+        bus.release("code", token + 1);
+        assert_eq!(model_of("code"), None);
+        // A bridge says its model when it claims the name.
+        let bridge = Claim {
+            session: "bridge-x",
+            app: Some("bridge"),
+            client_pid: 7,
+            model: Some("claude-sonnet-5-5"),
+            ..Claim::default()
+        };
+        bus.hold("api", &bridge).unwrap().unwrap();
+        assert_eq!(model_of("api").as_deref(), Some("claude-sonnet-5-5"));
     }
 
     #[test]

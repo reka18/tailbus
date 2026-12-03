@@ -2377,6 +2377,9 @@ impl Bridge {
                     client_pid: process::id(),
                     client: None,
                     billing: None,
+                    // Its configured model: a request may pick another for
+                    // its own run.
+                    model: self.cfg.model.clone(),
                 })?;
                 Ok((client, held))
             });
@@ -7047,6 +7050,7 @@ mod tests {
                 client_pid: process::id(),
                 client: None,
                 billing: None,
+                model: None,
             })
             .unwrap();
         assert!(held.held, "{:?}", held.reason);

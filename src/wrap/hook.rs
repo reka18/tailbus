@@ -63,6 +63,8 @@ fn report(app: &str, event: &str) -> Option<()> {
             session: answer.session.clone(),
             client_pid: answer.pid,
             typed: true,
+            // The terminal reports the model itself, when it changes.
+            model: None,
         })
         .ok()?;
     if got.messages.is_empty() {
