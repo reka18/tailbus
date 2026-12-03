@@ -201,6 +201,13 @@ The plugin gives each session these tools:
 | `msg_cancel` | Cancel a request you sent. A bridge kills its run; a session is told to stop. |
 | `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
 
+For a runtime that acts on messages without a model reading them, `msg_recv`
+and `msg_wait` also return MCP `structuredContent`: `{"messages": [...],
+"paused": null}`, each message as it travels between buses (`id`, `from`,
+`to`, `body`, `reply_to`, `expects_reply`, `created_at`, `pipe`, and `ext`
+with `attachments` and their local paths, `ask`, `answer`, `cancel`,
+`progress` and `result`), plus its `kind` and `owner`.
+
 Messages also arrive on their own. A background hook, armed when the session
 starts and after every turn, waits on the bus. When a request comes in, or
 an answer to one of the session's requests, the hook shows it to Claude,
