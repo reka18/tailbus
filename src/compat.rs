@@ -1,9 +1,8 @@
 //! The versions of the outside tools bridges run that this binary was tested
 //! with, and how what's installed compares.
 //!
-//! A bridge drives an agent CLI it doesn't ship: Claude Code, pi and the
-//! node it runs on, or Telchar. A release is tested with particular
-//! versions of each.
+//! A bridge drives an agent CLI it doesn't ship: Claude Code or Telchar.
+//! A release is tested with particular versions of each.
 //! One older than tested may lack a flag or behave as an earlier release
 //! did, so it's something to fix; one newer is only said.
 
@@ -15,14 +14,12 @@ use crate::bridge::Kind;
 use crate::config::{APP_NAME, Config, Paths};
 
 /// Each tool, and the versions this release was tested with. A tool with
-/// more than one release line, node, is compared within its line.
+/// more than one release line is compared within its line.
 pub const TESTED: &[(&str, &[&str])] = &[
     ("claude", &["2.1.325"]),
-    ("pi", &["1.5.2"]),
     // Telchar 1.0.0 is CodeSmith renamed. A `codesmith` bridge gets
     // Telchar's defaults, so it's checked against the same version.
     ("telchar", &["1.0.0"]),
-    ("node", &["22.22.1", "24.22.0"]),
 ];
 
 /// How long a tool gets to say its version.
@@ -164,8 +161,8 @@ fn ask_version(program: &Path, path: &str) -> Option<String> {
     version_in(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// A line for the tools each bridge here runs: its agent CLI, and node for
-/// pi, each against what this release was tested with.
+/// A line for the agent CLI each bridge here runs, against what this release
+/// was tested with.
 pub fn bridge_versions(paths: &Paths) -> Vec<(Level, String)> {
     let Ok(cfg) = Config::load(&paths.config) else {
         return Vec::new();
@@ -175,21 +172,13 @@ pub fn bridge_versions(paths: &Paths) -> Vec<(Level, String)> {
         let Ok(settings) = crate::bridge::load(paths, agent) else {
             continue;
         };
-        let tools: &[&str] = match settings.agent_kind() {
-            Some(Kind::Claude) => &["claude"],
-            Some(Kind::Pi) => &["pi", "node"],
-            Some(Kind::Telchar | Kind::Codesmith) => &["telchar"],
+        let tool = match settings.agent_kind() {
+            Some(Kind::Claude) => "claude",
+            Some(Kind::Telchar | Kind::Codesmith) => "telchar",
             _ => continue,
         };
-        for tool in tools {
-            let program = if *tool == "node" {
-                Path::new("node").to_path_buf()
-            } else {
-                settings.command.clone()
-            };
-            let version = ask_version(&program, &settings.path);
-            out.extend(said(agent, tool, version.as_deref()));
-        }
+        let version = ask_version(&settings.command, &settings.path);
+        out.extend(said(agent, tool, version.as_deref()));
     }
     out
 }
@@ -225,10 +214,6 @@ mod tests {
         assert_eq!(fit("claude", "2.1.325"), Some(Fit::Tested));
         assert_eq!(fit("claude", "2.1.300"), Some(Fit::Older("2.1.325".into())));
         assert_eq!(fit("claude", "2.2.0"), Some(Fit::Newer("2.1.325".into())));
-        // node is compared within its own release line.
-        assert_eq!(fit("node", "v22.1.0"), Some(Fit::Older("22.22.1".into())));
-        assert_eq!(fit("node", "24.22.0"), Some(Fit::Tested));
-        assert!(matches!(fit("node", "20.0.0"), Some(Fit::OtherLine(_))));
         assert_eq!(fit("omp", "1.0.0"), None, "omp isn't pinned");
         let (level, text) = said("claude-acr", "claude", Some("2.1.1")).unwrap();
         assert_eq!(level, Level::Fix);
@@ -236,8 +221,7 @@ mod tests {
             text.contains("older than 2.1.325") && text.contains("update it"),
             "{text}"
         );
-        let (level, _) = said("pi", "pi", Some("1.6.0")).unwrap();
-        assert_eq!(level, Level::Note);
-        assert_eq!(said("pi", "pi", None).unwrap().0, Level::Note);
+        assert_eq!(said("x", "telchar", None).unwrap().0, Level::Note);
+        assert_eq!(said("x", "omp", Some("1.0.0")), None, "not a bridge's tool");
     }
 }

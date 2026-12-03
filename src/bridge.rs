@@ -397,10 +397,6 @@ pub fn load(paths: &Paths, agent: &str) -> Result<Settings> {
 pub enum Kind {
     /// Claude Code.
     Claude,
-    /// omp, the oh-my-pi coding agent.
-    Omp,
-    /// pi, the coding agent omp is built on.
-    Pi,
     /// Telchar's headless `telchar run`.
     Telchar,
     /// Telchar's name before 1.0.0. Kept for one release as another name
@@ -410,19 +406,11 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind a table can name, as `tailbus bridge kinds` lists them.
-    pub const ALL: [Kind; 5] = [
-        Kind::Claude,
-        Kind::Codesmith,
-        Kind::Omp,
-        Kind::Pi,
-        Kind::Telchar,
-    ];
+    pub const ALL: [Kind; 3] = [Kind::Claude, Kind::Codesmith, Kind::Telchar];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
-            Kind::Omp => "omp",
-            Kind::Pi => "pi",
             Kind::Telchar => "telchar",
             Kind::Codesmith => "codesmith",
         }
@@ -432,8 +420,6 @@ impl Kind {
     pub(crate) fn defaults(self) -> &'static str {
         match self {
             Kind::Claude => include_str!("bridges/claude.toml"),
-            Kind::Omp => include_str!("bridges/omp.toml"),
-            Kind::Pi => include_str!("bridges/pi.toml"),
             Kind::Telchar | Kind::Codesmith => include_str!("bridges/telchar.toml"),
         }
     }
@@ -460,8 +446,6 @@ impl Kind {
     pub(crate) fn of(command: &Path) -> Option<Kind> {
         match command.file_name()?.to_str()? {
             "claude" => Some(Kind::Claude),
-            "omp" => Some(Kind::Omp),
-            "pi" => Some(Kind::Pi),
             "telchar" => Some(Kind::Telchar),
             "codesmith" => Some(Kind::Codesmith),
             _ => None,
@@ -499,6 +483,12 @@ pub(crate) fn with_defaults(table: toml::Value) -> Result<toml::Value> {
     let Some(kind) = table.get("kind") else {
         return Ok(table);
     };
+    if let Some(gone @ ("pi" | "omp")) = kind.as_str() {
+        bail!(
+            "kind = \"{gone}\" was removed in {APP_NAME} 0.3.1: run {gone} as a session with \
+             `{APP_NAME} @NAME {gone}` instead"
+        );
+    }
     let kind: Kind = kind.clone().try_into().with_context(|| {
         format!(
             "kind must be one of {}, or left out for any other agent",
@@ -6649,15 +6639,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_and_omp_defaults_turn_off_what_a_call_didnt_ask_for() {
-        let pi: toml::Value = toml::from_str(Kind::Pi.defaults()).unwrap();
-        assert_eq!(pi["options"]["no_mcp_args"][0].as_str(), Some("--no-mcp"));
-        assert_eq!(pi["options"]["mcp_tool"].as_str(), Some("mcp__{SERVER}__*"));
-        let omp: toml::Value = toml::from_str(Kind::Omp.defaults()).unwrap();
-        assert_eq!(
-            omp["options"]["no_tools_args"][0].as_str(),
-            Some("--no-tools")
-        );
+    fn claude_defaults_connect_none_of_the_hosts_mcp_servers() {
         let claude: toml::Value = toml::from_str(Kind::Claude.defaults()).unwrap();
         let args: Vec<&str> = claude["args"]
             .as_array()
@@ -6673,11 +6655,11 @@ mod tests {
     fn a_bridge_that_names_its_kind_says_only_whats_its_own() {
         let table: toml::Value = toml::from_str(
             r#"
-            kind = "omp"
+            kind = "telchar"
             owner = "o"
-            command = "/usr/local/bin/omp"
+            command = "/usr/local/bin/telchar"
             model = "gateway/model-a"
-            extra_args = ["-e", "/x/provider.ts"]
+            extra_args = ["--provider", "x"]
             max_concurrent = 25
             [options]
             models = ["gateway/model-a"]
@@ -6688,8 +6670,8 @@ mod tests {
         .unwrap();
         let merged = with_defaults(table).unwrap();
         let args = merged["args"].as_array().unwrap();
-        assert_eq!(args[0].as_str(), Some("-p"));
-        assert!(args.iter().any(|a| a.as_str() == Some("--session-dir")));
+        assert_eq!(args[0].as_str(), Some("run"));
+        assert!(args.iter().any(|a| a.as_str() == Some("--usage-log")));
         assert_eq!(
             merged["max_concurrent"].as_integer(),
             Some(25),
@@ -6699,7 +6681,7 @@ mod tests {
         let options = &merged["options"];
         assert_eq!(options["models"][0].as_str(), Some("gateway/model-a"));
         assert_eq!(options["tools_args"][0].as_str(), Some("--tools"));
-        assert_eq!(options["effort_args"][0].as_str(), Some("--thinking"));
+        assert_eq!(options["effort_args"][0].as_str(), Some("--effort"));
         assert_eq!(merged["env"]["EXTRA"].as_str(), Some("yes"));
         assert!(merged.get("usage").is_some());
         // Every kind's defaults are a bridge's table.
@@ -6710,9 +6692,18 @@ mod tests {
         let unknown: toml::Value = toml::from_str("kind = \"codex\"").unwrap();
         let e = format!("{:#}", with_defaults(unknown).unwrap_err());
         assert!(
-            e.contains("\"claude\", \"codesmith\", \"omp\", \"pi\" and \"telchar\""),
+            e.contains("\"claude\", \"codesmith\" and \"telchar\""),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_removed_kind_says_to_start_a_session_instead() {
+        for gone in ["pi", "omp"] {
+            let table: toml::Value = toml::from_str(&format!("kind = \"{gone}\"")).unwrap();
+            let e = format!("{:#}", with_defaults(table).unwrap_err());
+            assert!(e.contains(&format!("@NAME {gone}")), "{e}");
+        }
     }
 
     /// A `kind` table over its defaults, as `load` reads it.
@@ -6782,7 +6773,7 @@ mod tests {
         assert!(!Kind::Telchar.moved_by_command() && !Kind::Codesmith.moved_by_command());
         assert!(Kind::Claude.moved_by_command());
         let names: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
-        assert_eq!(names, ["claude", "codesmith", "omp", "pi", "telchar"]);
+        assert_eq!(names, ["claude", "codesmith", "telchar"]);
     }
 
     #[test]

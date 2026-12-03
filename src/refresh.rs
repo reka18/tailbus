@@ -121,7 +121,7 @@ fn kept_anyway(table: Option<&str>, key: &str) -> bool {
 
 /// The config's bridge tables, brought to the form that takes this
 /// version's defaults: a table written out in full, with no `kind`, whose
-/// command is Claude Code, omp or pi, becomes `kind = "…"` with only what's
+/// command is Claude Code, becomes `kind = "…"` with only what's
 /// this machine's. Returns what moved, and for tables already in that form,
 /// the keys that keep a newer default from them.
 pub fn bridges(doc: &mut toml_edit::DocumentMut) -> Result<(Vec<Moved>, Vec<String>)> {
@@ -662,8 +662,8 @@ args = ["--go"]
 
     #[test]
     fn a_bridge_in_kind_form_says_what_keeps_a_newer_default_from_it() {
-        let text = "[bridges.pi]\nkind = \"pi\"\nowner = \"me\"\ncommand = \"/bin/pi\"\n\
-                    max_concurrent = 25\n\n[bridges.pi.options]\nmodels = [\"m\"]\n\
+        let text = "[bridges.tc]\nkind = \"telchar\"\nowner = \"me\"\ncommand = \"/bin/telchar\"\n\
+                    max_concurrent = 25\n\n[bridges.tc.options]\nmodels = [\"m\"]\n\
                     workdirs = [\"/w\"]\nefforts = [\"high\"]\n";
         let (out, moved, shadowing) = refreshed(text);
         assert!(moved.is_empty());
