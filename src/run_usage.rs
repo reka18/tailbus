@@ -723,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn the_files_a_pi_call_read_are_named_once_in_the_order_first_read() {
+    fn the_files_a_session_log_names_are_read_once_in_the_order_first_read() {
         let d = dir();
         let read = |path: &str| {
             format!(
@@ -750,17 +750,30 @@ mod tests {
                 r#"{"type":"message","message":{"role":"toolResult","toolName":"read","content":[{"type":"toolCall","name":"read","arguments":{"path":"x"}}]}}"#.to_string(),
             ],
         );
-        for kind in [
-            include_str!("bridges/pi.toml"),
-            include_str!("bridges/omp.toml"),
-        ] {
-            let u = kind_usage(kind).read(&d, &Before::new()).unwrap();
-            assert_eq!(
-                u.opened,
-                ["src/a.rs", "/copies/r1/repo/src/b.rs", "docs/c.md"],
-                "reads only, each once, first read first"
-            );
-        }
+        // A pi-style session log, as a bridge table's own `[usage]` reads it.
+        let pi_style = r#"
+            [usage]
+            files = "**/*.jsonl"
+            when = { type = "message", "message.role" = "assistant" }
+            input = "message.usage.input"
+            output = "message.usage.output"
+            cache_read = "message.usage.cacheRead"
+            cache_write = "message.usage.cacheWrite"
+            usd = "message.usage.cost.total"
+            model = "message.model"
+            [usage.opened]
+            items = "message.content"
+            when = { type = "toolCall" }
+            name = "name"
+            names = ["read"]
+            path = "arguments.path"
+        "#;
+        let u = kind_usage(pi_style).read(&d, &Before::new()).unwrap();
+        assert_eq!(
+            u.opened,
+            ["src/a.rs", "/copies/r1/repo/src/b.rs", "docs/c.md"],
+            "reads only, each once, first read first"
+        );
         // Without `opened`, nothing is named.
         assert!(jsonl().read(&d, &Before::new()).unwrap().opened.is_empty());
         fs::remove_dir_all(&d).unwrap();

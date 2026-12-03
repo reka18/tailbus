@@ -111,8 +111,9 @@ Each decision has a short why, so it survives later simplification.
      them. They give richer tagging and tighter integration, but are a
      research preview with a confirmation dialog unless allowlisted.
    - **Other apps:** each gets the push its app allows. Codex and Grok Build
-     come first; see [Agent apps](#agent-apps). grayboard's opencode, pi and
-     omp adapters are there to learn from when those apps come later.
+     come first; see [Agent apps](#agent-apps). opencode, pi and omp load
+     a plugin tailbus writes for each launch, which wakes the session with
+     the app's own API (0.3.1).
 6. **Identity comes from Tailscale.** Every incoming connection is checked
    with Tailscale's `whois`, which names the connecting machine and the
    account that owns it.
@@ -175,7 +176,8 @@ Each decision has a short why, so it survives later simplification.
 | `tailbus daemon` | One per machine, run as a user service (launchd or systemd). Owns the database and serves the local API on a Unix socket and the API between machines on the tailnet address. Forwards the outbox, sends receipts, redelivers pending messages, pushes notices, and runs bots. |
 | `tailbus mcp` | The MCP server an agent app starts for each session. Subscribes the session's agent name and provides the tools. Its process living is what makes the session live (decision 11). |
 | `tailbus hook` | Hook commands for each app: `session-start` (subscribe, record the session ID, note waiting mail), `wait` (Claude Code's background hook that waits for the next message) and `stop` (Codex and Grok Build: carry on if mail is waiting). |
-| `tailbus setup claude\|codex\|gemini\|telchar` | Run once per app, including one installed after tailbus. For Claude Code it writes and installs the plugin; Codex, Gemini and Telchar get the bus at each launch, so it checks the app is there (Telchar 1.0.0 or later) and says what's left to do by hand, such as trusting Codex's hooks. `setup all` does the service and every app it finds. |
+| `tailbus setup claude\|codex\|gemini\|telchar\|opencode\|pi\|omp` | Run once per app, including one installed after tailbus. For Claude Code it writes and installs the plugin; the others get the bus at each launch, so it checks the app is there and new enough (Telchar 1.0.0, opencode 2.2.0, pi 1.7.0, omp 18.12.3) and says what's left to do by hand, such as trusting Codex's hooks. `setup all` does the service and every app it finds. |
+| `tailbus hook native` | Run by tailbus's plugin in opencode, pi or omp. Reads the session's turn, dialog and model events as JSON lines, watches the bus with `Pending`, and writes a line when the plugin should wake the session, by the tailbus terminal's rules. Reports turn ends and the model to the daemon. |
 | `tailbus bot` | `add`, `list`, `remove` and `log` for [bots](#bots). |
 | `tailbus bridge` | `run`, `install`, `uninstall` and `status` for [bridges](#bridges), each its own process under launchd. |
 | `tailbus` CLI | `send`, `recv [--wait \| --follow]`, `ack`, `inbox`, `agent add/list`, `peers`, `status` and `tail`. `--follow` prints a one-line notice per message, for Grok Build's monitor. |

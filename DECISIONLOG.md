@@ -14,6 +14,37 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-03: opencode, pi and omp run natively, and the pi and omp bridge kinds go
+
+- **Decision:** `tailbus @name opencode|pi|omp` starts each app with a
+  plugin or extension tailbus writes for that launch, in the state folder,
+  and nothing written to the user's config. The plugin wakes an idle
+  session with the app's own API (opencode's `session.prompt`, pi's and
+  omp's `sendUserMessage`), told when by `tailbus hook native`, which runs
+  beside it and applies the tailbus terminal's rules: one prompt per
+  message, only while idle and no dialog is open, not again until that
+  turn ends. opencode is started with `--standalone`, its MCP server in
+  `OPENCODE_CONFIG_CONTENT` and the plugin in `OPENCODE_CLI_CONFIG_CONTENT`;
+  pi gets an extension with `-e` that registers the MCP server; omp gets an
+  extension package with `-e` and an `mcp.json` beside it. Floors: opencode
+  2.2.0, pi 1.7.0, omp 18.12.3, checked at launch and by `tailbus setup
+  <app>`. The `pi` and `omp` bridge kinds are removed; a table naming one
+  is refused with the session command to use.
+- **Why:** Ray asked for "a 0.3.1 that includes support for opencode, pi,
+  and omp". All three can start a turn from inside, so none needs the pty
+  wrapper Codex and Gemini do. `--standalone` because opencode's shared
+  background service reads config once, at its start, and ignored a
+  launch's MCP server in a test; Ray chose that over editing his opencode
+  config ("Yes, tailbus adds it"). Removing the bridge kinds follows the
+  plan to drop bridges, which Ray brought forward for these two ("Remove
+  them").
+- **Cost:** tailbus's opencode sessions don't share opencode's background
+  service, and `--server` is refused on them. Any bridge with `kind = "pi"`
+  or `"omp"` stops working on upgrade; neither app has a headless launch
+  yet. A kindless bridge that runs either program still works, as any
+  command does. The plugins track each app's extension API, so a breaking
+  change there needs a new tailbus.
+
 ## 2026-12-03: Every agent app has a setup command
 
 - **Decision:** `tailbus setup codex`, `tailbus setup gemini` and

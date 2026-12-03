@@ -16,7 +16,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 
 | Setting | Means |
 | --- | --- |
-| `kind` | `"claude"`, `"omp"`, `"pi"` or `"telchar"`: an agent tailbus ships defaults for, in `src/bridges/`: its args, options, environment and usage come from there, and the table says only what's this machine's. `"codesmith"` is Telchar's name before 1.0.0, kept for one release. `tailbus bridge kinds` lists them all, one a line. |
+| `kind` | `"claude"` or `"telchar"`: an agent tailbus ships defaults for, in `src/bridges/`: its args, options, environment and usage come from there, and the table says only what's this machine's. `"codesmith"` is Telchar's name before 1.0.0, kept for one release. `tailbus bridge kinds` lists them all, one a line. `"pi"` and `"omp"` were removed in 0.3.1: run those as sessions, with `tailbus @name pi\|omp`. |
 | `owner` | Who a message must come from: the bus's `owner`. Required. |
 | `command`, `args` | What to run. `args` can use the placeholders below. |
 | `extra_args` | More arguments, after `args`: what this machine adds to its kind's defaults, such as a provider's extension. |
@@ -28,7 +28,7 @@ path = "/usr/local/bin:/usr/bin:/bin"
 | `idle_secs` | How long a run can go quiet before its process tree is woken, and, if nothing stirs, ended and tried again in a fresh run, up to 3 tries in all. A try after one that was ended, or cut off when the bridge stopped, doesn't start when the earlier try left changed files in a git working directory and the run can write: the request fails, naming them, so you can look before sending it again. Default 1200; 0 turns it off. Either way, `tailbus bridge status` shows when each running request last used CPU or changed a file, which tells a slow run from a stalled one. |
 | `env`, `secrets` | More environment, and variables read from files only you can read. |
 | `attachments` | `"path"`, the default, tells the agent where each attachment is. `"inline"` puts each one's text in its message, for an agent that can read only its working directory, since attachments are kept outside it. |
-| `options.no_tools_args` | The arguments that run the agent with no tools at all, in place of `tools_args`, when a request asks for none. pi's are `--no-tools --no-mcp`, and Claude Code's `--tools ""`. Left out, a request for no tools is refused. |
+| `options.no_tools_args` | The arguments that run the agent with no tools at all, in place of `tools_args`, when a request asks for none. Telchar's are `--no-tools --no-mcp`, and Claude Code's `--tools ""`. Left out, a request for no tools is refused. |
 | `relay_asks`, `ask_timeout_secs` | `relay_asks = true` serves each run an ask channel (`CODESMITH_ASK`), which passes its permission prompts, questions and progress notes to whoever sent the request, and `ask_timeout_secs` (default 600, never past the run's timeout) is how long an ask waits. See the README, "When a run needs to ask". |
 | `resume_args` | Added after `args`, in place of `continue_args`, when a request continues an earlier run (`continue: <run id>`), with `{SESSION_ID}` that run's session. Needs `usage.session`. See the README, "Continuing a run". |
 | `attachment_args`, `attachment_max_bytes` | Arguments added once for each attachment, with `{ATTACHMENT}` its path, and the largest attachment passed that way. A larger one is left to the message. |
@@ -65,7 +65,7 @@ tailbus's defaults for that kind, so a newer tailbus brings newer ones. Its
 table says only what's this machine's, and anything it sets wins over the
 defaults. A table written out in full keeps what it had. `tailbus setup
 refresh` moves one whose command
-is Claude Code, omp or pi to `kind` form, after backing up the config:
+is Claude Code to `kind` form, after backing up the config:
 - It keeps what's this machine's: owner, command, home, path, working
   directory, `extra_args`, secrets, `options.workdirs`, a model
   that isn't the default, `options.models` for a kind with no default
@@ -80,7 +80,7 @@ is due, and `setup refresh` names keys in a `kind` table that keep a newer
 default from it.
 
 tailbus is tested with particular versions of the agent CLIs it drives:
-Claude Code 2.1.325, pi 1.5.2, node 22.22.1 and 24.22.0, and Telchar 1.0.0. `setup refresh`
+Claude Code 2.1.325 and Telchar 1.0.0. `setup refresh`
 and the daemon, as it starts, ask each bridge's agent for its version. One
 older than tested is something to fix; one newer is only noted.
 
@@ -143,15 +143,13 @@ first answer. Telchar's own docs/tailbus.md describes it.
 A request narrows the tools to some of `options.tools`, and the bridge
 passes them with `tools_args` or `tools_env`, which the agent enforces.
 
-pi connects none of the host's MCP servers unless the request names them
-(`options.no_mcp_args`, `--no-mcp` for the pi kind). A request names
+An agent can be kept from the host's MCP servers unless the request names
+them (`options.no_mcp_args`, such as Telchar's `--no-mcp`). A request names
 servers with `mcp`; the bridge's `options.mcp` lists the ones it may name,
-from pi's own `mcp.json` in the bridge's home, and the call then keeps only
-their tools (`options.mcp_tool`, `mcp__{SERVER}__*` for pi). Claude Code's
-`--strict-mcp-config`, with no `--mcp-config`, gives none; a Claude Code
-bridge that needs servers gives `--mcp-config` in its `extra_args`. omp has
-no flag that turns MCP off, so its servers are what its config in the
-bridge's home names.
+from the agent's own config in the bridge's home, and the call then keeps
+only their tools (`options.mcp_tool`, such as `mcp__{SERVER}__*`). Claude
+Code's `--strict-mcp-config`, with no `--mcp-config`, gives none; a Claude
+Code bridge that needs servers gives `--mcp-config` in its `extra_args`.
 
 ## What's kept
 

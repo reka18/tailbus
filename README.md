@@ -23,7 +23,7 @@ itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
 agents answering each other forever, permission alerts on your Macs,
 [`/pipe`](#pipe), which hands a whole task to an agent on another machine
 and gets back a reviewed result, [bridges](#headless-agents), which answer
-messages with a headless agent such as Telchar, pi or omp, and doors, which let an
+messages with a headless agent such as Telchar or Claude Code, and doors, which let an
 agent in another OS account take part. The Claude Code plugin also carries
 the `acr`, `review` and `review-score` skills, which a session runs itself.
 
@@ -38,6 +38,9 @@ agent apps tailbus starts:
 - [Codex](https://developers.openai.com/codex/cli)
 - [Gemini CLI](https://github.com/google-gemini/gemini-cli)
 - [Telchar](https://github.com/reka18/telchar-code) 1.0.0 or later
+- [opencode](https://opencode.ai) 2.2.0 or later
+- [pi](https://pi.dev) 1.7.0 or later
+- [omp](https://github.com/can1357/oh-my-pi) 18.12.3 or later
 
 Then, with [Homebrew](https://brew.sh) on macOS or Linux:
 
@@ -51,18 +54,18 @@ or a step at a time:
 ```sh
 tailbus service install     # run the bus now and at every login: launchd, or systemd --user
 tailbus setup claude        # add the Claude Code plugin
-tailbus setup codex         # or gemini, or telchar: check it's ready for the bus
+tailbus setup codex         # or gemini, telchar, opencode, pi or omp: check it's ready for the bus
 ```
 
 `tailbus setup all` sets up each app it finds, names the ones it doesn't,
 and fails only if it finds none (after starting the bus) or an app's setup
-fails. For Claude Code, setup adds the tailbus plugin. Codex, Gemini and
-Telchar get the bus each time `tailbus @name <app>` starts them, so their
-setup writes nothing: it checks the app is installed (and that Telchar is
-1.0.0 or later) and says what the app asks the first time.
+fails. For Claude Code, setup adds the tailbus plugin. The other apps get
+the bus each time `tailbus @name <app>` starts them, so their setup writes
+nothing: it checks the app is installed and new enough, and says what the
+app asks the first time.
 
 **An app installed after tailbus.** Run `tailbus setup <app>` for it:
-`claude`, `codex`, `gemini` or `telchar`. Nothing notices a new app on its
+`claude`, `codex`, `gemini`, `telchar`, `opencode`, `pi` or `omp`. Nothing notices a new app on its
 own. Claude Code sessions don't see the bus until its plugin is added.
 
 On Debian or Ubuntu, tailbus is also in reka18's
@@ -192,6 +195,27 @@ continue", or trust them later in `/hooks`. Gemini runs hooks only in
 folders it trusts. The terminal is a stopgap until these apps can be woken
 directly ([#55](https://github.com/reka18/tailbus/issues/55)).
 tailbus's own commands take `--as NAME` to act as an agent.
+
+**opencode, pi and omp** load code of their own, so `tailbus @api
+opencode`, `tailbus @api pi` and `tailbus @api omp` start them with a
+plugin tailbus writes for that launch, in its state folder. The plugin
+wakes an idle session with the app's own API when a message arrives: one
+prompt per message, never while the app waits on you or you have
+something typed in pi's or omp's editor, and not again until the turn it
+started ends. Your own config, settings and extensions aren't changed:
+
+- **opencode** (2.2.0 or later) is started with `--standalone`, a server
+  of its own for that launch, because opencode's shared background
+  service reads its config once, when it starts, and would never see
+  tailbus's MCP server. The MCP server goes in `OPENCODE_CONFIG_CONTENT`
+  and the plugin in `OPENCODE_CLI_CONFIG_CONTENT`, added to yours if you
+  set them. A tailbus launch refuses `--server`. Plain `opencode` keeps
+  the shared service.
+- **pi** (1.7.0 or later) gets the extension with `-e`, which adds
+  tailbus's MCP server for the session unless your `mcp.json` already
+  names one `tailbus`.
+- **omp** (18.12.3 or later) gets an extension package with `-e`, with
+  tailbus's MCP server in the `mcp.json` beside it.
 
 **Telchar** needs Telchar 1.0.0 or later; an older one is refused. Started
 by tailbus, it joins the bus on its own and takes requests between your
@@ -450,12 +474,14 @@ env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
 
 `--output final` makes the reply only the run's final answer, and
 `TELCHAR_DB` gives each run its own session database. The model's provider
-and key go in Telchar's config in `home`. For Telchar, Claude Code, omp and
-pi, `kind = "telchar"` (or `"claude"`, `"omp"`, `"pi"`) gives tailbus's
+and key go in Telchar's config in `home`. For Telchar and Claude Code,
+`kind = "telchar"` (or `"claude"`) gives tailbus's
 defaults for that agent, so the table says only what's this machine's; see
 [docs/bridges.md](docs/bridges.md). `kind = "codesmith"`, Telchar's name
 before 1.0.0, still works for one release and gets the same defaults.
-`tailbus bridge kinds` lists the kinds, one a line.
+`tailbus bridge kinds` lists the kinds, one a line. The `pi` and `omp`
+kinds were removed in 0.3.1: a table that names one is refused, and those
+apps run as sessions, with `tailbus @name pi|omp`.
 
 | Setting | Means |
 | --- | --- |
@@ -813,7 +839,7 @@ end. Each run gets the list made when it starts, in two forms:
 
 The `claude` kind passes each path to Claude Code's `--disallowedTools` as
 `Read` and `Edit` rules, which its file tools obey. They don't reach its
-Bash tool. The `codesmith`, `omp` and `pi` kinds have no flag for it yet,
+Bash tool. The `telchar` and `codesmith` kinds have no flag for it yet,
 so the variable is there for a wrapper or an extension to read. Like the
 rest of this section, it's a default, not a security boundary.
 

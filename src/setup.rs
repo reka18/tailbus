@@ -401,24 +401,31 @@ fn install_pipe_skill() -> Result<()> {
 
 /// The agent apps `tailbus @NAME <app>` starts, in the order `setup all`
 /// sets them up.
-pub const APPS: [&str; 4] = ["claude", "codex", "gemini", "telchar"];
+pub const APPS: [&str; 7] = [
+    "claude", "codex", "gemini", "telchar", "opencode", "pi", "omp",
+];
 
-/// What `tailbus setup <app>` does for an app other than Claude Code:
-/// Codex, Gemini and Telchar get the bus at each launch, so there's nothing
-/// to write. It checks the app is there (and, for Telchar, new enough), and
-/// says how to start it and what it asks the first time.
+/// What `tailbus setup <app>` does for an app other than Claude Code: they
+/// get the bus at each launch, so there's nothing to write. It checks the
+/// app is there and new enough, and says how to start it and what it asks
+/// the first time.
 pub fn setup_app(name: &str) -> Result<()> {
-    let (title, install) = match name {
-        "codex" => ("Codex", "install Codex"),
-        "gemini" => ("Gemini CLI", "install Gemini CLI"),
-        "telchar" => ("Telchar", "install Telchar 1.0.0 or later"),
-        other => bail!("{APP_NAME} can set up claude, codex, gemini or telchar, not `{other}`"),
+    use crate::launch::AppKind;
+    let app_kind = match AppKind::from_word(name) {
+        Some(AppKind::Claude) | None => bail!(
+            "{APP_NAME} can set up {}, not `{name}`",
+            crate::launch::app_list()
+        ),
+        Some(app_kind) => app_kind,
+    };
+    let title = app_kind.title();
+    let install = match app_kind.floor() {
+        Some(floor) => format!("install {title} {floor} or later"),
+        None => format!("install {title}"),
     };
     let program = find_program(name)
         .with_context(|| format!("can't find the `{name}` command; {install}"))?;
-    if name == "telchar" {
-        crate::launch::check_telchar(&program, &format!("{APP_NAME} setup telchar"))?;
-    }
+    crate::launch::check_floor(app_kind, &program, &format!("{APP_NAME} setup {name}"))?;
     let version = app_version(&program);
     println!(
         "Found {title}{} at {}.",
@@ -426,14 +433,25 @@ pub fn setup_app(name: &str) -> Result<()> {
         program.display()
     );
     println!("Start it on the bus with `{APP_NAME} @NAME {name}`.");
-    match name {
-        "codex" => println!(
+    match app_kind {
+        AppKind::Codex => println!(
             "The first time, Codex asks you to review {APP_NAME}'s hooks: choose \"Trust all and continue\", or trust them later in /hooks."
         ),
-        "gemini" => println!(
+        AppKind::Gemini => println!(
             "Gemini runs hooks only in folders it trusts, so trust the folders you start it in."
         ),
-        _ => println!("`{APP_NAME} @NAME telchar --headless` runs it as a service instead."),
+        AppKind::Telchar => {
+            println!("`{APP_NAME} @NAME telchar --headless` runs it as a service instead.")
+        }
+        AppKind::Opencode => println!(
+            "{APP_NAME} starts it with --standalone, a server of its own for that launch, \
+             so it can load {APP_NAME}'s plugin; your own `opencode` launches are unchanged."
+        ),
+        AppKind::Pi | AppKind::Omp => println!(
+            "{APP_NAME} loads an extension of its own into it for that launch; your settings \
+             and extensions are unchanged."
+        ),
+        AppKind::Claude => {}
     }
     Ok(())
 }
@@ -482,7 +500,7 @@ pub fn all(paths: &Paths) -> Result<()> {
     }
     if found == 0 {
         bail!(
-            "the bus is running, but no agent app is installed: install Claude Code, Codex, Gemini CLI or Telchar, then run `{APP_NAME} setup <app>`"
+            "the bus is running, but no agent app is installed: install Claude Code, Codex, Gemini CLI, Telchar, opencode, pi or omp, then run `{APP_NAME} setup <app>`"
         );
     }
     if !failed.is_empty() {
@@ -1262,7 +1280,10 @@ mod setup_app_tests {
     #[test]
     fn setup_refuses_an_app_it_doesnt_know() {
         let e = setup_app("grok").unwrap_err().to_string();
-        assert!(e.contains("claude, codex, gemini or telchar"), "{e}");
+        assert!(
+            e.contains("claude, codex, gemini, telchar, opencode, pi or omp"),
+            "{e}"
+        );
         assert!(e.contains("`grok`"), "{e}");
     }
 

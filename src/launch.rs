@@ -20,12 +20,16 @@ use crate::util;
 
 /// The first Telchar that adds tailbus's MCP server itself when it's
 /// started under a name, and can run headless.
-const TELCHAR_FLOOR: Version = Version {
-    major: 1,
-    minor: 0,
-    patch: 0,
-    release: true,
-};
+const TELCHAR_FLOOR: Version = Version::release(1, 0, 0);
+/// The first opencode with the plugin API, typed events and `--standalone`
+/// that tailbus's plugin uses.
+const OPENCODE_FLOOR: Version = Version::release(2, 2, 0);
+/// The pi tailbus's extension was built and tested against: MCP servers an
+/// extension registers, `agent_settled` and `ui_prompt_*`.
+const PI_FLOOR: Version = Version::release(1, 7, 0);
+/// The first omp that delivers an extension's message to an idle session
+/// reliably.
+const OMP_FLOOR: Version = Version::release(18, 12, 3);
 
 /// The apps tailbus can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,12 @@ pub enum AppKind {
     /// and takes requests in its own loop. It can also run headless, as a
     /// service.
     Telchar,
+    /// Apps that load a plugin or extension tailbus writes for the launch,
+    /// which wakes the session for a message from inside the app
+    /// (`native`).
+    Opencode,
+    Pi,
+    Omp,
 }
 
 impl AppKind {
@@ -50,16 +60,46 @@ impl AppKind {
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
             "telchar" => Some(Self::Telchar),
+            "opencode" => Some(Self::Opencode),
+            "pi" => Some(Self::Pi),
+            "omp" => Some(Self::Omp),
             _ => None,
         }
     }
 
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::Telchar => "telchar",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Omp => "omp",
+        }
+    }
+
+    /// The app's name as people write it, for messages.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Gemini => "Gemini CLI",
+            Self::Telchar => "Telchar",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Omp => "omp",
+        }
+    }
+
+    /// The oldest version of the app tailbus starts, if it checks one.
+    pub fn floor(self) -> Option<Version> {
+        match self {
+            Self::Telchar => Some(TELCHAR_FLOOR),
+            Self::Opencode => Some(OPENCODE_FLOOR),
+            Self::Pi => Some(PI_FLOOR),
+            Self::Omp => Some(OMP_FLOOR),
+            Self::Claude | Self::Codex | Self::Gemini => None,
         }
     }
 }
@@ -162,7 +202,7 @@ fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Action> {
         );
     }
     let Some(app) = AppKind::from_word(word) else {
-        bail!("{APP_NAME} can start claude, codex, gemini or telchar, not `{word}`");
+        bail!("{APP_NAME} can start {}, not `{word}`", app_list());
     };
     Ok(Action::Start(Launch::new(
         Some(raw.to_string()),
@@ -174,17 +214,43 @@ fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Action> {
 /// An app's version, as `major.minor.patch`, and whether it's a release
 /// rather than a pre-release of that version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Version {
+pub struct Version {
     major: u64,
     minor: u64,
     patch: u64,
     release: bool,
 }
 
+impl Version {
+    const fn release(major: u64, minor: u64, patch: u64) -> Version {
+        Version {
+            major,
+            minor,
+            patch,
+            release: true,
+        }
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// The apps tailbus starts, for messages: "claude, codex, … or omp".
+pub fn app_list() -> String {
+    let words: Vec<&str> = crate::setup::APPS.to_vec();
+    let (last, rest) = words.split_last().expect("there are apps");
+    format!("{} or {last}", rest.join(", "))
+}
+
 /// Finds the version in an app's `--version` output, such as `telchar
-/// 1.0.0 (abcdef)`: the first word that's one. Returns it with the word.
+/// 1.0.0 (abcdef)` or `omp/18.12.3`: the first word that's one, after any
+/// `name/`. Returns it with the word.
 fn parse_version(out: &str) -> Option<(Version, String)> {
     out.split_whitespace().find_map(|word| {
+        let word = word.rsplit('/').next().unwrap_or(word);
         let bare = word.strip_prefix('v').unwrap_or(word);
         let core = bare.split('+').next()?;
         let (numbers, pre) = match core.split_once('-') {
@@ -207,22 +273,27 @@ fn parse_version(out: &str) -> Option<(Version, String)> {
     })
 }
 
-/// Refuses a Telchar older than the floor, or one whose version can't be
-/// read. `command` is how the launch was written, for the message.
-pub(crate) fn check_telchar(telchar: &Path, command: &str) -> Result<()> {
-    let out = std::process::Command::new(telchar)
+/// Refuses an app older than its floor, or one whose version can't be
+/// read. `command` is how the launch was written, for the message. An app
+/// with no floor passes.
+pub(crate) fn check_floor(app_kind: AppKind, program: &Path, command: &str) -> Result<()> {
+    let Some(floor) = app_kind.floor() else {
+        return Ok(());
+    };
+    let out = std::process::Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
-        .with_context(|| format!("running {} --version", telchar.display()))?;
+        .with_context(|| format!("running {} --version", program.display()))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let need = "Telchar 1.0.0 or later";
+    let need = format!("{} {floor} or later", app_kind.title());
     match parse_version(&text) {
-        Some((version, _)) if out.status.success() && version >= TELCHAR_FLOOR => Ok(()),
+        Some((version, _)) if out.status.success() && version >= floor => Ok(()),
         Some((_, shown)) => bail!("{command} needs {need}; this is {shown}"),
         None => bail!(
             "{command} needs {need}, and `{} --version` didn't say which it is: {:?}",
-            telchar.display(),
+            program.display(),
             text.trim()
         ),
     }
@@ -291,7 +362,7 @@ pub fn run(action: Action) -> Result<()> {
             };
             let telchar = crate::setup::find_program("telchar")
                 .context("can't find the `telchar` command; install Telchar 1.0.0 or later")?;
-            check_telchar(&telchar, &command)?;
+            check_floor(AppKind::Telchar, &telchar, &command)?;
             // Telchar joins the bus only when it's given a name, so the
             // default one is given too.
             let name = match name {
@@ -308,6 +379,23 @@ pub fn run(action: Action) -> Result<()> {
                 (bin_var(), tailbus.into_os_string()),
             ];
             match exec(&telchar, &launch.args, &env)? {}
+        }
+        AppKind::Opencode | AppKind::Pi | AppKind::Omp => {
+            let command = match &launch.name {
+                Some(raw) => format!("{APP_NAME} @{raw} {}", launch.app.word()),
+                None => format!("{APP_NAME} {}", launch.app.word()),
+            };
+            let program = crate::setup::find_program(launch.app.word()).with_context(|| {
+                format!(
+                    "can't find the `{}` command; install {} {} or later",
+                    launch.app.word(),
+                    launch.app.title(),
+                    launch.app.floor().expect("native apps have a floor")
+                )
+            })?;
+            check_floor(launch.app, &program, &command)?;
+            let (args, env) = crate::native::prepare(launch.app, name, &launch.args)?;
+            match exec(&program, &args, &env)? {}
         }
     }
 }
@@ -508,6 +596,28 @@ mod tests {
         assert_eq!(version("telchar 1.0"), None);
         assert_eq!(version("telchar 1.0.0.0"), None);
         assert_eq!(version(""), None);
+    }
+
+    #[test]
+    fn an_apps_name_before_its_version_is_skipped() {
+        assert_eq!(parse_version("omp/18.12.3").unwrap().1, "18.12.3");
+        assert_eq!(parse_version("opencode v2.3.2").unwrap().1, "2.3.2");
+        assert_eq!(parse_version("1.7.0\n").unwrap().1, "1.7.0");
+    }
+
+    #[test]
+    fn the_native_apps_have_their_floors() {
+        let meets = |app: AppKind, text: &str| version(text).unwrap() >= app.floor().unwrap();
+        assert!(meets(AppKind::Opencode, "v2.2.0") && meets(AppKind::Opencode, "opencode v2.3.2"));
+        assert!(!meets(AppKind::Opencode, "v2.1.9"));
+        assert!(meets(AppKind::Pi, "1.7.0") && !meets(AppKind::Pi, "1.6.3"));
+        assert!(meets(AppKind::Omp, "omp/18.12.3") && !meets(AppKind::Omp, "omp/18.12.2"));
+        assert!(meets(AppKind::Omp, "omp/19.0.0"));
+        assert_eq!(AppKind::Claude.floor(), None);
+        for word in crate::setup::APPS {
+            let app = AppKind::from_word(word).unwrap();
+            assert_eq!(app.word(), word);
+        }
     }
 
     #[test]
