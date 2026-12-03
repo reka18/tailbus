@@ -227,7 +227,17 @@ enum SetupApp {
         #[arg(long)]
         no_install: bool,
     },
-    /// Everything: the daemon's service and the Claude Code plugin.
+    /// Check Codex is ready for the bus, after installing it.
+    ///
+    /// Codex gets the bus at each `tailbus @NAME codex`, so nothing is written.
+    Codex,
+    /// Check Gemini CLI is ready for the bus, after installing it.
+    ///
+    /// Gemini gets the bus at each `tailbus @NAME gemini`, so nothing is written.
+    Gemini,
+    /// Check Telchar is ready for the bus (1.0.0 or later), after installing it.
+    Telchar,
+    /// Everything: the daemon's service, and each agent app that's installed.
     All,
     /// After a new binary is in place: bring what setup wrote up to it.
     /// Bridges written out in full take its defaults, and the plugin and
@@ -393,10 +403,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Setup { app } => match app {
             SetupApp::Claude { no_install } => setup::claude(&paths, !no_install)?,
-            SetupApp::All => {
-                setup::service_install(&paths, false)?;
-                setup::claude(&paths, true)?;
-            }
+            SetupApp::Codex => setup::setup_app("codex")?,
+            SetupApp::Gemini => setup::setup_app("gemini")?,
+            SetupApp::Telchar => setup::setup_app("telchar")?,
+            SetupApp::All => setup::all(&paths)?,
             SetupApp::Refresh => crate::refresh::run(&paths)?,
         },
         Cmd::Service { command } => match command {

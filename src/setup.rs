@@ -1,4 +1,5 @@
 //! `tailbus setup` and `tailbus service`: wiring tailbus into Claude Code,
+//! checking the other agent apps,
 //! and running the daemon and bridges as services: launchd agents on
 //! macOS, systemd user units on Linux.
 
@@ -395,6 +396,98 @@ fn install_pipe_skill() -> Result<()> {
     }
     write_pipe_skill(&path)?;
     println!("Wrote {}, so /pipe works in every session.", path.display());
+    Ok(())
+}
+
+/// The agent apps `tailbus @NAME <app>` starts, in the order `setup all`
+/// sets them up.
+pub const APPS: [&str; 4] = ["claude", "codex", "gemini", "telchar"];
+
+/// What `tailbus setup <app>` does for an app other than Claude Code:
+/// Codex, Gemini and Telchar get the bus at each launch, so there's nothing
+/// to write. It checks the app is there (and, for Telchar, new enough), and
+/// says how to start it and what it asks the first time.
+pub fn setup_app(name: &str) -> Result<()> {
+    let (title, install) = match name {
+        "codex" => ("Codex", "install Codex"),
+        "gemini" => ("Gemini CLI", "install Gemini CLI"),
+        "telchar" => ("Telchar", "install Telchar 1.0.0 or later"),
+        other => bail!("{APP_NAME} can set up claude, codex, gemini or telchar, not `{other}`"),
+    };
+    let program = find_program(name)
+        .with_context(|| format!("can't find the `{name}` command; {install}"))?;
+    if name == "telchar" {
+        crate::launch::check_telchar(&program, &format!("{APP_NAME} setup telchar"))?;
+    }
+    let version = app_version(&program);
+    println!(
+        "Found {title}{} at {}.",
+        version.map(|v| format!(" ({v})")).unwrap_or_default(),
+        program.display()
+    );
+    println!("Start it on the bus with `{APP_NAME} @NAME {name}`.");
+    match name {
+        "codex" => println!(
+            "The first time, Codex asks you to review {APP_NAME}'s hooks: choose \"Trust all and continue\", or trust them later in /hooks."
+        ),
+        "gemini" => println!(
+            "Gemini runs hooks only in folders it trusts, so trust the folders you start it in."
+        ),
+        _ => println!("`{APP_NAME} @NAME telchar --headless` runs it as a service instead."),
+    }
+    Ok(())
+}
+
+/// The first line of an app's `--version` output, if it gives one.
+fn app_version(program: &Path) -> Option<String> {
+    let out = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    (out.status.success() && !line.is_empty()).then(|| line.to_string())
+}
+
+/// `tailbus setup all`: the daemon's service, then every agent app that's
+/// installed. Apps that aren't are named, with the command for later. It
+/// fails if no app is installed, or if any app's setup failed, after
+/// trying the rest.
+pub fn all(paths: &Paths) -> Result<()> {
+    service_install(paths, false)?;
+    let (mut found, mut missing, mut failed) = (0, Vec::new(), Vec::new());
+    for name in APPS {
+        if find_program(name).is_none() {
+            missing.push(name);
+            continue;
+        }
+        found += 1;
+        let done = if name == "claude" {
+            claude(paths, true)
+        } else {
+            setup_app(name)
+        };
+        if let Err(e) = done {
+            eprintln!("{APP_NAME} setup {name}: {e:#}");
+            failed.push(name);
+        }
+    }
+    if !missing.is_empty() {
+        println!(
+            "Not installed: {}. Install one later, then run `{APP_NAME} setup <app>`.",
+            missing.join(", ")
+        );
+    }
+    if found == 0 {
+        bail!(
+            "the bus is running, but no agent app is installed: install Claude Code, Codex, Gemini CLI or Telchar, then run `{APP_NAME} setup <app>`"
+        );
+    }
+    if !failed.is_empty() {
+        bail!("setup failed for {}", failed.join(", "));
+    }
     Ok(())
 }
 
@@ -1159,5 +1252,24 @@ mod tests {
         assert!(skill.contains(&format!("---\n{}\n", pipe_mark())));
         assert!(skill.contains("Arguments: $ARGUMENTS"));
         assert_eq!(skill.matches("\n---\n").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod setup_app_tests {
+    use super::*;
+
+    #[test]
+    fn setup_refuses_an_app_it_doesnt_know() {
+        let e = setup_app("grok").unwrap_err().to_string();
+        assert!(e.contains("claude, codex, gemini or telchar"), "{e}");
+        assert!(e.contains("`grok`"), "{e}");
+    }
+
+    #[test]
+    fn every_app_setup_knows_is_one_tailbus_can_start() {
+        for name in APPS {
+            assert!(crate::launch::AppKind::from_word(name).is_some(), "{name}");
+        }
     }
 }

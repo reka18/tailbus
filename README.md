@@ -31,33 +31,39 @@ the `acr`, `review` and `review-score` skills, which a session runs itself.
 
 On every machine that should be on the bus, first install
 [Tailscale](https://tailscale.com/download) and sign in to your tailnet (not
-needed for a [local bus](#a-local-bus)). You also need at least one of
-the agent apps tailbus starts:
+needed for a [local bus](#a-local-bus)). You also need at least one of the
+agent apps tailbus starts:
 
 - [Claude Code](https://code.claude.com/docs/en/overview)
 - [Codex](https://developers.openai.com/codex/cli)
 - [Gemini CLI](https://github.com/google-gemini/gemini-cli)
 - [Telchar](https://github.com/reka18/telchar-code) 1.0.0 or later
 
-Only Claude Code needs a setup step, `tailbus setup claude`, which uses the
-`claude` command to add the tailbus plugin. Codex, Gemini and Te**Without Claude Code, or with it installed later.** `tailbus setup all`
-starts the bus and writes the plugin's files, but stops with an error before
-adding the plugin if there's no `claude` command. If you only use Codex,
-Gemini or Telchar, run `tailbus service install` instead; nothing else is
-needed. An app installed later needs no step of its own, except Claude Code:
-nothing adds its plugin on its own once it turns up, so run
-`tailbus setup claude` after installing it. Until then, Claude Code
-sessions don't see the bus.
+Then, with [Homebrew](https://brew.sh) on macOS or Linux:
 
-s setup claude        # add the Claude Code plugin
+```sh
+brew install reka18/tap/tailbus
+tailbus setup all          # the bus, and every agent app that's installed
 ```
 
-**Claude Code installed later.** Without the `claude` command,
-`tailbus setup all` still starts the bus and writes the plugin's files, but
-stops with an error before adding the plugin to Claude Code. Nothing adds it
-on its own once Claude Code turns up, so after installing Claude Code, run
-`tailbus setup claude`. Until then, sessions don't see the bus. If you know
-Claude Code is coming later, run `tailbus service install` now instead.
+or a step at a time:
+
+```sh
+tailbus service install     # run the bus now and at every login: launchd, or systemd --user
+tailbus setup claude        # add the Claude Code plugin
+tailbus setup codex         # or gemini, or telchar: check it's ready for the bus
+```
+
+`tailbus setup all` sets up each app it finds, names the ones it doesn't,
+and fails only if it finds none (after starting the bus) or an app's setup
+fails. For Claude Code, setup adds the tailbus plugin. Codex, Gemini and
+Telchar get the bus each time `tailbus @name <app>` starts them, so their
+setup writes nothing: it checks the app is installed (and that Telchar is
+1.0.0 or later) and says what the app asks the first time.
+
+**An app installed after tailbus.** Run `tailbus setup <app>` for it:
+`claude`, `codex`, `gemini` or `telchar`. Nothing notices a new app on its
+own. Claude Code sessions don't see the bus until its plugin is added.
 
 On Debian or Ubuntu, tailbus is also in reka18's
 [apt repository](https://github.com/reka18/apt). Set it up once, then

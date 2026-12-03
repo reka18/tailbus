@@ -119,10 +119,12 @@ pub fn parse(args: &[OsString]) -> Option<Result<Action>> {
         return Some(Ok(Action::Start(Launch::new(None, app, &args[1..]))));
     }
     // A bare word before an app's name: a name left unmarked, or one of
-    // tailbus's commands followed by an app. Neither is run as written.
+    // tailbus's commands followed by an app. Neither is run as written,
+    // except `setup`, whose argument is an app.
     if let Some(app) = second.and_then(AppKind::from_word)
         && !first.starts_with('-')
         && first != "help"
+        && first != "setup"
     {
         let name = util::as_agent_name(first);
         return Some(Err(anyhow::anyhow!(
@@ -207,7 +209,7 @@ fn parse_version(out: &str) -> Option<(Version, String)> {
 
 /// Refuses a Telchar older than the floor, or one whose version can't be
 /// read. `command` is how the launch was written, for the message.
-fn check_telchar(telchar: &Path, command: &str) -> Result<()> {
+pub(crate) fn check_telchar(telchar: &Path, command: &str) -> Result<()> {
     let out = std::process::Command::new(telchar)
         .arg("--version")
         .stdin(Stdio::null())
@@ -439,6 +441,14 @@ mod tests {
     fn a_command_followed_by_an_app_is_refused_not_run() {
         let err = refused(&["status", "claude"]);
         assert!(err.contains("@status claude"), "{err}");
+    }
+
+    #[test]
+    fn setup_takes_an_app_and_goes_to_tailbus() {
+        for app in ["claude", "codex", "gemini", "telchar"] {
+            assert!(launch(&["setup", app]).is_none(), "{app}");
+        }
+        assert!(launch(&["setup", "claude", "--no-install"]).is_none());
     }
 
     #[test]
