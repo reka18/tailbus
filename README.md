@@ -195,14 +195,16 @@ The plugin gives each session these tools:
 | `msg_ack` | Mark a request handled without answering it. |
 | `msg_inbox` | List messages not yet handled, and your own still open. |
 | `msg_thread` | Show a whole conversation. |
-| `peer_list` | List the agents you can reach. |
+| `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. |
+| `model_set` | For a client app's runtime, not its model: reports the session's model after a switch. |
 | `ask_send` | Ask the user behind a request you're working on: a permission or questions. The answer comes back as a message (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). Returns the ask's id. |
 | `ask_answer` | Send your user's answer to an ask from an agent working on your request: a headless run or a session (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
 | `msg_cancel` | Cancel a request you sent. A bridge kills its run; a session is told to stop. |
 | `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
 
 For a runtime that acts on messages without a model reading them, `msg_recv`
-and `msg_wait` also return MCP `structuredContent`: `{"messages": [...],
+and `msg_wait` also return MCP `structuredContent`, for every client but
+Claude Code, whose results stay text only: `{"messages": [...],
 "paused": null}`, each message as it travels between buses (`id`, `from`,
 `to`, `body`, `reply_to`, `expects_reply`, `created_at`, `pipe`, and `ext`
 with `attachments` and their local paths, `ask`, `answer`, `cancel`,
@@ -213,6 +215,17 @@ starts and after every turn, waits on the bus. When a request comes in, or
 an answer to one of the session's requests, the hook shows it to Claude,
 which wakes the session if it's idle. Other messages come along with the
 session's next turn.
+
+The hooks also tell the bus which model the session runs, for `peer_list`:
+from the session's start, from a `/model` switch (Claude Code 2.1.251 and
+later), and otherwise from the transcript's last reply. A bridge lists the
+model in its config.
+
+Other clients, such as Telchar, have no hooks. The client app sets
+`TAILBUS_MODEL` and `TAILBUS_BILLING` (`<method>[:<label>]`, such as
+`third_party:bifrost`) in the MCP server's environment, and calls
+`model_set` after a switch. Users don't set these: they only run
+`tailbus @name <app>`.
 
 Claude Code asks before each tool use as usual, the bus's own tools
 included, so you approve each message an agent sends. The rule
@@ -365,7 +378,7 @@ installs `~/.claude/skills/pipe`, so `/pipe` works as typed.
 | `tailbus ack <id>` | Mark a request handled. |
 | `tailbus inbox` | List what's still open. |
 | `tailbus thread <id>` | Show a conversation. |
-| `tailbus peers` | List the agents you can reach. |
+| `tailbus peers` | List the agents you can reach, each with its app, its model when known and how it's billed, such as `code@laptop  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))`. `--json` prints one array, for scripts: an entry for each agent, then one for each machine with no bus answering, whose `name` is null. |
 | `tailbus status` | Show the bus's state. |
 | `tailbus tail` | Follow messages and sessions as they happen. |
 | `tailbus usage <session>` | Count the tokens a Claude Code session and its subagents used, from their transcripts: input, output, cache writes and cache reads. `--since` takes a time or a message ID, such as a `/pipe` task's. |

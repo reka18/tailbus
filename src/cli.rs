@@ -131,7 +131,12 @@ enum Cmd {
         command: AgentCmd,
     },
     /// List the agents you can reach.
-    Peers,
+    Peers {
+        /// Print one JSON array: each agent, then each machine without a
+        /// bus answering.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the daemon's state.
     Status,
     /// Follow the daemon's log of messages and sessions.
@@ -204,6 +209,7 @@ enum HookCmd {
     Permission,
     ToolDone,
     Subagent,
+    ModelSwitch,
 }
 
 #[derive(Subcommand)]
@@ -361,6 +367,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::Permission => hook::permission(&socket, explicit),
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Subagent => hook::subagent(&socket, explicit),
+                HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
             };
         }
         Cmd::Setup { app } => match app {
@@ -586,9 +593,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print!("{}", format::peers(&peers));
             }
         },
-        Cmd::Peers => {
+        Cmd::Peers { json } => {
             let peers: Peers = local::call(&socket, &Request::Peers)?;
-            print!("{}", format::peers(&peers));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&format::peers_json(&peers))?
+                );
+            } else {
+                print!("{}", format::peers(&peers));
+            }
         }
         Cmd::Status => {
             let s: Status = local::call(&socket, &Request::Status)?;
