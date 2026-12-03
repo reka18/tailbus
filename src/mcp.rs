@@ -730,8 +730,8 @@ const BILLING_METHODS: &[&str] = &[
 ];
 
 /// `<method>[:<label>]`, such as `api_key` or `third_party:bifrost`. The
-/// label shows after the method, as a subscription does: `billed to
-/// third_party (bifrost)`.
+/// label goes where a subscription does; a third party's shows first:
+/// `billed to bifrost (third party)`.
 fn parse_billing(value: &str) -> Result<Billing, String> {
     let (method, label) = match value.trim().split_once(':') {
         Some((m, l)) => (m.trim(), Some(l.trim())),
@@ -1327,7 +1327,7 @@ mod tests {
         };
         assert_eq!(held.model.as_deref(), Some("glm-5.1"));
         let billing = held.billing.unwrap();
-        assert_eq!(billing.to_string(), "third_party (bifrost)");
+        assert_eq!(billing.to_string(), "bifrost (third party)");
         // The runtime reports a switch.
         let said = server
             .call_tool("model_set", &json!({"model": "kimi-k3"}), "k")

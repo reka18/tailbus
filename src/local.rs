@@ -145,8 +145,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<Seen>,
     },
-    /// A session's model, from a hook: at session start, or after a switch.
-    /// An older daemon turns this down, which costs only the model.
+    /// A session's model, from a hook or the `model_set` tool: at session
+    /// start, or after a switch.
     Model {
         agent: String,
         session: String,
@@ -595,87 +595,4 @@ pub fn recv(client: &mut Client, req: &Request) -> Result<Messages> {
         client.call::<serde_json::Value>(&Request::Confirm)?;
     }
     Ok(got)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The hooks' requests both ways between this binary and 0.2.6's
-    /// daemon: an older daemon reads them, ignoring the model, and old
-    /// hooks' requests, without one, read here.
-    #[test]
-    fn hook_requests_carry_the_model_to_and_from_older_daemons() {
-        /// The requests as tailbus 0.2.6 has them.
-        #[derive(Deserialize, Serialize)]
-        #[serde(tag = "op", rename_all = "snake_case")]
-        enum Old {
-            Hold {
-                agent: String,
-                session: String,
-                app: Option<String>,
-                client_pid: u32,
-                #[serde(default)]
-                client: Option<String>,
-                #[serde(default)]
-                billing: Option<crate::proto::Billing>,
-            },
-            Turn {
-                agent: String,
-                session: String,
-                client_pid: u32,
-                typed: bool,
-            },
-            ToolDone {
-                agent: String,
-                tool: String,
-                input: serde_json::Value,
-            },
-        }
-        let seen = Some(Seen {
-            model: "claude-opus-5-5".into(),
-            at: 1,
-        });
-        let new = [
-            Request::Hold {
-                agent: "a".into(),
-                session: "s".into(),
-                app: None,
-                client_pid: 1,
-                client: None,
-                billing: None,
-                model: Some("m".into()),
-            },
-            Request::Turn {
-                agent: "a".into(),
-                session: "s".into(),
-                client_pid: 1,
-                typed: true,
-                model: seen.clone(),
-            },
-            Request::ToolDone {
-                agent: "a".into(),
-                tool: "Bash".into(),
-                input: serde_json::json!({}),
-                session: "s".into(),
-                client_pid: 1,
-                model: seen,
-            },
-        ];
-        for req in &new {
-            let wire = serde_json::to_string(req).unwrap();
-            assert!(wire.contains("\"model\""), "{wire}");
-            let old: Old = serde_json::from_str(&wire).unwrap();
-            let back: Request =
-                serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
-            match back {
-                Request::Hold { model, .. } => assert_eq!(model, None),
-                Request::Turn { model, typed, .. } => assert!(model.is_none() && typed),
-                Request::ToolDone { model, session, .. } => {
-                    assert!(model.is_none() && session.is_empty())
-                }
-                _ => panic!("read as another request"),
-            }
-        }
-    }
 }

@@ -20,8 +20,9 @@ Each entry says what was decided, why, and what it costs or rules out.
   (`<method>[:<label>]`, with `claude auth status`'s methods) and
   `TAILBUS_MODEL` at start, and a new `model_set` tool reports a switch.
   The billing wins over `claude auth status`, for any app. An unknown
-  method is ignored with a note on stderr. The label shows like a
-  subscription: `billed to third_party (bifrost)`.
+  method is ignored with a note on stderr. A third party's label names
+  it: `billed to bifrost (third party)`. Others show like a
+  subscription, as `claude.ai (max)` does.
 - **Why:** Telchar and other non-Claude clients have no hooks and no
   `claude auth status`, so peers saw neither their model nor their
   billing. Ray approved client-reported billing; the interface was
@@ -39,8 +40,7 @@ Each entry says what was decided, why, and what it costs or rules out.
   transcript's last reply, read from the file's last 512 KB. Each report
   carries a time, and a newer one wins, so a reply from before a switch
   can't undo it. A bridge sends its configured model when it claims its
-  name. Anything else lists no model. The field is optional both ways,
-  so 0.2.6 and this version read each other's agent lists and requests.
+  name. Anything else lists no model.
 - **Why:** choosing who to hand work to depends on what model they run,
   and the MCP server can't know: Claude Code doesn't tell it, and
   `$ANTHROPIC_MODEL` doesn't follow `/model`.

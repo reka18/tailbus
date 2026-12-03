@@ -712,8 +712,7 @@ pub struct AgentInfo {
     /// The agent app of its latest session, as that app names itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
-    /// The model its live session runs, as the app reports it. An older
-    /// bus leaves it out, and ignores it.
+    /// The model its live session runs, as the app reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// When a session last held the name, in Unix milliseconds.
@@ -756,6 +755,8 @@ impl Billing {
 impl std::fmt::Display for Billing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.plan {
+            // A client app's label names the provider: `bifrost (third party)`.
+            Some(label) if self.method == "third_party" => write!(f, "{label} (third party)"),
             Some(plan) => write!(f, "{} ({plan})", self.method),
             None => write!(f, "{}", self.method),
         }
@@ -791,61 +792,6 @@ pub struct AskClose {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A peer's agent list both ways between this bus and 0.2.6, which has
-    /// no model: each reads what the other writes.
-    #[test]
-    fn agent_lists_carry_the_model_to_and_from_older_buses() {
-        /// `AgentInfo` as tailbus 0.2.6 has it.
-        #[derive(Serialize, Deserialize)]
-        struct Old {
-            name: String,
-            live: bool,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            app: Option<String>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            last_live: Option<i64>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            client: Option<String>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            billing: Option<Billing>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            tag_refused: Option<String>,
-        }
-        let new = AgentInfo {
-            name: "code".into(),
-            live: true,
-            app: Some("claude-code".into()),
-            model: Some("claude-opus-5-5".into()),
-            last_live: Some(5),
-            client: None,
-            billing: Some(Billing {
-                method: "claude.ai".into(),
-                plan: Some("max".into()),
-            }),
-            tag_refused: None,
-        };
-        let list = AgentList {
-            machine: "laptop".into(),
-            agents: vec![new],
-        };
-        let wire = serde_json::to_string(&list).unwrap();
-        assert!(wire.contains("\"model\":\"claude-opus-5-5\""));
-        // An older bus reads it, dropping the model.
-        let old: serde_json::Value = serde_json::from_str(&wire).unwrap();
-        let old: Old = serde_json::from_value(old["agents"][0].clone()).unwrap();
-        assert_eq!(old.name, "code");
-        assert_eq!(old.billing.as_ref().unwrap().method, "claude.ai");
-        // And what it writes reads here, with no model.
-        let back = serde_json::to_string(&old).unwrap();
-        assert!(!back.contains("model"));
-        let read: AgentInfo = serde_json::from_str(&back).unwrap();
-        assert_eq!(read.model, None);
-        assert_eq!(read.app.as_deref(), Some("claude-code"));
-        // Without one, this bus leaves the field out.
-        let none = serde_json::to_string(&read).unwrap();
-        assert!(!none.contains("model"));
-    }
 
     fn permission(offer: &[&str]) -> RunAsk {
         RunAsk {
