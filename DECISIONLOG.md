@@ -14,6 +14,27 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-03: Every agent app has a setup command
+
+- **Decision:** `tailbus setup codex`, `tailbus setup gemini` and
+  `tailbus setup telchar` join `tailbus setup claude`, so the rule is the
+  same for every app: install it, then run `tailbus setup <app>`, including
+  for an app installed after tailbus. Codex, Gemini and Telchar get the bus
+  at each launch, so their setup writes nothing; it checks the app is on
+  the machine (Telchar 1.0.0 or later) and says what it asks the first
+  time. `tailbus setup all` starts the service, then sets up each app it
+  finds and names the rest; it fails only when it finds none, or an app's
+  setup fails, after trying the others. The launcher passes `setup <app>`
+  through instead of refusing it as a name without `@`, which since #53 had
+  refused `tailbus setup claude` too.
+- **Why:** Ray: "Any provider added after tailbus needs the command." One
+  rule is easier to document and follow than "only Claude Code needs a
+  step", and it gives a place to check versions and first-run steps before
+  the first launch.
+- **Cost:** three commands that mostly check, and `setup all` no longer
+  fails on a machine without Claude Code. A launch still works without
+  setup; setup doesn't gate it.
+
 ## 2026-12-02: Codex and Gemini run in a tailbus terminal
 
 - **Decision:** `tailbus @name codex|gemini [args]` runs the app on a
