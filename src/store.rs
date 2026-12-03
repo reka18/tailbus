@@ -873,12 +873,18 @@ impl Store {
     }
 
     /// What `agent` is still owed: messages queued here, messages that
-    /// expect a reply and haven't had one, and failures since `since`.
+    /// expect a reply and haven't had one, and failures since `since`. A
+    /// cancel whose request is closed (answered, handled, cancelled or
+    /// expired) owes nothing more, whether or not its recipient ever
+    /// confirms it: an agent that never comes back never will.
     pub fn open_outgoing(&self, agent: &str, since: i64) -> Result<Vec<Outgoing>> {
         let mut stmt = self.db.prepare(&format!(
             "SELECT {OUTGOING} FROM sent WHERE agent = ?1 AND (
                 state = 'queued'
-                OR (expects_reply AND state IN ('stored', 'delivered'))
+                OR (expects_reply AND state IN ('stored', 'delivered')
+                    AND NOT (json_extract(ext, '$.cancel') IS NOT NULL
+                        AND EXISTS (SELECT 1 FROM sent r WHERE r.id = sent.reply_to
+                            AND r.state IN ('acknowledged', 'failed', 'stale'))))
                 OR (state IN ('failed', 'stale') AND updated_at >= ?2))
              ORDER BY created_at"
         ))?;
@@ -1239,6 +1245,40 @@ mod tests {
             s.outgoing("a").unwrap().unwrap().state,
             SendState::Acknowledged
         );
+    }
+
+    #[test]
+    fn a_cancel_owes_nothing_once_its_request_is_closed() {
+        let s = Store::memory();
+        let mut request = msg("r", "api@here", "gone@there", None);
+        request.expects_reply = true;
+        s.record_sent(&request, SendState::Stored, 1).unwrap();
+        let mut cancel = msg("c", "api@here", "gone@there", Some("r"));
+        cancel.expects_reply = true;
+        cancel.ext = Some(Box::new(crate::proto::Extras {
+            cancel: Some("r".into()),
+            ..crate::proto::Extras::default()
+        }));
+        s.record_sent(&cancel, SendState::Stored, 2).unwrap();
+        let ids = |s: &Store| -> Vec<String> {
+            s.open_outgoing("api", 0)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.msg.id)
+                .collect()
+        };
+        // While the request is open, so is its cancel: a bridge answers it.
+        assert_eq!(ids(&s), ["r", "c"]);
+        // The recipient's bus marks the request handled when it takes the
+        // cancel; the cancel itself is never answered.
+        s.set_send_state("r", SendState::Acknowledged, None, 3)
+            .unwrap();
+        assert_eq!(ids(&s), Vec::<String>::new());
+        // An ordinary reply-expecting message to the same request stays.
+        let mut follow = msg("f", "api@here", "gone@there", Some("r"));
+        follow.expects_reply = true;
+        s.record_sent(&follow, SendState::Stored, 4).unwrap();
+        assert_eq!(ids(&s), ["f"]);
     }
 
     #[test]

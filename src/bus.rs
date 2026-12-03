@@ -1555,7 +1555,7 @@ impl Bus {
             if stored == Stored::New
                 && let Some(r) = &cancels
             {
-                self.cancelled(r, now)?;
+                self.cancelled(r, &arriving.id, now)?;
             }
             if stored == Stored::UnknownAgent {
                 bail!(
@@ -1564,7 +1564,8 @@ impl Bus {
                     me.machine
                 );
             }
-            self.db().record_sent(msg, SendState::Stored, now)?;
+            // As it arrived: a cancel a session takes expects no reply.
+            self.db().record_sent(&arriving, SendState::Stored, now)?;
             self.notify();
             let warning = self
                 .agent_list()?
@@ -1777,12 +1778,15 @@ impl Bus {
         Ok(Some(r))
     }
 
-    /// Marks request `r` cancelled, which handles it: its sender hears so.
-    fn cancelled(&self, r: &str, now: i64) -> Result<()> {
+    /// Marks request `r` cancelled, which handles it, and handles the cancel
+    /// `cancel` too, since a session never answers one: its sender hears
+    /// both, so neither stays open with it.
+    fn cancelled(&self, r: &str, cancel: &str, now: i64) -> Result<()> {
         let sender = self.db().incoming(r)?.map(|m| m.msg.from);
         self.db().cancel_incoming(r, now)?;
         if let Some(sender) = sender {
             self.receipt(&sender, r, SendState::Acknowledged)?;
+            self.receipt(&sender, cancel, SendState::Acknowledged)?;
             self.event(format!("{sender}: cancelled {r}"));
         }
         Ok(())
@@ -2297,7 +2301,7 @@ impl Bus {
             if stored == Stored::New
                 && let Some(r) = &cancels
             {
-                self.cancelled(r, now)?;
+                self.cancelled(r, &msg.id, now)?;
             }
             match stored {
                 Stored::UnknownAgent => {
@@ -4149,6 +4153,15 @@ pub(crate) mod tests {
         assert_eq!(
             bus.own_outgoing("api", &request.id).unwrap().state,
             SendState::Acknowledged
+        );
+        // Nothing stays open for api: not the request, and not the cancel,
+        // which a session never answers.
+        let open = bus.db().open_outgoing("api", 0).unwrap();
+        assert!(
+            open.iter()
+                .all(|o| o.msg.id != cancel.id && o.msg.id != request.id),
+            "{:?}",
+            open.iter().map(|o| &o.msg.id).collect::<Vec<_>>()
         );
         assert!(
             bus.db()
