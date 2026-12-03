@@ -18,6 +18,7 @@ mod daemon;
 mod door;
 mod format;
 mod hook;
+mod launch;
 mod local;
 mod mcp;
 mod net;
