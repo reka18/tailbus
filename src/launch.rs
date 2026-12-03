@@ -273,12 +273,23 @@ fn parse_version(out: &str) -> Option<(Version, String)> {
     })
 }
 
-/// Refuses an app older than its floor, or one whose version can't be
-/// read. `command` is how the launch was written, for the message. An app
-/// with no floor passes.
-pub(crate) fn check_floor(app_kind: AppKind, program: &Path, command: &str) -> Result<()> {
+/// What an app's `--version` says about its floor.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Floor {
+    /// No floor, or a release at or above it.
+    Met,
+    /// A version below the floor, as the app printed it.
+    Below(String),
+    /// `--version` exited with an error: its exit status and output.
+    Failed(String),
+    /// `--version` ran, but printed no version: its output.
+    NoVersion(String),
+}
+
+/// Runs an app's `--version` and compares it with the app's floor.
+pub(crate) fn floor_status(app_kind: AppKind, program: &Path) -> Result<Floor> {
     let Some(floor) = app_kind.floor() else {
-        return Ok(());
+        return Ok(Floor::Met);
     };
     let out = std::process::Command::new(program)
         .arg("--version")
@@ -286,15 +297,35 @@ pub(crate) fn check_floor(app_kind: AppKind, program: &Path, command: &str) -> R
         .stderr(Stdio::null())
         .output()
         .with_context(|| format!("running {} --version", program.display()))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let need = format!("{} {floor} or later", app_kind.title());
-    match parse_version(&text) {
-        Some((version, _)) if out.status.success() && version >= floor => Ok(()),
-        Some((_, shown)) => bail!("{command} needs {need}; this is {shown}"),
-        None => bail!(
-            "{command} needs {need}, and `{} --version` didn't say which it is: {:?}",
-            program.display(),
-            text.trim()
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() {
+        return Ok(Floor::Failed(format!("{}: {text:?}", out.status)));
+    }
+    Ok(match parse_version(&text) {
+        Some((version, _)) if version >= floor => Floor::Met,
+        Some((_, shown)) => Floor::Below(shown),
+        None => Floor::NoVersion(text),
+    })
+}
+
+/// Refuses an app older than its floor, or one whose version can't be
+/// read. `command` is how the launch was written, for the message. An app
+/// with no floor passes.
+pub(crate) fn check_floor(app_kind: AppKind, program: &Path, command: &str) -> Result<()> {
+    let need = match app_kind.floor() {
+        Some(floor) => format!("{} {floor} or later", app_kind.title()),
+        None => return Ok(()),
+    };
+    match floor_status(app_kind, program)? {
+        Floor::Met => Ok(()),
+        Floor::Below(shown) => bail!("{command} needs {need}; this is {shown}"),
+        Floor::Failed(why) => bail!(
+            "{command} needs {need}, and `{} --version` failed ({why}), so its version is unknown",
+            program.display()
+        ),
+        Floor::NoVersion(text) => bail!(
+            "{command} needs {need}, and `{} --version` didn't say which it is: {text:?}",
+            program.display()
         ),
     }
 }
@@ -428,6 +459,55 @@ fn exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn version_script(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tb-floor-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    // M7 and O11a (#62 review): what `--version` says sorts an app as at its
+    // floor, below it, failing, or printing no version at all.
+    #[cfg(unix)]
+    #[test]
+    fn floor_status_tells_old_failing_and_versionless_apps_apart() {
+        let cases = [
+            ("met", "echo 1.7.0", Floor::Met),
+            ("below", "echo 1.5.2", Floor::Below("1.5.2".into())),
+            (
+                "digits",
+                "echo 3.14159265358979",
+                Floor::NoVersion("3.14159265358979".into()),
+            ),
+        ];
+        for (name, body, want) in cases {
+            let app = version_script(name, body);
+            assert_eq!(floor_status(AppKind::Pi, &app).unwrap(), want, "{name}");
+            let _ = std::fs::remove_dir_all(app.parent().unwrap());
+        }
+        let app = version_script("failed", "echo 2.3.2; exit 1");
+        assert!(matches!(
+            floor_status(AppKind::Opencode, &app).unwrap(),
+            Floor::Failed(_)
+        ));
+        let err = check_floor(AppKind::Opencode, &app, "tailbus @x opencode")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--version` failed") && !err.contains("this is 2.3.2"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(app.parent().unwrap());
+        assert_eq!(
+            floor_status(AppKind::Codex, Path::new("/nonexistent")).unwrap(),
+            Floor::Met
+        );
+    }
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()

@@ -475,10 +475,18 @@ fn app_version(program: &Path) -> Option<String> {
 /// trying the rest.
 pub fn all(paths: &Paths) -> Result<()> {
     service_install(paths, false)?;
-    let (mut found, mut missing, mut failed) = (0, Vec::new(), Vec::new());
+    let (mut found, mut missing, mut skipped, mut failed) = (0, Vec::new(), Vec::new(), Vec::new());
     for name in APPS {
         if find_program(name).is_none() {
             missing.push(name);
+            continue;
+        }
+        // A program of the same name that isn't the app (Debian's `pi`
+        // prints the digits of pi) is passed over with a note, not a
+        // failure. A real app below its floor still fails.
+        if let Some(why) = not_the_app(name) {
+            println!("{APP_NAME} setup all: skipping `{name}`: {why}");
+            skipped.push(name);
             continue;
         }
         found += 1;
@@ -498,6 +506,12 @@ pub fn all(paths: &Paths) -> Result<()> {
             missing.join(", ")
         );
     }
+    if !skipped.is_empty() {
+        println!(
+            "Skipped: {}. If one of them is the app, run `{APP_NAME} setup <app>` to see why.",
+            skipped.join(", ")
+        );
+    }
     if found == 0 {
         bail!(
             "the bus is running, but no agent app is installed: install Claude Code, Codex, Gemini CLI, Telchar, opencode, pi or omp, then run `{APP_NAME} setup <app>`"
@@ -507,6 +521,22 @@ pub fn all(paths: &Paths) -> Result<()> {
         bail!("setup failed for {}", failed.join(", "));
     }
     Ok(())
+}
+
+/// Why the program called `name` on this machine looks like something other
+/// than that app: its `--version` ran and printed no version at all. `None`
+/// when it is the app, or when that can't be told; then setup checks it.
+fn not_the_app(name: &str) -> Option<String> {
+    let app_kind = crate::launch::AppKind::from_word(name)?;
+    let program = find_program(name)?;
+    match crate::launch::floor_status(app_kind, &program).ok()? {
+        crate::launch::Floor::NoVersion(text) => Some(format!(
+            "`{} --version` printed no version ({text:?}), so it doesn't look like {}",
+            program.display(),
+            app_kind.title()
+        )),
+        _ => None,
+    }
 }
 
 pub fn find_claude() -> Result<PathBuf> {
