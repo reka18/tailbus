@@ -210,10 +210,15 @@ started ends. Your own config, settings and extensions aren't changed:
   tailbus's MCP server. The MCP server goes in `OPENCODE_CONFIG_CONTENT`
   and the plugin in `OPENCODE_CLI_CONFIG_CONTENT`, added to yours if you
   set them. A tailbus launch refuses `--server`. Plain `opencode` keeps
-  the shared service.
+  the shared service. **opencode can't see what you're typing:** 2.3.2
+  gives a plugin no way to read the prompt, so a wake can arrive while
+  you type in a session. It waits while a turn runs, while a permission
+  dialog is open, and while no session is on screen, such as the home
+  screen, where it never starts a session of its own.
 - **pi** (1.7.0 or later) gets the extension with `-e`, which adds
-  tailbus's MCP server for the session unless your `mcp.json` already
-  names one `tailbus`.
+  tailbus's MCP server for the session. If your own `mcp.json` names a
+  server `tailbus`, pi uses yours instead; it's started with the
+  session's tailbus variables all the same, unless it sets them itself.
 - **omp** (18.12.3 or later) gets an extension package with `-e`, with
   tailbus's MCP server in the `mcp.json` beside it.
 
