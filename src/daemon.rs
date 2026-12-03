@@ -21,7 +21,7 @@ use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::local::{
     self, AgentStatus, Awaited, BRIDGE_SESSION, Events, Held, Hello, Item, Messages, Request,
-    Status, Thread, Verdict, Woken,
+    Status, Thread, Verdict, Waiting, Waits, Woken,
 };
 use crate::net;
 use crate::permission;
@@ -417,6 +417,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             client_pid,
             client,
             billing,
+            model,
         } => match bus.hold(
             &agent,
             &Claim {
@@ -425,6 +426,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
                 client_pid,
                 client: client.as_deref(),
                 billing: billing.as_ref(),
+                model: model.as_deref(),
             },
         )? {
             Err(reason) => conn.write(&Held {
@@ -581,7 +583,11 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             agent,
             session,
             client_pid,
+            model,
         } => {
+            if let Some(seen) = model {
+                bus.saw_model(&agent, &session, client_pid, seen);
+            }
             let (token, session) = match bus.add_waiter(&agent, &session, client_pid)? {
                 Ok(granted) => granted,
                 Err(reason) => return Ok(conn.write(&Woken::Refused { reason })?),
@@ -608,8 +614,12 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             session,
             client_pid,
             typed,
+            model,
         } => {
             check_name(&agent)?;
+            if let Some(seen) = model {
+                bus.saw_model(&agent, &session, client_pid, seen);
+            }
             let Some(session) = bus.turn(&agent, &session, client_pid, typed) else {
                 return Ok(conn.write(&Messages::default())?);
             };
@@ -654,9 +664,29 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             bus.perm_close(&id);
             conn.write(&Verdict { output: verdict? })?;
         }
-        Request::ToolDone { agent, tool, input } => {
+        Request::ToolDone {
+            agent,
+            tool,
+            input,
+            session,
+            client_pid,
+            model,
+        } => {
             check_name(&agent)?;
+            if let Some(seen) = model {
+                bus.saw_model(&agent, &session, client_pid, seen);
+            }
             bus.tool_done(&agent, &tool, &serde_json::to_string(&input)?);
+            conn.write(&serde_json::json!({}))?;
+        }
+        Request::Model {
+            agent,
+            session,
+            client_pid,
+            model,
+        } => {
+            check_name(&agent)?;
+            bus.saw_model(&agent, &session, client_pid, model);
             conn.write(&serde_json::json!({}))?;
         }
         Request::Subagent {
@@ -673,6 +703,44 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             conn.write(&Verdict {
                 output: refused.map(|why| permission::refuse_tool(&why)),
             })?;
+        }
+        Request::Pending {
+            agent,
+            session,
+            known,
+            wait_secs,
+        } => {
+            check_name(&agent)?;
+            let ids = |found: &[Incoming]| -> Vec<Waits> {
+                found
+                    .iter()
+                    .map(|m| Waits {
+                        id: m.msg.id.clone(),
+                        from: m.msg.from.clone(),
+                    })
+                    .collect()
+            };
+            let deadline = Instant::now() + Duration::from_secs(wait_secs.min(MAX_WAIT));
+            let changed = bus.wait_until(
+                deadline,
+                || {
+                    let now = ids(&bus.waking(&agent, &session)?);
+                    let same =
+                        now.len() == known.len() && now.iter().zip(&known).all(|(w, k)| &w.id == k);
+                    Ok((!same).then_some(now))
+                },
+                || conn.gone(),
+            )?;
+            let messages = match changed {
+                Some(now) => now,
+                None => ids(&bus.waking(&agent, &session)?),
+            };
+            conn.write(&Waiting { messages })?;
+        }
+        Request::TurnEnded { agent } => {
+            check_name(&agent)?;
+            bus.turn_ended(&agent)?;
+            conn.write(&serde_json::json!({}))?;
         }
         Request::Confirm => bail!("there's nothing to confirm"),
         Request::Ack { agent, id } => {
@@ -987,6 +1055,8 @@ mod tests {
             json!({ "op": "progress", "agent": "api", "reply_to": id, "body": "half" }),
             json!({ "op": "ack", "agent": "api", "id": id }),
             json!({ "op": "inbox", "agent": "api" }),
+            json!({ "op": "pending", "agent": "api", "session": "s", "wait_secs": 0 }),
+            json!({ "op": "turn_ended", "agent": "api" }),
         ]
     }
 
@@ -1022,6 +1092,33 @@ mod tests {
             &r.call(json!({ "op": "agents" }), Some(&other.owner())),
             "isn't this bus's",
         );
+    }
+
+    #[test]
+    fn a_terminal_watches_what_may_wake_its_session_without_taking_it() {
+        let r = rig();
+        let api = r.token("api");
+        let pending = |known: Value, wait: u64| {
+            let req = json!({ "op": "pending", "agent": "api", "session": "s", "known": known, "wait_secs": wait });
+            ok(&r.call(req, Some(&api))).clone()
+        };
+        // Nothing waiting, nothing changing: the wait runs out.
+        let started = Instant::now();
+        assert_eq!(pending(json!([]), 1)["messages"], json!([]));
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let id = r.ask("web", "api");
+        let got = pending(json!([]), 30);
+        assert_eq!(got["messages"], json!([{ "id": id, "from": "web@here" }]));
+        // Unchanged since: the same list after the wait, and still not taken.
+        assert_eq!(pending(json!([id]), 0)["messages"][0]["id"], id.as_str());
+        assert_eq!(r.bus.inbox("api").unwrap().incoming[0].state, "new");
+        // Once the session takes it, it no longer waits.
+        let mut c = r.raw();
+        let req = json!({ "op": "recv", "agent": "api", "session": "s", "max": 5, "wait_secs": 0 });
+        ok(&c.call(req, Some(&api)));
+        ok(&c.call(json!({ "op": "confirm" }), None));
+        assert_eq!(pending(json!([id]), 30)["messages"], json!([]));
+        ok(&r.call(json!({ "op": "turn_ended", "agent": "api" }), Some(&api)));
     }
 
     #[test]

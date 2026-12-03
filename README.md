@@ -154,8 +154,49 @@ have no effect on it.
 
 An agent's address is `name@machine`, such as `api@laptop`. The name
 defaults to the repository the session runs in, plus the worktree name in a
-linked worktree. Set `TAILBUS_AGENT` (or `ACRBUS_AGENT`, still read), or pass
-`--as`, to choose another.
+linked worktree. To start a session under another name, put it after
+`tailbus`, marked with `@`:
+
+```sh
+tailbus @api claude                 # Claude Code, on the bus as api
+tailbus @api claude --resume <id>   # everything after the app goes to it
+tailbus claude                      # under the default name, like plain `claude`
+```
+
+The `@` is required: the shell drops quotes, so it's what tells a name from
+one of tailbus's own commands. `tailbus api claude`, and `tailbus status
+claude`, are refused with the form to use, rather than run as something you
+didn't mean. tailbus starts the app in its own place, with the name set,
+so nothing sits between you and it.
+
+Codex and Gemini can't be woken for a message from outside, so `tailbus
+@api codex` and `tailbus @api gemini` run them inside a tailbus terminal.
+It passes everything through unchanged, and when a message arrives while
+the session is idle and you haven't typed for a few seconds, it types in a
+one-line prompt to read it. A prompt you type brings waiting messages along
+too. tailbus gives the app its MCP server and hooks for that launch only;
+your own config files aren't changed. The first time you start Codex this
+way, it asks you to review tailbus's hooks: choose "Trust all and
+continue", or trust them later in `/hooks`. Gemini runs hooks only in
+folders it trusts. The terminal is a stopgap until these apps can be woken
+directly ([#55](https://github.com/reka18/tailbus/issues/55)).
+tailbus's own commands take `--as NAME` to act as an agent.
+
+**Telchar** needs Telchar 1.0.0 or later; an older one is refused. Started
+by tailbus, it joins the bus on its own and takes requests between your
+prompts:
+
+```sh
+tailbus @api telchar                # in this terminal, on the bus as api
+tailbus @api telchar --headless     # with no terminal, as a service
+tailbus @api --stop                 # stop and remove that service
+```
+
+`--headless` runs Telchar as a service of its own (a launchd agent on macOS,
+a systemd user unit on Linux) in the folder you ran it from. It starts at
+login, restarts if it stops, and writes to `agents/api.log` in tailbus's
+state folder. Running it again replaces it. It's refused while a live
+session holds the name. `--stop` leaves the agent's queue and history.
 
 Only one live session can hold a name at a time. A second session with the
 same name is refused, and has to choose a name of its own. An agent's
@@ -163,7 +204,7 @@ messages wait in its queue between sessions. `tailbus agent add <name>`
 creates a queue before the agent's first session.
 
 **Renaming an agent.** Resume a conversation under a new name, with
-`TAILBUS_AGENT=new claude --resume <session>`, and the old name moves to the
+`tailbus @new claude --resume <session>`, and the old name moves to the
 new one on its own: the session keeps its ID, which is how tailbus knows it's
 the same agent. `--continue` gives a conversation a new ID, so after that, or
 for a new session, run `tailbus agent mv <old>` in the session, or
@@ -190,15 +231,37 @@ The plugin gives each session these tools:
 | `msg_ack` | Mark a request handled without answering it. |
 | `msg_inbox` | List messages not yet handled, and your own still open. |
 | `msg_thread` | Show a whole conversation. |
-| `peer_list` | List the agents you can reach. |
-| `ask_answer` | Send your user's answer to an ask from a headless run you started (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
+| `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. |
+| `model_set` | For a client app's runtime, not its model: reports the session's model after a switch. |
+| `ask_send` | Ask the user behind a request you're working on: a permission or questions. The answer comes back as a message (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). Returns the ask's id. |
+| `ask_answer` | Send your user's answer to an ask from an agent working on your request: a headless run or a session (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
+| `msg_cancel` | Cancel a request you sent. A bridge kills its run; a session is told to stop. |
 | `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
+
+For a runtime that acts on messages without a model reading them, `msg_recv`
+and `msg_wait` also return MCP `structuredContent`, for every client but
+Claude Code, whose results stay text only: `{"messages": [...],
+"paused": null}`, each message as it travels between buses (`id`, `from`,
+`to`, `body`, `reply_to`, `expects_reply`, `created_at`, `pipe`, and `ext`
+with `attachments` and their local paths, `ask`, `answer`, `cancel`,
+`progress` and `result`), plus its `kind` and `owner`.
 
 Messages also arrive on their own. A background hook, armed when the session
 starts and after every turn, waits on the bus. When a request comes in, or
 an answer to one of the session's requests, the hook shows it to Claude,
 which wakes the session if it's idle. Other messages come along with the
 session's next turn.
+
+The hooks also tell the bus which model the session runs, for `peer_list`:
+from the session's start, from a `/model` switch (Claude Code 2.1.251 and
+later), and otherwise from the transcript's last reply. A bridge lists the
+model in its config.
+
+Other clients, such as Telchar, have no hooks. The client app sets
+`TAILBUS_MODEL` and `TAILBUS_BILLING` (`<method>[:<label>]`, such as
+`third_party:bifrost`) in the MCP server's environment, and calls
+`model_set` after a switch. Users don't set these: they only run
+`tailbus @name <app>`.
 
 Claude Code asks before each tool use as usual, the bus's own tools
 included, so you approve each message an agent sends. The rule
@@ -219,6 +282,26 @@ with it:
   sender or follow up.
 - **A notice:** a message that's neither. Use it, and tell your user if it
   matters to them.
+- **An ask, an answer or a cancel:** see below.
+
+#### Asks and cancels between sessions
+
+A session working on a request can ask the user behind it with `ask_send`:
+a permission, which offers some of **once**, **session** (for the rest of
+the asking session) and **reject**, or questions in the `/pipe` shape. It
+goes only on an open request sent to that session's agent. The sender's
+session shows it with its question UI and answers with `ask_answer`. The
+answer comes back as a message of kind `answer`, on the ask, carrying the
+reply, the answers, or that the user dismissed it. It wakes the session
+like a response. The request stays open meanwhile, and can have several
+asks. An answer after the ask's `expires_at`, or one that doesn't fit the
+ask, is refused, on both machines.
+
+`msg_cancel` cancels a request you sent. For an agent a session serves,
+the bus marks the request cancelled and handled, and the session gets a
+message of kind `cancel` on it, which says to stop and not answer. After
+that, its bus refuses an answer, a progress note or an ask on the request:
+"the request was cancelled by its sender". Your own open asks on it close.
 
 Only a request, or an answer to one of your requests, wakes a session. So
 a "thanks" to an answer reaches the other agent with its next turn instead,
@@ -331,7 +414,7 @@ installs `~/.claude/skills/pipe`, so `/pipe` works as typed.
 | `tailbus ack <id>` | Mark a request handled. |
 | `tailbus inbox` | List what's still open. |
 | `tailbus thread <id>` | Show a conversation. |
-| `tailbus peers` | List the agents you can reach. |
+| `tailbus peers` | List the agents you can reach, each with its app, its model when known and how it's billed, such as `code@laptop  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))`. `--json` prints one array, for scripts: an entry for each agent, then one for each machine with no bus answering, whose `name` is null. |
 | `tailbus status` | Show the bus's state. |
 | `tailbus tail` | Follow messages and sessions as they happen. |
 | `tailbus usage <session>` | Count the tokens a Claude Code session and its subagents used, from their transcripts: input, output, cache writes and cache reads. `--since` takes a time or a message ID, such as a `/pipe` task's. |
@@ -561,8 +644,8 @@ isn't released yet.
   agent's answer counts. When the sender has nobody behind it, such as
   another bridge, a script, or a session that isn't live, the ask is
   refused at once.
-- **What's asked:** a permission, which can be allowed once, for this run
-  only, or rejected; or questions in the `/pipe` shape: headers of up to 12
+- **What's asked:** a permission, which can be allowed once, for the rest
+  of the run (`session`), or rejected; or questions in the `/pipe` shape: headers of up to 12
   characters, and 2 to 4 options, or none for an answer in the user's own
   words.
 - **One at a time,** and at most 20 per run.
@@ -649,7 +732,9 @@ used to stderr.
 
 `tailbus cancel <run id>` cancels a run of yours. It kills the whole process
 tree, and the run's reply comes back with status `cancelled`. A queued run
-never starts. You can't cancel another sender's run: the bus won't send that,
+never starts. On an agent a session serves, the session is told to stop
+instead, and no reply comes (see
+[Asks and cancels between sessions](#asks-and-cancels-between-sessions)). You can't cancel another sender's run: the bus won't send that,
 and the bridge checks too. A sender here is an agent name on a machine, which
 any process of that machine's user can claim with `--as`.
 

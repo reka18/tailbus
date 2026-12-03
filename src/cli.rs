@@ -131,7 +131,12 @@ enum Cmd {
         command: AgentCmd,
     },
     /// List the agents you can reach.
-    Peers,
+    Peers {
+        /// Print one JSON array: each agent, then each machine without a
+        /// bus answering.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the daemon's state.
     Status,
     /// Follow the daemon's log of messages and sessions.
@@ -198,12 +203,20 @@ enum AgentCmd {
 
 #[derive(Subcommand)]
 enum HookCmd {
+    /// A tailbus terminal's hook, run by Codex or Gemini inside it.
+    Wrap {
+        /// `codex` or `gemini`.
+        app: String,
+        /// The app's name for the hook event, such as `Stop`.
+        event: String,
+    },
     SessionStart,
     Prompt,
     Wait,
     Permission,
     ToolDone,
     Subagent,
+    ModelSwitch,
 }
 
 #[derive(Subcommand)]
@@ -267,6 +280,16 @@ enum ServiceCmd {
 }
 
 pub fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if let Some(launch) = crate::launch::parse(&args) {
+        return match launch.and_then(crate::launch::run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{APP_NAME}: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(parse()) {
         Ok(code) => code,
         Err(e) => {
@@ -283,7 +306,11 @@ fn parse() -> Cli {
     let command = Cli::command()
         .name(app.name)
         .bin_name(app.name)
-        .about(app.about);
+        .about(app.about)
+        .after_help(format!(
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude, codex, gemini or telchar (Telchar 1.0.0 or later). Codex and Gemini run inside\na {n} terminal, which types a prompt in when a message arrives and the session is idle.\n  {n} @<name> telchar --headless   run Telchar with no terminal, as a service, in this folder\n  {n} @<name> --stop               stop and remove that service",
+            n = app.name
+        ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
     if cli.agent.is_none() {
         cli.agent = env_var("AGENT");
@@ -316,6 +343,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         bridge::print_kinds();
         return Ok(ExitCode::SUCCESS);
     }
+    // Before anything that could fail aloud: it must print nothing the app
+    // would read.
+    if let Cmd::Hook {
+        command: HookCmd::Wrap { app, event },
+    } = &cli.command
+    {
+        return Ok(crate::wrap::hook::run(app, event));
+    }
     let paths = Paths::find()?;
     paths.check_socket()?;
     let socket = paths.socket();
@@ -325,7 +360,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Daemon => daemon::run(&paths)?,
         Cmd::Mcp => {
             let agent = agent_name(cli.agent)?;
-            let session = env::var("CLAUDE_CODE_SESSION_ID")
+            // A tailbus terminal names the session, so its hooks and
+            // this server are the same one.
+            let session = env_var("SESSION")
+                .ok_or(env::VarError::NotPresent)
+                .or_else(|_| env::var("CLAUDE_CODE_SESSION_ID"))
                 .or_else(|_| env::var("CODEX_THREAD_ID"))
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -348,6 +387,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::Permission => hook::permission(&socket, explicit),
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Subagent => hook::subagent(&socket, explicit),
+                HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
+                HookCmd::Wrap { .. } => unreachable!("handled above"),
             };
         }
         Cmd::Setup { app } => match app {
@@ -573,9 +614,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print!("{}", format::peers(&peers));
             }
         },
-        Cmd::Peers => {
+        Cmd::Peers { json } => {
             let peers: Peers = local::call(&socket, &Request::Peers)?;
-            print!("{}", format::peers(&peers));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&format::peers_json(&peers))?
+                );
+            } else {
+                print!("{}", format::peers(&peers));
+            }
         }
         Cmd::Status => {
             let s: Status = local::call(&socket, &Request::Status)?;

@@ -79,6 +79,12 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
     if items_plain.iter().any(|i| i.msg.kind() == "ask") {
         let _ = writeln!(out, "\n{ASK_WRAPPER}");
     }
+    if items_plain.iter().any(|i| i.msg.kind() == "answer") {
+        let _ = writeln!(out, "\n{ANSWER_WRAPPER}");
+    }
+    if items_plain.iter().any(|i| i.msg.kind() == "cancel") {
+        let _ = writeln!(out, "\n{CANCEL_WRAPPER}");
+    }
     if items_plain.iter().any(|i| i.msg.kind() == "notice") {
         let _ = writeln!(
             out,
@@ -93,16 +99,31 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
     out
 }
 
-/// What a session does with an ask from a headless run it started: the
-/// plugin's instruction to requesters.
-pub const ASK_WRAPPER: &str = "An ask (kind=\"ask\") is a headless run you started asking \
-     your user. Show it to them exactly, with your question UI (AskUserQuestion): a \
-     permission as a two-option question, Allow once or Reject, with the command and \
-     resource verbatim; questions as given, with their options and a free-text answer. Send \
-     their answer with ask_answer (reply_to: the ask's id): reply \"once\" or \"reject\" for \
-     a permission, answers (one list per question, in order) for questions, or dismissed if \
-     they dismiss it. Never answer it yourself. If your user isn't there, leave it; it \
-     expires.";
+/// What a session does with an ask from an agent working on its request,
+/// a headless run or a session: the plugin's instruction to requesters.
+pub const ASK_WRAPPER: &str = "An ask (kind=\"ask\") is an agent working on one of your \
+     requests asking your user. Show it to them exactly, with your question UI \
+     (AskUserQuestion): a permission as one question with an option for each reply it \
+     offers, \"Allow once\" (once), \"Allow for the rest of the session\" (session: the \
+     asking agent's session, for the rest of its work) and \"Reject\" (reject), with the \
+     command and resource verbatim; questions as given, with their options and a free-text \
+     answer. Send their answer with ask_answer (reply_to: the ask's id): reply with the \
+     offer they chose for a permission, answers (one list per question, in order) for \
+     questions, or dismissed if they dismiss it. Never answer it yourself. If your user \
+     isn't there, leave it; it expires.";
+
+/// What a session does with the answer to an ask it sent.
+pub const ANSWER_WRAPPER: &str = "An answer (kind=\"answer\") is the user's answer to an ask \
+     you sent with ask_send (its reply-to is the ask's id), in the answer element after \
+     its text, as JSON: a permission's reply (once: allowed this one time; session: allowed \
+     for the rest of your session; reject: refused), one list of answers per question, or \
+     dismissed. Go on with the request as it says. It needs nothing back.";
+
+/// What a session does when a request it was sent is cancelled.
+pub const CANCEL_WRAPPER: &str = "A cancel (kind=\"cancel\") means the sender of the request \
+     named in its reply-to cancelled it. Stop working on that request now, and don't answer \
+     it or ask about it: tailbus refuses either. Tell your user if they were following it. \
+     It needs nothing back.";
 
 /// An ask's text, for the requester and its user. The ask itself travels
 /// beside it, which is what `ask_answer` checks an answer against.
@@ -111,8 +132,7 @@ pub fn ask(agent: &str, request: &str, ask: &crate::proto::RunAsk) -> String {
     if let Some(p) = &ask.permission {
         let _ = writeln!(
             out,
-            "{agent}'s run on your request {request} asks your user's permission, for this \
-             run only.\n"
+            "{agent}, working on your request {request}, asks your user's permission.\n"
         );
         let _ = writeln!(out, "Action: {}", p.action);
         if let Some(access) = &p.access {
@@ -129,7 +149,7 @@ pub fn ask(agent: &str, request: &str, ask: &crate::proto::RunAsk) -> String {
         let n = ask.questions.len();
         let _ = writeln!(
             out,
-            "{agent}'s run on your request {request} asks your user {}:",
+            "{agent}, working on your request {request}, asks your user {}:",
             if n == 1 {
                 "a question".to_string()
             } else {
@@ -353,6 +373,10 @@ pub fn tagged_as(item: &Item, inline: bool) -> String {
     if let Some(tail) = m.result().and_then(|r| r.stderr_tail.as_ref()) {
         let _ = writeln!(out, "<{tag}-stderr>\n{}\n</{tag}-stderr>", close(tail));
     }
+    if let Some(answer) = m.answer() {
+        let json = serde_json::to_string(answer).unwrap_or_default();
+        let _ = writeln!(out, "<{tag}-answer>{}</{tag}-answer>", close(&json));
+    }
     for warning in m.result().map_or(&[][..], |r| &r.warnings) {
         let _ = writeln!(out, "<{tag}-warning>{}</{tag}-warning>", close(warning));
     }
@@ -558,6 +582,9 @@ fn agents(out: &mut String, list: &AgentList, now: i64) {
         if let Some(app) = &a.app {
             let _ = write!(about, ", {app}");
         }
+        if let Some(model) = &a.model {
+            let _ = write!(about, ", {model}");
+        }
         if let Some(client) = &a.client {
             let _ = write!(about, ", {client}'s worker");
         }
@@ -594,6 +621,56 @@ pub fn peers(p: &Peers) -> String {
         let _ = writeln!(out, "Offline: {}", offline.join(", "));
     }
     out
+}
+
+/// `peers --json`: one entry for each agent, then one for each machine
+/// that's online without a bus or offline, whose `name` is null.
+pub fn peers_json(p: &Peers) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let agents = |list: &AgentList, here: bool| -> Vec<Value> {
+        list.agents
+            .iter()
+            .map(|a| {
+                json!({
+                    "name": a.name,
+                    "machine": list.machine,
+                    "address": format!("{}@{}", a.name, list.machine),
+                    "this_machine": here,
+                    "machine_state": if here { "this machine" } else { "online" },
+                    "live": a.live,
+                    "last_live": a.last_live.map(rfc3339),
+                    "app": a.app,
+                    "model": a.model,
+                    "billing": a.billing,
+                    "worker_for": a.client,
+                    "tag_refused": a.tag_refused,
+                })
+            })
+            .collect()
+    };
+    let mut out = agents(&p.here, true);
+    let mut quiet = Vec::new();
+    for m in &p.machines {
+        match &m.agents {
+            Some(list) => out.extend(agents(list, false)),
+            None => quiet.push(json!({
+                "name": null,
+                "machine": m.machine,
+                "address": null,
+                "this_machine": false,
+                "machine_state": if m.online { "online without a bus" } else { "offline" },
+                "live": false,
+                "last_live": null,
+                "app": null,
+                "model": null,
+                "billing": null,
+                "worker_for": null,
+                "tag_refused": null,
+            })),
+        }
+    }
+    out.extend(quiet);
+    Value::Array(out)
 }
 
 /// A received message for a person at a terminal.
@@ -708,13 +785,51 @@ mod tests {
         let text = messages_for_agent(&[asked], Tools::Mcp);
         assert!(text.contains("kind=\"ask\""), "{text}");
         assert!(text.contains("expires=\"2027-01-15T08:00:00Z\""), "{text}");
-        assert!(text.contains("Allow once or Reject"), "{text}");
+        assert!(
+            text.contains("\"Allow for the rest of the session\" (session"),
+            "{text}"
+        );
         assert!(text.contains("ask_answer") && text.contains("Never answer it yourself"));
         assert!(text.contains("Command: git -C ../xyz log -5"), "{text}");
         assert!(
             !text.contains("A request (kind"),
             "an ask isn't a request: {text}"
         );
+    }
+
+    #[test]
+    fn an_answer_and_a_cancel_say_what_to_do_and_carry_what_they_mean() {
+        use crate::proto::{Extras, RunAnswer};
+        let mut answer = item("Allowed for the rest of the session.");
+        answer.msg.expects_reply = false;
+        answer.msg.reply_to = Some("01K0000000000000000000000B".into());
+        answer.msg.ext = Some(Box::new(Extras {
+            answer: Some(RunAnswer {
+                reply: Some("session".into()),
+                ..RunAnswer::default()
+            }),
+            ..Default::default()
+        }));
+        let text = messages_for_agent(&[answer], Tools::Mcp);
+        assert!(text.contains("kind=\"answer\""), "{text}");
+        assert!(text.contains("An answer (kind=\"answer\")"), "{text}");
+        assert!(text.contains(r#"-answer>{"reply":"session"}</"#), "{text}");
+
+        let mut cancel = item("Cancel request 01K0000000000000000000000B.");
+        cancel.msg.expects_reply = false;
+        cancel.msg.reply_to = Some("01K0000000000000000000000B".into());
+        cancel.msg.ext = Some(Box::new(Extras {
+            cancel: Some("01K0000000000000000000000B".into()),
+            ..Default::default()
+        }));
+        let text = messages_for_agent(&[cancel], Tools::Mcp);
+        assert!(text.contains("kind=\"cancel\""), "{text}");
+        assert!(
+            text.contains("reply-to=\"01K0000000000000000000000B\""),
+            "{text}"
+        );
+        assert!(text.contains("Stop working on that request now"), "{text}");
+        assert!(!text.contains("A request (kind"), "{text}");
     }
 
     #[test]
@@ -794,6 +909,7 @@ mod tests {
             name: name.into(),
             live: true,
             app: Some("claude-code".into()),
+            model: (method == "claude.ai").then(|| "claude-opus-5-5".into()),
             last_live: None,
             client: client.map(Into::into),
             billing: Some(Billing {
@@ -812,7 +928,67 @@ mod tests {
         let mut out = String::new();
         agents(&mut out, &list, 0);
         assert!(out.contains("work@server  (live, claude-code, acme's worker, billed to api_key)"));
-        assert!(out.contains("dana@server  (live, claude-code, billed to claude.ai (max))"));
+        assert!(out.contains(
+            "dana@server  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))"
+        ));
+    }
+
+    #[test]
+    fn lists_peers_as_json() {
+        use crate::local::PeerMachine;
+        use crate::proto::{AgentInfo, Billing};
+        let agent = |name: &str, live: bool, model: Option<&str>| AgentInfo {
+            name: name.into(),
+            live,
+            app: Some("claude-code".into()),
+            model: model.map(Into::into),
+            last_live: (!live).then_some(0),
+            client: None,
+            billing: live.then(|| Billing {
+                method: "claude.ai".into(),
+                plan: Some("max".into()),
+            }),
+            tag_refused: None,
+        };
+        let peers = Peers {
+            here: AgentList {
+                machine: "laptop".into(),
+                agents: vec![agent("code", true, Some("claude-opus-5-5"))],
+            },
+            machines: vec![
+                PeerMachine {
+                    machine: "server".into(),
+                    online: true,
+                    agents: Some(AgentList {
+                        machine: "server".into(),
+                        agents: vec![agent("old", false, None)],
+                    }),
+                    error: None,
+                },
+                PeerMachine {
+                    machine: "nas".into(),
+                    online: false,
+                    agents: None,
+                    error: None,
+                },
+            ],
+        };
+        let json = peers_json(&peers);
+        let all = json.as_array().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0]["address"], "code@laptop");
+        assert_eq!(all[0]["this_machine"], true);
+        assert_eq!(all[0]["live"], true);
+        assert_eq!(all[0]["model"], "claude-opus-5-5");
+        assert_eq!(all[0]["billing"]["method"], "claude.ai");
+        assert_eq!(all[0]["billing"]["plan"], "max");
+        assert_eq!(all[1]["address"], "old@server");
+        assert_eq!(all[1]["live"], false);
+        assert_eq!(all[1]["last_live"], "1970-01-01T00:00:00Z");
+        assert!(all[1]["model"].is_null() && all[1]["billing"].is_null());
+        assert!(all[2]["name"].is_null());
+        assert_eq!(all[2]["machine"], "nas");
+        assert_eq!(all[2]["machine_state"], "offline");
     }
 
     #[test]

@@ -654,4 +654,155 @@ mod tests {
         assert!(!bus.attachments.has(&old));
         assert!(bus.attachments.has(&needed.unwrap().attachments[0]));
     }
+
+    /// Two buses that send each other messages both ways: `here`, with an
+    /// agent `sim`, and `there`, with `api`.
+    fn both_ways() -> (Arc<Bus>, Arc<Bus>) {
+        let here_server = Server::http("127.0.0.1:0").unwrap();
+        let there_server = Server::http("127.0.0.1:0").unwrap();
+        let port = |s: &Server| s.server_addr().to_ip().unwrap().port();
+        let here = bus_on("here", port(&there_server), "");
+        let there = bus_on("there", port(&here_server), "");
+        here.db().add_agent("sim", 1).unwrap();
+        there.db().add_agent("api", 1).unwrap();
+        here.pretend_peer("there", LOOPBACK);
+        there.pretend_peer("here", LOOPBACK);
+        for (bus, server) in [(&here, here_server), (&there, there_server)] {
+            let bus = bus.clone();
+            thread::spawn(move || answer(&bus, &server));
+        }
+        keep_forwarding(&here);
+        keep_forwarding(&there);
+        (here, there)
+    }
+
+    /// `sim@here`'s request to `api@there`, once it's there.
+    fn request_across(here: &Bus, there: &Bus) -> String {
+        let id = send(here, None).unwrap().id;
+        until("the request", || there.db().incoming(&id).ok()?);
+        id
+    }
+
+    #[test]
+    fn a_session_ask_and_its_answer_cross_machines() {
+        use crate::bus::tests::{permission_ask, send_answer, send_ask};
+        let (here, there) = both_ways();
+        let request = request_across(&here, &there);
+        let ask = send_ask(
+            &there,
+            "api",
+            &request,
+            permission_ask(&["once", "session", "reject"], 60_000),
+        )
+        .unwrap();
+        assert_eq!(ask.to, "sim@here");
+        let shown = until("the ask", || here.db().incoming(&ask.id).ok()?);
+        assert_eq!(shown.msg.kind(), "ask");
+        assert_eq!(shown.msg.reply_to.as_deref(), Some(request.as_str()));
+        let answer = send_answer(&here, "sim", &ask.id, "session").unwrap();
+        let back = until("the answer", || there.db().incoming(&answer.id).ok()?);
+        assert_eq!(back.msg.from, "sim@here");
+        assert_eq!(back.msg.reply_to.as_deref(), Some(ask.id.as_str()));
+        assert_eq!(back.msg.answer().unwrap().reply.as_deref(), Some("session"));
+        assert!(back.wakes);
+    }
+
+    #[test]
+    fn an_answer_reaching_the_asker_after_its_ask_expired_is_refused() {
+        use crate::bus::tests::{permission_ask, send_ask};
+        let (here, there) = both_ways();
+        let request = request_across(&here, &there);
+        let mut ask = permission_ask(&["once", "reject"], 60_000);
+        let sent = send_ask(&there, "api", &request, ask.clone()).unwrap();
+        until("the ask", || here.db().incoming(&sent.id).ok()?);
+        // An answer that was held up on its way, well past the ask's time;
+        // and one from an agent that wasn't asked.
+        let late = |from: &str| crate::proto::Message {
+            id: new_id(),
+            from: format!("{from}@here"),
+            to: "api@there".into(),
+            body: "Allowed once.".into(),
+            reply_to: Some(sent.id.clone()),
+            expects_reply: false,
+            created_at: 1,
+            pipe: None,
+            attended: false,
+            ext: Some(Box::new(Extras {
+                answer: Some(crate::proto::RunAnswer {
+                    reply: Some("once".into()),
+                    ..Default::default()
+                }),
+                ..Extras::default()
+            })),
+        };
+        let who = crate::network::Whois {
+            machine: "here".into(),
+            owner: "o".into(),
+        };
+        let results = there
+            .accept(
+                &who,
+                MessageBatch {
+                    messages: vec![late("mallory")],
+                },
+            )
+            .unwrap();
+        let why = results.results[0].error.clone().unwrap_or_default();
+        assert!(why.contains("only sim@here can answer"), "{why}");
+        // Rewind the ask's time on there's record of it.
+        let mut row = there.db().outgoing(&sent.id).unwrap().unwrap().msg;
+        ask.expires_at = crate::util::now_ms() - 120_000;
+        row.ext.as_mut().unwrap().ask = Some(Box::new(ask));
+        there.db().rewrite_sent(&row, 1).unwrap();
+        let msg = late("sim");
+        let id = msg.id.clone();
+        let results = there
+            .accept(
+                &who,
+                MessageBatch {
+                    messages: vec![msg],
+                },
+            )
+            .unwrap();
+        assert_ne!(results.results[0].status, crate::proto::StoreStatus::Stored);
+        let why = results.results[0].error.clone().unwrap_or_default();
+        assert!(why.contains("expired"), "{why}");
+        assert!(there.db().incoming(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_cancel_crosses_machines_and_stops_the_serving_session() {
+        let (here, there) = both_ways();
+        let request = request_across(&here, &there);
+        let cancel = here.cancel_run("sim", &request).unwrap();
+        let notice = until("the cancel", || there.db().incoming(&cancel.id).ok()?);
+        assert_eq!(notice.msg.kind(), "cancel");
+        assert_eq!(notice.msg.reply_to.as_deref(), Some(request.as_str()));
+        assert!(!notice.msg.expects_reply && notice.wakes);
+        assert!(
+            there
+                .db()
+                .incoming(&request)
+                .unwrap()
+                .unwrap()
+                .cancelled_at
+                .is_some()
+        );
+        // The sender hears its request is handled.
+        until("the request to be acknowledged", || {
+            let state = here.db().outgoing(&request).ok()??.state;
+            (state == SendState::Acknowledged).then_some(())
+        });
+        // And api can't answer it.
+        let err = there
+            .send("api", "", "done".into(), Some(request.clone()), None, None)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the request was cancelled by its sender"),
+            "{err:#}"
+        );
+        // A second cancel is refused by the far side, with its reason.
+        let err = here.cancel_run("sim", &request).unwrap_err();
+        assert!(format!("{err:#}").contains("already cancelled"), "{err:#}");
+    }
 }

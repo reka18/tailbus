@@ -14,6 +14,159 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: Codex and Gemini run in a tailbus terminal
+
+- **Decision:** `tailbus @name codex|gemini [args]` runs the app on a
+  pseudo-terminal of tailbus's own and passes every byte through both ways
+  unchanged. The app's hooks report turns and permission prompts to it over
+  a socket in the state folder, and it watches the bus with a new daemon
+  request, `Pending`, which says what may wake the session without taking
+  it. When a message is waiting, the session is idle, no prompt is open and
+  the user hasn't typed for 3 seconds, it pastes one line (bracketed paste)
+  telling the session to read it with `msg_recv`, then presses Enter. It
+  prompts once per message, and not again until the turn it started ends.
+  A turn with no output for 20 seconds counts as ended, since neither app
+  runs a hook when a turn fails. Each launch gets the MCP server and the
+  hooks without touching the user's config files: Codex through `-c`
+  overrides, Gemini through a system-defaults file of the launch's own
+  (`GEMINI_CLI_SYSTEM_DEFAULTS_PATH`) that includes the real one. The MCP
+  server is given the terminal's session ID (`TAILBUS_SESSION`), so it and
+  the hooks are the same session. The terminal reports the model the hooks
+  name (Codex's `model`, Gemini's BeforeModel `llm_request.model`) with
+  the daemon's Model request, only when it changes, from a thread of its
+  own so the hook never waits. The pty is `libc`'s openpty, termios and
+  poll, not a crate such as `portable-pty`.
+- **Why:** neither app can be woken from outside the way Claude Code's
+  `asyncRewake` hook wakes it, and typing a prompt in is the one input both
+  take. `Pending` takes nothing, so a message is taken by the session's own
+  `msg_recv` and counts toward the handoff limit, as a woken Claude Code
+  session's does. Per-launch config means nothing to install or undo, and
+  nothing left behind in a user's files. `libc` is already linked and the
+  job is a handful of system calls; a pty crate would add a dependency tree
+  for less control over signals and the session leader.
+- **Cost:** Codex keeps trust in hooks that aren't managed, so on the first
+  launch the user has to choose "Trust all and continue" when Codex asks to
+  review tailbus's hooks; tailbus says so once. The hook commands name only
+  the tailbus binary, so the trust lasts until its path changes. Codex runs
+  its SessionStart hook only as the first turn starts, so a fresh session
+  counts as idle once its screen has been still 5 seconds, and only after
+  its hooks have run once. Gemini runs hooks only in folders it trusts.
+  Codex's `-c` overrides keep the session off a running `codex app-server`
+  daemon, so its hooks run in the session. A prompt typed in can land in
+  the middle of something the hooks don't report. This is a stopgap until
+  the apps can be woken directly (#55).
+
+## 2026-12-02: sessions send asks, and a cancel reaches a session
+
+- **Decision:** a session serving a request can ask the user behind it
+  with `ask_send`, as a bridge's run does: the ask goes to the request's
+  sender, threaded under the request, and the answer from `ask_answer`
+  comes back to the asking agent as a message of kind `answer`, with
+  `reply_to` the ask's id. A permission may offer `once`, `session` (the
+  rest of the asking session) and `reject`. `msg_cancel` now also cancels
+  a request an agent served by a session was sent: that agent's bus marks
+  the request cancelled and handled, and passes the cancel on as a message
+  of kind `cancel` with `reply_to` the request's id. From then on it
+  refuses an answer, progress note or ask on that request. The bus tells a
+  bridge from a session by its config, by the session the request went to,
+  and by the app that last held the name; a bridge gets the cancel as
+  before. The asking machine checks an answer that arrives from another
+  machine against its ask: from the agent asked, in time, and fitting it.
+- **Why:** headless agents are moving from bridges to native long-lived
+  sessions, such as Telchar's, whose permission prompts and questions have
+  to reach the agent that called them, and which have to hear when a
+  caller gives up. Reusing the bridge's ask and cancel messages keeps one
+  shape on the wire, which carries across machines like any message.
+- **Cost:** a cancel to a session gets no reply, so `tailbus cancel` can
+  only say the session was told to stop. A session has to act on the
+  `cancel` notice itself: the bus refuses its answer, but can't stop work
+  already under way. `session` lets one answer allow more than one action,
+  so the session asking has to keep to what was asked.
+
+## 2026-12-02: Telchar starts by name, in a terminal or headless as a service
+
+- **Decision:** `tailbus @name telchar [args]` checks that `telchar
+  --version` is 1.0.0 or later, then replaces itself with `telchar`, with
+  the name and the installed tailbus's path set for it. Telchar adds
+  tailbus's MCP server itself from there. `tailbus telchar` gives it the
+  folder's name, since Telchar joins the bus only when it's named.
+  `tailbus @name telchar --headless [args]` doesn't start it here: it writes
+  and starts a service for that agent, a launchd agent
+  `com.skepticdogsoftware.tailbus.agent.<name>` or a systemd user unit
+  `tailbus-agent-<name>.service`, which runs `telchar --headless [args]`
+  directly, in the folder the command was run from, restarting it if it
+  stops, with its output in `agents/<name>.log` in the state folder.
+  Running it again replaces the service; it's refused while a live session
+  other than that service holds the name. `tailbus @name --stop` stops and
+  removes the service, and is the only flag that can follow a name with no
+  app. No older Telchar and no bridge setup is supported here.
+- **Why:** users start every registered session one way, `tailbus @name
+  <app>`, and never set an environment variable. A headless agent is a
+  long-running session, not one run per message, so it gets a service of
+  its own, like the daemon's, rather than a bridge. The folder it was
+  started from is where a user expects it to work. Stopping is by name,
+  the same name that started it.
+- **Cost:** one service per headless agent to keep track of; a moved or
+  deleted folder breaks its service until it's started again from
+  elsewhere. Telchar before 1.0.0 can't be started by tailbus at all. A
+  first argument of `--stop` after a name can never be an app.
+
+## 2026-12-02: client apps report their own model and billing
+
+- **Decision:** `tailbus mcp` reads `TAILBUS_BILLING`
+  (`<method>[:<label>]`, with `claude auth status`'s methods) and
+  `TAILBUS_MODEL` at start, and a new `model_set` tool reports a switch.
+  The billing wins over `claude auth status`, for any app. An unknown
+  method is ignored with a note on stderr. A third party's label names
+  it: `billed to bifrost (third party)`. Others show like a
+  subscription, as `claude.ai (max)` does.
+- **Why:** Telchar and other non-Claude clients have no hooks and no
+  `claude auth status`, so peers saw neither their model nor their
+  billing. Ray approved client-reported billing; the interface was
+  agreed with telchar-code (telchar-code #138).
+- **Cost:** the bus takes the app's word. An app that says `api_key` or
+  `third_party` gets a worker tag without anything checking the key.
+  The variables are the client app's to set, never a user's.
+
+## 2026-12-02: peers show each session's model
+
+- **Decision:** every live agent carries the model it runs, beside how
+  it's billed, and `peers`, `peer_list` and the new `peers --json` show
+  it. Claude Code's hooks report it: `SessionStart`'s `model` when it has
+  one, a `PostModelSwitch` hook after a switch, and otherwise the
+  transcript's last reply, read from the file's last 512 KB. Each report
+  carries a time, and a newer one wins, so a reply from before a switch
+  can't undo it. A bridge sends its configured model when it claims its
+  name. Anything else lists no model.
+- **Why:** choosing who to hand work to depends on what model they run,
+  and the MCP server can't know: Claude Code doesn't tell it, and
+  `$ANTHROPIC_MODEL` doesn't follow `/model`.
+- **Cost:** the prompt, tool-done and wait hooks read the transcript's
+  tail each time. A reply longer than 512 KB hides the model until the
+  next one. Claude Code before 2.1.251 doesn't know `PostModelSwitch`:
+  it may warn about the hook at start, and its sessions show a switch
+  only after the next reply. A bridge
+  run on a model its request picked still lists the configured one.
+
+## 2026-12-02: agents start as `tailbus @name <app>`
+
+- **Decision:** `tailbus @name <app> [args]` starts an agent app on the bus
+  under that name, and `tailbus <app> [args]` under the default name. For
+  Claude Code, tailbus sets the name and replaces itself with `claude`.
+  A name must start with `@`. A bare word before an app's name, such as
+  `tailbus api claude` or `tailbus status claude`, is refused with the
+  marked form. Codex and Gemini are recognized, and refused until tailbus
+  can run them in a terminal of its own. Telchar starts as in the next
+  entry.
+- **Why:** one command to start any agent, in place of an environment
+  variable in front of each app, so later apps that need wrapping start
+  the same way. The marker is `@` because the shell drops quotes, so
+  tailbus can't see them; with a marker, a name can never be taken for a
+  command, and a command can never run when a name was meant.
+- **Cost:** `@` on every named launch. A first argument starting with `@`,
+  or one of `claude`, `codex`, `gemini` or `telchar`, is never a tailbus command, so
+  those words can't become commands later.
+
 ## 2026-12-02: the release falls back to the codesmith-notary profile
 
 - **Decision:** `scripts/ship-release.sh` tries the notarytool profile

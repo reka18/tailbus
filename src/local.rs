@@ -37,6 +37,10 @@ pub enum Request {
         /// How the session is billed, from `claude auth status`.
         #[serde(default)]
         billing: Option<crate::proto::Billing>,
+        /// The model it runs, when it's known at the start, as a bridge's
+        /// is. Hooks report a Claude Code session's later.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Send {
         agent: String,
@@ -98,6 +102,8 @@ pub enum Request {
         agent: String,
         session: String,
         client_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Seen>,
     },
     /// A turn is starting in a session, either from a prompt its user typed
     /// or from a wake. The reply hands over what's waiting, which must be
@@ -107,6 +113,8 @@ pub enum Request {
         session: String,
         client_pid: u32,
         typed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Seen>,
     },
     /// The permission hook's prompt: held until the user answers an alert
     /// on one of their Macs, or answers at the terminal. The reply is a
@@ -130,6 +138,20 @@ pub enum Request {
         agent: String,
         tool: String,
         input: serde_json::Value,
+        #[serde(default)]
+        session: String,
+        #[serde(default)]
+        client_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Seen>,
+    },
+    /// A session's model, from a hook or the `model_set` tool: at session
+    /// start, or after a switch.
+    Model {
+        agent: String,
+        session: String,
+        client_pid: u32,
+        model: Seen,
     },
     /// The subagent hook: whether a session may start another subagent. The
     /// reply is a `Verdict`, with the hook's refusal if it may not.
@@ -140,6 +162,22 @@ pub enum Request {
         /// The tool call that would start it.
         #[serde(default)]
         tool_use_id: String,
+    },
+    /// A tailbus terminal's watch on its session: returns the IDs of the
+    /// messages that may wake `session` once they differ from `known`, or
+    /// when `wait_secs` pass. Takes nothing: the session takes them itself.
+    /// The reply is a `Waiting`.
+    Pending {
+        agent: String,
+        session: String,
+        #[serde(default)]
+        known: Vec<String>,
+        wait_secs: u64,
+    },
+    /// A tailbus terminal saw a turn of `agent`'s session end, as Claude
+    /// Code's `wait` hook tells by starting again.
+    TurnEnded {
+        agent: String,
     },
     /// The messages just received were handed on.
     Confirm,
@@ -199,7 +237,10 @@ impl Request {
             | Request::Turn { agent, .. }
             | Request::Permission { agent, .. }
             | Request::ToolDone { agent, .. }
+            | Request::Model { agent, .. }
             | Request::Subagent { agent, .. }
+            | Request::Pending { agent, .. }
+            | Request::TurnEnded { agent }
             | Request::Progress { agent, .. }
             | Request::Ack { agent, .. }
             | Request::Inbox { agent } => Some(agent),
@@ -272,6 +313,16 @@ pub struct Hello {
     pub version: String,
 }
 
+/// A model a hook saw a session run, and when: a switch at the time it was
+/// reported, a transcript's at its last reply. A newer sighting wins, so a
+/// transcript's last reply can't undo a switch made since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub model: String,
+    /// Unix milliseconds.
+    pub at: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Held {
     pub held: bool,
@@ -299,6 +350,20 @@ pub struct Messages {
     /// Why there are none, when the agent is paused by the handoff limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+}
+
+/// The answer to `Pending`: what may wake the session now, oldest first.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Waiting {
+    pub messages: Vec<Waits>,
+}
+
+/// One message that may wake a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waits {
+    pub id: String,
+    /// Its sender, `name@machine`.
+    pub from: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

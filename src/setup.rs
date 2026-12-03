@@ -25,7 +25,7 @@ const PERMISSION_HOOK_TIMEOUT_SECS: u64 = 86_400;
 /// How long launchd gives a job to stop, unless it says otherwise.
 const LAUNCHD_EXIT_TIMEOUT: u64 = 20;
 
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -149,7 +149,7 @@ fn installed_from(exe: &Path, service: Option<PathBuf>, home: Option<&Path>) -> 
     )
 }
 
-fn write(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -286,6 +286,11 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
                 ]}],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],
+                // Keeps the model peers see current (Claude Code 2.1.251+).
+                "PostModelSwitch": [{"hooks": [
+                    {"type": "command", "command": exe, "args": ["hook", "model-switch"],
+                     "async": true, "timeout": 10}
+                ]}],
                 "Stop": [{"hooks": [wait]}]
             }
         })),
@@ -313,7 +318,7 @@ const PIPE: &str = include_str!("../plugin/commands/pipe.md");
 
 /// The home variable a service is given: under the program's first
 /// environment prefix, which is the one it writes.
-fn home_var() -> String {
+pub(crate) fn home_var() -> String {
     format!("{}_HOME", app().env.first().copied().unwrap_or("TAILBUS"))
 }
 
@@ -394,39 +399,38 @@ fn install_pipe_skill() -> Result<()> {
 }
 
 pub fn find_claude() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("PATH") {
-        for dir in env::split_paths(&path) {
-            let candidate = dir.join("claude");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    let local = home()?.join(".local/bin/claude");
-    if local.is_file() {
-        return Ok(local);
-    }
-    // Homebrew's, which a shell started without a login PATH misses.
-    let brew = PathBuf::from("/opt/homebrew/bin/claude");
-    if brew.is_file() {
-        return Ok(brew);
-    }
-    bail!("can't find the `claude` command; install Claude Code, or use --no-install")
+    find_program("claude")
+        .context("can't find the `claude` command; install Claude Code, or use --no-install")
 }
 
-fn plist_path(label: &str) -> Result<PathBuf> {
+/// Finds a command: on `PATH`, then in `~/.local/bin`, then in Homebrew's
+/// `bin`, which a shell started without a login `PATH` misses.
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
+    let on_path = env::var_os("PATH")
+        .map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let local = home().ok().map(|h| h.join(".local/bin"));
+    on_path
+        .into_iter()
+        .chain(local)
+        .chain([PathBuf::from("/opt/homebrew/bin")])
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+pub(crate) fn plist_path(label: &str) -> Result<PathBuf> {
     Ok(home()?
         .join("Library/LaunchAgents")
         .join(format!("{label}.plist")))
 }
 
-fn xml(s: &str) -> String {
+pub(crate) fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-fn launchctl(args: &[&str]) -> Result<std::process::Output> {
+pub(crate) fn launchctl(args: &[&str]) -> Result<std::process::Output> {
     Ok(Command::new("launchctl")
         .args(args)
         .stdin(Stdio::null())
@@ -435,12 +439,12 @@ fn launchctl(args: &[&str]) -> Result<std::process::Output> {
 
 /// Which service manager runs tailbus here.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Manager {
+pub(crate) enum Manager {
     Launchd,
     Systemd,
 }
 
-fn manager(what: &str, instead: &str) -> Result<Manager> {
+pub(crate) fn manager(what: &str, instead: &str) -> Result<Manager> {
     if cfg!(target_os = "macos") {
         return Ok(Manager::Launchd);
     }
@@ -459,7 +463,7 @@ fn manager(what: &str, instead: &str) -> Result<Manager> {
     )
 }
 
-fn systemctl(args: &[&str]) -> Result<()> {
+pub(crate) fn systemctl(args: &[&str]) -> Result<()> {
     let out = Command::new("systemctl")
         .arg("--user")
         .args(args)
@@ -485,7 +489,7 @@ struct UserUnit<'a> {
     after: Option<&'a str>,
 }
 
-fn unit_path(name: &str) -> Result<PathBuf> {
+pub(crate) fn unit_path(name: &str) -> Result<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
         .map_or_else(
@@ -520,16 +524,22 @@ impl UserUnit<'_> {
     /// one.
     fn start(&self, exe: &Path) -> Result<String> {
         write(&unit_path(self.name)?, &self.text(exe))?;
-        let unit = format!("{}.service", self.name);
-        systemctl(&["daemon-reload"])?;
-        systemctl(&["enable", &unit])?;
-        systemctl(&["restart", &unit])?;
-        Ok(format!("systemd --user {unit}"))
+        start_unit(self.name)
     }
 }
 
+/// Starts a systemd user unit already written, replacing a running one.
+/// Returns where it runs.
+pub(crate) fn start_unit(name: &str) -> Result<String> {
+    let unit = format!("{name}.service");
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", &unit])?;
+    systemctl(&["restart", &unit])?;
+    Ok(format!("systemd --user {unit}"))
+}
+
 /// Stops a systemd user unit and removes it. Returns its path.
-fn stop_unit(name: &str) -> Result<PathBuf> {
+pub(crate) fn stop_unit(name: &str) -> Result<PathBuf> {
     let _ = systemctl(&["disable", "--now", &format!("{name}.service")]);
     let path = unit_path(name)?;
     if path.exists() {
@@ -540,7 +550,7 @@ fn stop_unit(name: &str) -> Result<PathBuf> {
 }
 
 /// Without linger, a user's services stop when they log out.
-fn linger_hint() {
+pub(crate) fn linger_hint() {
     let user = env::var("USER").unwrap_or_default();
     let shown = Command::new("loginctl")
         .args(["show-user", &user, "-p", "Linger"])
@@ -567,7 +577,7 @@ fn instance(paths: &Paths) -> Option<String> {
     Some(digest.iter().take(4).map(|b| format!("{b:02x}")).collect())
 }
 
-fn daemon_label(paths: &Paths) -> String {
+pub(crate) fn daemon_label(paths: &Paths) -> String {
     match instance(paths) {
         Some(i) => format!("{}.{i}", app().label),
         None => app().label.to_string(),
@@ -578,7 +588,7 @@ fn bridge_label(paths: &Paths, agent: &str) -> String {
     format!("{}.bridge.{agent}", daemon_label(paths))
 }
 
-fn daemon_unit(paths: &Paths) -> String {
+pub(crate) fn daemon_unit(paths: &Paths) -> String {
     match instance(paths) {
         Some(i) => format!("{}-{i}", app().name),
         None => app().name.to_string(),
@@ -656,40 +666,47 @@ impl LaunchAgent<'_> {
     fn start(&self, exe: &Path) -> Result<String> {
         let path = plist_path(self.label)?;
         write(&path, &self.plist(exe))?;
-        let path_str = path.to_string_lossy().to_string();
-        // A GUI session's domain when there is one; over ssh with nobody
-        // logged in at the screen, the user domain.
-        for domain in domains() {
-            let booted = launchctl(&["bootout", &format!("{domain}/{}", self.label)])?;
-            // A job on its way out can't be replaced until it's gone, which
-            // can take as long as launchd gives it.
-            let wait = match booted.status.success() {
-                true => self.exit_timeout.unwrap_or(LAUNCHD_EXIT_TIMEOUT) + 5,
-                false => 0,
-            };
-            let until = Instant::now() + Duration::from_secs(wait);
-            loop {
-                let out = launchctl(&["bootstrap", &domain, &path_str])?;
-                if out.status.success() {
-                    return Ok(domain);
-                }
-                if Instant::now() >= until {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-        bail!("launchctl couldn't load {}", path.display())
+        load_plist(self.label, &path, self.exit_timeout)
     }
 }
 
-fn domains() -> [String; 2] {
+/// Loads a launchd agent's plist, already written, replacing a running
+/// job. `exit_timeout` is the job's, if not launchd's default. Returns the
+/// launchd domain it's in.
+pub(crate) fn load_plist(label: &str, path: &Path, exit_timeout: Option<u64>) -> Result<String> {
+    let path_str = path.to_string_lossy().to_string();
+    // A GUI session's domain when there is one; over ssh with nobody
+    // logged in at the screen, the user domain.
+    for domain in domains() {
+        let booted = launchctl(&["bootout", &format!("{domain}/{label}")])?;
+        // A job on its way out can't be replaced until it's gone, which
+        // can take as long as launchd gives it.
+        let wait = match booted.status.success() {
+            true => exit_timeout.unwrap_or(LAUNCHD_EXIT_TIMEOUT) + 5,
+            false => 0,
+        };
+        let until = Instant::now() + Duration::from_secs(wait);
+        loop {
+            let out = launchctl(&["bootstrap", &domain, &path_str])?;
+            if out.status.success() {
+                return Ok(domain);
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    bail!("launchctl couldn't load {}", path.display())
+}
+
+pub(crate) fn domains() -> [String; 2] {
     let uid = unsafe { libc::getuid() };
     [format!("gui/{uid}"), format!("user/{uid}")]
 }
 
 /// Stops a launchd agent and removes its plist. Returns the plist's path.
-fn stop_launch_agent(label: &str) -> Result<PathBuf> {
+pub(crate) fn stop_launch_agent(label: &str) -> Result<PathBuf> {
     for domain in domains() {
         let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
     }
