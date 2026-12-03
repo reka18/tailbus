@@ -267,6 +267,15 @@ enum ServiceCmd {
 }
 
 pub fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if let Some(launch) = crate::launch::parse(&args) {
+        let err = match launch.and_then(crate::launch::run) {
+            Ok(never) => match never {},
+            Err(e) => e,
+        };
+        eprintln!("{APP_NAME}: {err:#}");
+        return ExitCode::FAILURE;
+    }
     match run(parse()) {
         Ok(code) => code,
         Err(e) => {
@@ -283,7 +292,11 @@ fn parse() -> Cli {
     let command = Cli::command()
         .name(app.name)
         .bin_name(app.name)
-        .about(app.about);
+        .about(app.about)
+        .after_help(format!(
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude (codex, gemini and telchar to come).",
+            n = app.name
+        ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
     if cli.agent.is_none() {
         cli.agent = env_var("AGENT");
