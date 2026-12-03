@@ -199,6 +199,15 @@ pub enum Request {
     ApprovalAnswer {
         id: String,
         allow: bool,
+        /// The approval's code, typed by the person at the terminal.
+        #[serde(default)]
+        code: String,
+    },
+    /// A thread as `agent` sees it: its own part, which also notes any
+    /// teammate's text it reads. The reply is a `Thread`.
+    AgentThread {
+        agent: String,
+        id: String,
     },
     /// A tailbus terminal's watch on its session: returns the IDs of the
     /// messages that may wake `session` once they differ from `known`, or
@@ -278,6 +287,7 @@ impl Request {
             | Request::Subagent { agent, .. }
             | Request::TeamTool { agent, .. }
             | Request::TeamApprove { agent, .. }
+            | Request::AgentThread { agent, .. }
             | Request::Pending { agent, .. }
             | Request::TurnEnded { agent }
             | Request::Progress { agent, .. }

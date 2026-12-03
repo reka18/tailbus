@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     asked       TEXT NOT NULL,
     action      TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
+    code        TEXT NOT NULL DEFAULT '',
     allowed     INTEGER,
     answered_by TEXT,
     answered_at INTEGER
@@ -438,6 +439,10 @@ impl Store {
              SELECT ?2, created_at, app, last_live, session FROM agents WHERE name = ?1",
             params![from, to],
         )?;
+        tx.execute(
+            "UPDATE approvals SET agent = ?2 WHERE agent = ?1",
+            params![from, to],
+        )?;
         // An address keeps its machine and takes the new name.
         tx.execute(
             "UPDATE inbox SET agent = ?2, recipient = CASE
@@ -471,8 +476,8 @@ impl Store {
     /// Keeps a new approval, pending.
     pub fn add_approval(&self, a: &crate::proto::Approval) -> Result<()> {
         self.db.execute(
-            "INSERT INTO approvals (id, agent, request, teammate, asked, action, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO approvals (id, agent, request, teammate, asked, action, created_at, code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 a.id,
                 a.agent,
@@ -480,7 +485,8 @@ impl Store {
                 a.teammate,
                 a.asked,
                 a.action,
-                a.created_at
+                a.created_at,
+                a.code
             ],
         )?;
         Ok(())
@@ -523,7 +529,7 @@ impl Store {
         machine: &str,
     ) -> Result<Vec<(crate::proto::Approval, Option<bool>)>> {
         let mut stmt = self.db.prepare(&format!(
-            "SELECT id, agent, request, teammate, asked, action, created_at, allowed
+            "SELECT id, agent, request, teammate, asked, action, created_at, allowed, code
              FROM approvals WHERE {clause} ORDER BY created_at, id"
         ))?;
         let rows = stmt.query_map([arg], |r| {
@@ -537,6 +543,7 @@ impl Store {
                     asked: r.get(4)?,
                     action: r.get(5)?,
                     created_at: r.get(6)?,
+                    code: r.get(8)?,
                 },
                 r.get::<_, Option<bool>>(7)?,
             ))
@@ -555,13 +562,17 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Whether the owner allowed a session to act on teammate's request
-    /// `request`.
-    pub fn approved(&self, request: &str) -> Result<bool> {
+    /// Whether the owner allowed `agent` to act on teammate `login`'s
+    /// request `request`: all three must match, so an Allow can't be
+    /// carried to another agent or a reused ID from someone else.
+    pub fn approved(&self, agent: &str, request: &str, login: &str) -> Result<bool> {
         Ok(self
             .db
-            .prepare("SELECT 1 FROM approvals WHERE request = ?1 AND allowed = 1")?
-            .exists([request])?)
+            .prepare(
+                "SELECT 1 FROM approvals
+                 WHERE agent = ?1 AND request = ?2 AND teammate = ?3 AND allowed = 1",
+            )?
+            .exists(params![agent, request, login])?)
     }
 
     pub fn agents(&self) -> Result<Vec<AgentRow>> {
@@ -1200,6 +1211,12 @@ impl Store {
         n += self
             .db
             .execute("DELETE FROM receipts WHERE at < ?1", [before])?;
+        // An approval goes with its request, so a reused request ID can't
+        // find an old Allow.
+        n += self.db.execute(
+            "DELETE FROM approvals WHERE request NOT IN (SELECT id FROM inbox)",
+            [],
+        )?;
         // A moved agent's old name stops leading to it once nothing could
         // still be answering it.
         n += self

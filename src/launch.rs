@@ -131,11 +131,14 @@ pub struct Launch {
 impl Launch {
     fn new(name: Option<String>, app: AppKind, args: &[OsString]) -> Self {
         let headless = app == AppKind::Telchar && args.iter().any(|a| a == "--headless");
-        let team = args.iter().any(|a| a == "--team");
+        // Only tailbus's own flag, right after the app: `--team` anywhere
+        // else is the app's, such as a prompt's text.
+        let team = args.first().is_some_and(|a| a == "--team");
         let args = args
             .iter()
-            .filter(|a| !(headless && *a == "--headless") && *a != "--team")
-            .cloned()
+            .enumerate()
+            .filter(|(i, a)| !(headless && *a == "--headless") && !(team && *i == 0))
+            .map(|(_, a)| a.clone())
             .collect();
         Launch {
             name,
@@ -389,10 +392,23 @@ pub fn run(action: Action) -> Result<()> {
             return crate::headless::stop(&Paths::find()?, &name);
         }
     };
-    if launch.team
-        && let Some(why) = team_refused(launch.app)
-    {
-        anyhow::bail!(why);
+    if launch.team {
+        if let Some(why) = team_refused(launch.app) {
+            anyhow::bail!(why);
+        }
+        if !crate::setup::team_hook_installed() {
+            anyhow::bail!(
+                "--team needs the Claude Code plugin's team hook, which holds the session to \
+                 reading while a teammate's message is in its turn, and it isn't installed: \
+                 run `{APP_NAME} setup refresh`, then try again"
+            );
+        }
+        if crate::team::wide_folder(&std::env::current_dir()?) {
+            anyhow::bail!(
+                "--team won't start in / or your home folder: a teammate's request could \
+                 read everything in it. Start it in a project's folder"
+            );
+        }
     }
     let name = launch.name.as_deref().map(valid_name);
     match launch.app {
@@ -402,9 +418,12 @@ pub fn run(action: Action) -> Result<()> {
                 .into_iter()
                 .map(|n| (agent_var(), OsString::from(n)))
                 .collect();
-            if launch.team {
-                env.push((team_var(), OsString::from("1")));
-            }
+            // Always set, so a session started inside a --team one doesn't
+            // inherit it.
+            env.push((
+                team_var(),
+                OsString::from(if launch.team { "1" } else { "" }),
+            ));
             match exec(&claude, &launch.args, &env)? {}
         }
         AppKind::Codex | AppKind::Gemini => {
@@ -592,6 +611,10 @@ mod tests {
         assert!(l.team);
         assert_eq!(l.args, args(&["--resume", "abc"]));
         assert!(!start(&["@api", "claude"]).team);
+        // Anywhere else it's the app's own, such as a prompt's text.
+        let p = start(&["@api", "claude", "-p", "--team"]);
+        assert!(!p.team);
+        assert_eq!(p.args, args(&["-p", "--team"]));
         assert_eq!(team_refused(AppKind::Claude), None);
         for app in [
             AppKind::Codex,

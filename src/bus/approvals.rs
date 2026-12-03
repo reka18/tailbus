@@ -2,21 +2,24 @@
 //! teammate's request.
 //!
 //! There's one record for each, kept in the store of the bus on the
-//! session's machine, so a restart doesn't forget it. Every surface the
-//! owner has shows it, and the first answer counts; the others close:
+//! session's machine, so a restart doesn't forget it. Only a person's
+//! answer counts, and the first one closes the rest:
 //!
-//! - `tailbus approvals`, `tailbus approve <id>` and `tailbus reject <id>`,
-//!   on any of the owner's machines, which reach the machine holding it;
-//! - a dialog on each of the owner's Macs, through the same asks as
-//!   permission alerts;
-//! - an ask (kind "ask") in each live Claude Code session of the owner's,
-//!   which the session shows as a carousel and answers with `ask_answer`.
-//!   Only a turn the user is in counts, so a session can't answer for them;
-//! - on Linux, a desktop notification pointing at `tailbus approve`, when
-//!   `notify-send` is there.
+//! - a click on the dialog on one of the owner's Macs, through the same
+//!   asks as permission alerts;
+//! - `tailbus approve <id>` or `tailbus reject <id>` at a terminal on any of
+//!   the owner's machines, which needs a TTY and the approval's short code
+//!   typed in, and reaches the machine holding it.
+//!
+//! Each of the owner's live Claude Code sessions (not door sessions) gets a
+//! notice that an approval is waiting and how to answer it, with none of
+//! the teammate's text. A session can't answer it. On Linux, `notify-send`
+//! points at the CLI too, when it's there.
 //!
 //! Answers count only from the owner's own machines: the same Tailscale
-//! owner, never a teammate's or one `allow` names.
+//! owner, never a teammate's or one `allow` names. Any process running as
+//! the owner can sign as the owner, so the code and the TTY are a person's
+//! step, not a lock (#70).
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,19 +28,13 @@ use anyhow::{Context, Result, bail};
 
 use super::{Bus, Draft, lock};
 use crate::config::APP_NAME;
-use crate::local::{Sent, TeamApproval};
+use crate::local::TeamApproval;
 use crate::network::Whois;
-use crate::proto::{
-    Approval, ApprovalAnswer, ApprovalClose, AskPermission, Extras, Message, RunAnswer, RunAsk,
-};
-use crate::store::name_part;
+use crate::proto::{Approval, ApprovalAnswer, ApprovalClose, Message};
 use crate::util::{new_id, now_ms};
 
-/// What an approval's ask in a session names as its resource, before the
-/// approval's ID and the machine holding it.
-const MARK: &str = "tailbus-approval:";
-/// How long a session's ask for an approval stays answerable.
-const ASK_FOR_MS: i64 = 86_400_000;
+/// The first words of an approval's notice to a session, before its ID.
+const NOTICE: &str = "Team approval ";
 
 /// What a surface says about an approval, for the owner to judge.
 pub fn describe(a: &Approval) -> String {
@@ -45,6 +42,18 @@ pub fn describe(a: &Approval) -> String {
         "{} asked {}@{}:\n\n{}\n\n{} would: {}",
         a.teammate, a.agent, a.machine, a.asked, a.agent, a.action
     )
+}
+
+/// A short code for a person to type: six letters and digits, without the
+/// ones easy to misread.
+fn new_code() -> String {
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let id = new_id();
+    id.bytes()
+        .rev()
+        .take(6)
+        .map(|b| CHARS[b as usize % CHARS.len()] as char)
+        .collect()
 }
 
 impl Bus {
@@ -77,8 +86,8 @@ impl Bus {
             Some((_, Some(false))) => return Ok(TeamApproval::Rejected),
             _ => {}
         }
-        if !self.serving_team(agent)?.iter().any(|r| r == request) {
-            bail!("{request} isn't a teammate's request you're serving");
+        if !self.team_requests(agent)?.iter().any(|r| r == request) {
+            bail!("{request} isn't an open teammate's request to {agent}");
         }
         let id = match found {
             Some((a, _)) => a.id,
@@ -92,10 +101,11 @@ impl Bus {
                     machine: me.machine.clone(),
                     agent: agent.to_string(),
                     request: request.to_string(),
-                    teammate: m.msg.team().unwrap_or("a teammate").to_string(),
+                    teammate: m.msg.team().unwrap_or_default().to_string(),
                     asked: crate::alert::clean(&m.msg.body, 600),
                     action: crate::alert::clean(action, 400),
                     created_at: now_ms(),
+                    code: new_code(),
                 };
                 self.db().add_approval(&approval)?;
                 self.event(format!(
@@ -119,7 +129,7 @@ impl Bus {
     }
 
     /// Puts a new approval on every surface: a dialog on the owner's Macs,
-    /// an ask in each live session here, a notification on Linux, and the
+    /// a notice in each live session here, a notification on Linux, and the
     /// same on the owner's other machines.
     fn show_approval(&self, a: &Approval) {
         if self.cfg.alerts {
@@ -173,8 +183,10 @@ impl Bus {
         }
     }
 
-    /// Shows approval `a`, held by `a.machine`, on this machine: an ask in
-    /// each live Claude Code session, and a notification on Linux.
+    /// Tells this machine's people about approval `a`, held by `a.machine`:
+    /// a notice in each live Claude Code session that isn't a door, with
+    /// none of the teammate's text and nothing to answer, and a desktop
+    /// notification on Linux.
     pub fn show_approval_here(&self, a: &Approval) {
         let me = match self.me() {
             Ok(me) => me,
@@ -183,43 +195,38 @@ impl Bus {
         let sessions: Vec<String> = lock(&self.live)
             .holders
             .iter()
-            .filter(|(_, h)| h.app.as_deref() == Some(crate::team::ENFORCING_APP))
+            .filter(|(_, h)| {
+                h.app.as_deref() == Some(crate::team::ENFORCING_APP)
+                    && !h.session.starts_with(crate::door::DOOR_SESSION)
+            })
             .map(|(name, _)| name.clone())
             .collect();
         let now = now_ms();
         for agent in sessions {
-            let ask = Message {
+            let notice = Message {
                 id: new_id(),
                 from: format!("{APP_NAME}@{}", a.machine),
                 to: format!("{agent}@{}", me.machine),
                 body: format!(
-                    "Approval {}: {}\n\nShow this to your user and send their answer with \
-                     ask_answer: once allows it, reject refuses it. Never answer it yourself.",
-                    a.id,
-                    describe(a)
+                    "{NOTICE}{} is waiting for your user: {}@{} asks to act on a teammate's \
+                     request. Tell your user. Only they can answer it: Allow or Reject on the \
+                     dialog on their Mac, or `{APP_NAME} approve {}` (or reject) typed at a \
+                     terminal on any of their machines, with the code it shows. You can't \
+                     answer it.",
+                    a.id, a.agent, a.machine, a.id
                 ),
                 reply_to: None,
-                expects_reply: true,
+                expects_reply: false,
                 created_at: now,
                 pipe: None,
                 attended: false,
-                ext: Some(Box::new(Extras {
-                    ask: Some(Box::new(RunAsk {
-                        expires_at: now + ASK_FOR_MS,
-                        permission: Some(AskPermission {
-                            action: format!("let {} act on a teammate's request", a.agent),
-                            access: None,
-                            resource: Some(format!("{MARK}{}@{}", a.id, a.machine)),
-                            command: Some(a.action.clone()),
-                            offer: vec!["once".into(), "reject".into()],
-                        }),
-                        questions: Vec::new(),
-                    })),
-                    ..Extras::default()
-                })),
+                ext: None,
             };
-            if let Err(e) = self.db().store_incoming(&ask, &me.owner, now) {
-                self.event(format!("couldn't show approval {} to {agent}: {e:#}", a.id));
+            if let Err(e) = self.db().store_incoming(&notice, &me.owner, now) {
+                self.event(format!(
+                    "couldn't tell {agent} about approval {}: {e:#}",
+                    a.id
+                ));
             }
         }
         self.notify();
@@ -230,9 +237,11 @@ impl Bus {
             let _ = std::process::Command::new(notify)
                 .arg(format!("{APP_NAME}: a teammate asks {} to act", a.agent))
                 .arg(format!(
-                    "{}\n\n{APP_NAME} approve {id}  or  {APP_NAME} reject {id}",
+                    "{}\n\nIn a terminal: {APP_NAME} approve {id}  or  {APP_NAME} reject {id}\n\
+                     Code: {code}",
                     describe(a),
-                    id = a.id
+                    id = a.id,
+                    code = a.code
                 ))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -241,19 +250,21 @@ impl Bus {
         }
     }
 
-    /// Takes approval `id` off this machine's sessions: their asks for it
-    /// are handled.
+    /// Takes approval `id`'s notices off this machine's sessions.
     pub fn close_approval_here(&self, id: &str) {
         let Ok(agents) = self.db().agents() else {
             return;
         };
         let now = now_ms();
+        let prefix = format!("{NOTICE}{id} ");
         for agent in agents {
             let Ok(open) = self.db().open_incoming(&agent.name) else {
                 continue;
             };
             for m in open {
-                if approval_of(&m.msg).is_some_and(|(a, _)| a == id) {
+                let ours = crate::store::name_part(&m.msg.from) == APP_NAME.to_string()
+                    && m.msg.body.starts_with(&prefix);
+                if ours {
                     let _ = self.db().ack(&agent.name, &m.msg.id, now);
                 }
             }
@@ -261,8 +272,9 @@ impl Bus {
         self.notify();
     }
 
-    /// The owner's answer to approval `id`, held here. False when someone
-    /// answered first. Reject answers the teammate that the owner declined.
+    /// A person's answer to approval `id`, held here. False when someone
+    /// answered first. Reject answers the teammate that the owner declined,
+    /// if their request is still open.
     pub fn answer_approval(&self, id: &str, allow: bool, by: &str) -> Result<bool> {
         let me = self.me()?;
         let Some((a, _)) = self.db().approval(id, &me.machine)? else {
@@ -276,30 +288,35 @@ impl Bus {
             "approval {id}: {word} by {by}, for {} on {}",
             a.agent, a.request
         ));
-        if !allow {
-            let teammate = self
-                .db()
-                .incoming(&a.request)?
-                .map(|m| m.msg.from)
-                .context("the teammate's request is gone")?;
-            self.send_draft(
-                &a.agent,
-                &teammate,
-                format!(
-                    "{}'s owner declined this request, so {} won't act on it.",
-                    a.agent, a.agent
-                ),
-                Draft {
-                    reply_to: Some(a.request.clone()),
-                    ..Draft::default()
-                },
-            )?;
-        }
         if let Some(ask) = lock(&self.live).approval_dialogs.remove(id) {
             crate::ask::close(self, &ask);
         }
         self.close_approval_here(id);
         self.tell_other_machines(ApprovalClose { id: id.to_string() }, "/v1/approvals/close");
+        if !allow {
+            // Only once the rest is closed: a refusal that can't go doesn't
+            // leave the approval showing.
+            let open = self.db().incoming(&a.request)?.filter(|m| {
+                m.acked_at.is_none() && m.cancelled_at.is_none() && m.msg.team().is_some()
+            });
+            if let Some(m) = open {
+                let sent = self.send_draft(
+                    &a.agent,
+                    &m.msg.from,
+                    format!(
+                        "{}'s owner declined this request, so {} won't act on it.",
+                        a.agent, a.agent
+                    ),
+                    Draft {
+                        reply_to: Some(a.request.clone()),
+                        ..Draft::default()
+                    },
+                );
+                if let Err(e) = sent {
+                    self.event(format!("approval {id}: couldn't tell the teammate: {e:#}"));
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -362,14 +379,16 @@ impl Bus {
         Ok(all)
     }
 
-    /// The owner's answer to approval `id` from the CLI here, sent to the
-    /// machine holding it.
-    pub fn answer_from_cli(&self, id: &str, allow: bool) -> Result<String> {
+    /// A person's answer to approval `id` from the CLI here, with the code
+    /// they typed, sent to the machine holding it.
+    pub fn answer_from_cli(&self, id: &str, allow: bool, code: &str) -> Result<String> {
         let me = self.me()?;
-        let by = format!("{APP_NAME} on {}", me.machine);
         let here = self.db().approval(id, &me.machine)?;
         let held = match here {
-            Some(_) => me.machine.clone(),
+            Some((a, _)) => {
+                check_code(&a, code)?;
+                me.machine.clone()
+            }
             None => self
                 .approvals()?
                 .into_iter()
@@ -380,9 +399,9 @@ impl Bus {
                 })?,
         };
         let counted = if held == me.machine {
-            self.answer_approval(id, allow, &by)?
+            self.answer_approval(id, allow, &format!("{APP_NAME} on {}", me.machine))?
         } else {
-            self.answer_elsewhere(&held, id, allow)?
+            self.answer_elsewhere(&held, id, allow, code)?
         };
         let word = if allow { "Allowed" } else { "Rejected" };
         Ok(if counted {
@@ -392,8 +411,8 @@ impl Bus {
         })
     }
 
-    /// Sends the owner's answer to the machine holding the approval.
-    fn answer_elsewhere(&self, machine: &str, id: &str, allow: bool) -> Result<bool> {
+    /// Sends a person's answer to the machine holding the approval.
+    fn answer_elsewhere(&self, machine: &str, id: &str, allow: bool, code: &str) -> Result<bool> {
         let status = self.status()?;
         let ip = status
             .peers
@@ -410,13 +429,14 @@ impl Bus {
             &ApprovalAnswer {
                 id: id.to_string(),
                 allow,
+                code: code.to_string(),
             },
         )?;
         Ok(reply["counted"].as_bool().unwrap_or(false))
     }
 
-    /// An answer to approval `id` from another machine: counted only from
-    /// the owner's own.
+    /// A person's answer to approval `id` from the CLI on another machine:
+    /// counted only from the owner's own, with the approval's code.
     pub fn answer_from(&self, who: &Whois, answer: &ApprovalAnswer) -> Result<bool, String> {
         if !self.same_owner(who).map_err(|e| format!("{e:#}"))? {
             return Err(format!(
@@ -424,6 +444,18 @@ impl Bus {
                 who.machine, who.owner
             ));
         }
+        let me = self.me().map_err(|e| format!("{e:#}"))?;
+        let found = self
+            .db()
+            .approval(&answer.id, &me.machine)
+            .map_err(|e| format!("{e:#}"))?;
+        let Some((a, _)) = found else {
+            return Err(format!(
+                "there's no approval {} on {}",
+                answer.id, me.machine
+            ));
+        };
+        check_code(&a, &answer.code).map_err(|e| format!("{e:#}"))?;
         self.answer_approval(
             &answer.id,
             answer.allow,
@@ -431,68 +463,17 @@ impl Bus {
         )
         .map_err(|e| format!("{e:#}"))
     }
-
-    /// A session's `ask_answer` to an approval's ask, if that's what it
-    /// is: the answer goes to the approval, and nothing is sent. None when
-    /// it answers some other ask. Counted only in a turn the session's user
-    /// is in, so a session can't approve on its own.
-    pub(super) fn answer_by_session(
-        &self,
-        agent: &str,
-        reply_to: &str,
-        answer: &RunAnswer,
-    ) -> Result<Option<Sent>> {
-        let me = self.me()?;
-        let Some(m) = self.db().incoming(reply_to)? else {
-            return Ok(None);
-        };
-        let Some((id, machine)) = approval_of(&m.msg) else {
-            return Ok(None);
-        };
-        if name_part(&m.msg.to) != agent || m.owner != me.owner {
-            return Ok(None);
-        }
-        if m.acked_at.is_some() {
-            bail!("approval {id} is already answered");
-        }
-        if !answer.dismissed {
-            let attended = lock(&self.live)
-                .turns
-                .get(agent)
-                .is_some_and(|t| t.attended);
-            if !attended {
-                bail!(
-                    "approval {id} needs your user's own answer: show it to them with your \
-                     question UI (AskUserQuestion), and send what they choose"
-                );
-            }
-            let allow = match answer.reply.as_deref() {
-                Some("once") => true,
-                Some("reject") => false,
-                _ => bail!("approval {id} takes once or reject"),
-            };
-            let by = format!("{agent}@{}'s user", me.machine);
-            if machine == me.machine {
-                self.answer_approval(&id, allow, &by)?;
-            } else {
-                self.answer_elsewhere(&machine, &id, allow)?;
-            }
-        }
-        self.db().ack(agent, reply_to, now_ms())?;
-        self.notify();
-        Ok(Some(Sent {
-            id: reply_to.to_string(),
-            to: format!("{APP_NAME}@{machine}"),
-            kind: "answer".into(),
-            state: "acknowledged".into(),
-            warning: None,
-        }))
-    }
 }
 
-/// The approval an ask is for, and the machine holding it, if it's one.
-fn approval_of(msg: &Message) -> Option<(String, String)> {
-    let resource = msg.ask()?.permission.as_ref()?.resource.as_deref()?;
-    let (id, machine) = resource.strip_prefix(MARK)?.split_once('@')?;
-    Some((id.to_string(), machine.to_string()))
+/// Whether `typed` is approval `a`'s code, ignoring case and spaces.
+fn check_code(a: &Approval, typed: &str) -> Result<()> {
+    let typed: String = typed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_uppercase();
+    if a.code.is_empty() || typed != a.code {
+        bail!("that isn't approval {}'s code", a.id);
+    }
+    Ok(())
 }
