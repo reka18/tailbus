@@ -168,6 +168,33 @@ Each decision has a short why, so it survives later simplification.
     - State directory with permissions `0700`, files `0600`.
     - Acknowledged messages are pruned after 30 days, configurable.
     - Messages are kept until acknowledged, however old.
+14. **Teammates get a tier of their own, for information only** (team mode,
+    [#61](https://github.com/reka18/tailbus/issues/61)). Besides the owner's
+    own machines and `allow`, which get everything, `team` names Tailscale
+    logins that get much less:
+    - They see only live sessions started with `tailbus @name claude
+      --team`, with the app and model but not the billing. Every other
+      agent here is invisible to them, and messages to it are refused,
+      except a reply to a message it sent them.
+    - They may send requests, notices, replies, progress notes and cancels
+      of their own requests, within `team_max_body` bytes and
+      `team_rate` messages an hour per login. No `/pipe` step, run options,
+      ask, answer, attachment, or dialog.
+    - The receiving bus marks each of their messages with the login
+      Tailscale reported (`team` on the message), overwriting anything the
+      sender put there, and clears the mark on anything else.
+    - While a `--team` session holds a teammate's request it was handed and
+      hasn't answered, Claude Code's `PreToolUse` hook lets it only read
+      in its folder (Read, Grep, Glob, with links resolved) and use the
+      bus's message tools, and the bus takes only its reply to that
+      request: no new request to another agent, and no ask of the
+      teammate. With the daemon down, the hook refuses the call.
+    - Only Claude Code can be held to that, so the launcher refuses `--team`
+      for every other app, and the bus ignores the flag from one.
+    - *Why:* the request text is untrusted, so a teammate's reach is
+      limited by what the session can do, not by what it's told. Both
+      sides list each other in `team`; it's per session so nothing is
+      exposed by accident.
 
 ## Components
 
@@ -1234,8 +1261,10 @@ user runs on their repos, which follows the essay.
   limited to your OS user on each machine. On the socket, each client is
   one agent, by its token, or the owner.
 - **Who can send:** machines owned by the same Tailscale account by default,
-  plus an explicit allowlist. Each message records the sender's machine and
-  owner as Tailscale reported them.
+  plus an explicit allowlist. Teammates named in `team` can reach only
+  `--team` sessions, with information requests only, and a session serving
+  one can only read and reply (decision 14). Each message records the
+  sender's machine and owner as Tailscale reported them.
 - **What a message can do:** become text in the recipient's conversation,
   nothing more. Agent apps keep their own permission prompts in force.
   A message to a bot also starts a turn with nobody watching, which is why
