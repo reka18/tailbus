@@ -14,6 +14,20 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-03: A program that only shares an app's name doesn't fail `setup all`
+
+- **Decision:** `tailbus setup all` skips, with a note, a program named
+  for an app whose `--version` runs but prints no version at all, such as
+  Debian's `pi`, which prints the digits of pi. A real app below its floor
+  still fails `setup all`, and `tailbus setup <app>` still refuses either.
+  A `--version` that exits with an error is reported as failed, not as an
+  app too old.
+- **Why:** the #62 review proved an unrelated `pi` on `PATH` failed `setup
+  all`, which Homebrew's post-install runs. Ray chose that a too-old app
+  fails `setup all`; a program that isn't the app at all isn't too old.
+- **Cost:** an app so broken that `--version` prints nothing is skipped by
+  `setup all` rather than failing it; `setup <app>` shows why.
+
 ## 2026-12-03: opencode, pi and omp run natively, and the pi and omp bridge kinds go
 
 - **Decision:** `tailbus @name opencode|pi|omp` starts each app with a

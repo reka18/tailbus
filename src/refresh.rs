@@ -141,6 +141,14 @@ pub fn bridges(doc: &mut toml_edit::DocumentMut) -> Result<(Vec<Moved>, Vec<Stri
         let old: toml::Value =
             toml::from_str(&text).with_context(|| format!("reading [bridges.{agent}]"))?;
         if let Some(kind) = old.get("kind").and_then(|k| k.as_str()) {
+            if let gone @ ("pi" | "omp") = kind {
+                shadowing.push(format!(
+                    "[bridges.{agent}] says kind = \"{gone}\", which {APP_NAME} 0.3.1 removed, so \
+                     it no longer runs: start {gone} as a session with `{APP_NAME} @{agent} {gone}`, \
+                     then delete the table"
+                ));
+                continue;
+            }
             let kind: Option<Kind> = toml::Value::String(kind.to_string()).try_into().ok();
             if kind == Some(Kind::Codesmith) {
                 shadowing.push(format!(
@@ -525,6 +533,24 @@ pub fn run(paths: &Paths) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // M6 (#62 review): a table of a removed kind isn't passed over in silence.
+    #[test]
+    fn refresh_names_a_table_of_a_removed_bridge_kind() {
+        for kind in ["pi", "omp"] {
+            let mut doc: toml_edit::DocumentMut =
+                format!("[bridges.x]\nkind = \"{kind}\"\ncommand = \"{kind}\"\n")
+                    .parse()
+                    .unwrap();
+            let (moved, said) = bridges(&mut doc).unwrap();
+            assert!(moved.is_empty());
+            assert!(
+                said.iter()
+                    .any(|l| l.contains("[bridges.x]") && l.contains(kind)),
+                "refresh said nothing about kind = \"{kind}\": {said:?}"
+            );
+        }
+    }
 
     fn paths() -> Paths {
         let dir = std::env::temp_dir().join(format!("tb-refresh-{}", crate::util::new_id()));

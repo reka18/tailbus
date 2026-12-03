@@ -237,11 +237,41 @@ fn opencode_cli_config(plugin: &Path, user: Option<&str>) -> Result<Value> {
     if !plugins.is_array() {
         bail!("OPENCODE_CLI_CONFIG_CONTENT's plugins isn't a list");
     }
-    plugins
-        .as_array_mut()
-        .expect("checked")
-        .push(Value::String(format!("file://{}", plugin.display())));
+    let plugins = plugins.as_array_mut().expect("checked");
+    // A launch started from a shell inside another tailbus opencode inherits
+    // that launch's plugin: drop it, so one helper wakes this session.
+    plugins.retain(|p| !p.as_str().is_some_and(is_native_plugin));
+    plugins.push(Value::String(file_url(plugin)));
     Ok(config)
+}
+
+/// A `file://` URL for a path, percent-encoding everything but unreserved
+/// characters and `/`, so a `#`, `?`, `%` or space in it survives.
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                url.push(*byte as char)
+            }
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url
+}
+
+/// Whether a plugin entry is the opencode plugin of a tailbus launch:
+/// `file://…/native/<pid>/opencode`, as `file_url` writes it.
+fn is_native_plugin(entry: &str) -> bool {
+    let Some(path) = entry.strip_prefix("file://") else {
+        return false;
+    };
+    let mut parts = path.rsplit('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("opencode"), Some(pid), Some("native"))
+            if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+    )
 }
 
 fn opencode_package() -> Value {
@@ -263,7 +293,8 @@ fn omp_package() -> Value {
 }
 
 /// The `mcp.json` beside omp's extension: tailbus's MCP server, with this
-/// session's variables, since omp's daemon starts it, not the session.
+/// session's variables. omp's session starts it as a child of its own, one
+/// per launch, and it exits with the session.
 fn omp_mcp(plan: &Plan) -> Value {
     let env: serde_json::Map<String, Value> = plan
         .server_env
@@ -307,6 +338,30 @@ fn object_at<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_plugin_url_encodes_what_a_url_would_cut() {
+        let url = file_url(Path::new("/tmp/a b#c?d%e/native/9/opencode"));
+        assert_eq!(url, "file:///tmp/a%20b%23c%3Fd%25e/native/9/opencode");
+    }
+
+    #[test]
+    fn only_tailbus_native_plugins_are_dropped_from_inherited_config() {
+        assert!(is_native_plugin("file:///s/tailbus/native/123/opencode"));
+        assert!(is_native_plugin("file:///s/tb%231/native/7/opencode"));
+        assert!(!is_native_plugin("file:///home/me/plugins/opencode"));
+        assert!(!is_native_plugin("file:///s/native/abc/opencode"));
+        assert!(!is_native_plugin("some-npm-plugin"));
+        let cfg = opencode_cli_config(
+            Path::new("/s/native/2/opencode"),
+            Some(r#"{"plugins":["file:///s/native/1/opencode","mine"]}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["plugins"],
+            serde_json::json!(["mine", "file:///s/native/2/opencode"])
+        );
+    }
     use super::*;
 
     fn plan() -> Plan {

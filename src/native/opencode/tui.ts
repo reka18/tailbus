@@ -5,6 +5,11 @@
 // bus message arrives: `tailbus hook native`, run beside it, says when, and
 // this sends the prompt with opencode's own session.prompt. Nothing is saved
 // to opencode's settings.
+//
+// opencode 2.3.2 gives a plugin no way to read the prompt being typed, so a
+// wake is held only while a turn runs, while a permission dialog is open, and
+// while no session is on screen (the home screen, where the user may be
+// writing a first prompt). It never creates a session or leaves the screen.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { Plugin } from "@opencode/plugin/tui";
@@ -12,20 +17,79 @@ import { Plugin } from "@opencode/plugin/tui";
 const BIN = process.env.__PREFIX___BIN ?? "tailbus";
 // How often a held wake is tried again, while the session is busy.
 const RETRY_MS = 1000;
+// A helper that couldn't be started (the binary is gone) isn't tried again
+// for this long.
+const SPAWN_BACKOFF_MS = 30_000;
+
+// A model as opencode gives it: `{providerID, id}` in session events,
+// `{providerID, modelID}` from ui.model.current().
+function modelName(m: any): string | undefined {
+  const id = m?.id ?? m?.modelID;
+  if (!id) return undefined;
+  return m.providerID ? `${m.providerID}/${id}` : String(id);
+}
 
 export default Plugin.define({
   id: "tailbus.wake",
   setup(context: any) {
     let helper: ChildProcess | undefined;
+    let spawnFailedAt = 0;
+    let stopped = false;
     let held: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let busy = false;
     let dialog = false;
+    let model: string | undefined;
+    // The session whose turn is running. Its end, and its dialogs, count
+    // even after the user moves to another session or home.
+    let turn: string | undefined;
+    let failedWake: string | undefined;
 
-    const send = (event: Record<string, unknown>) => {
+    const write = (event: Record<string, unknown>) => {
       try {
         helper?.stdin?.write(JSON.stringify(event) + "\n");
       } catch {}
+    };
+
+    const start = () => {
+      if (helper || stopped || Date.now() - spawnFailedAt < SPAWN_BACKOFF_MS) return;
+      let child: ChildProcess;
+      try {
+        child = spawn(BIN, ["hook", "native"], { stdio: ["pipe", "pipe", "ignore"], env: process.env });
+      } catch {
+        spawnFailedAt = Date.now();
+        return;
+      }
+      helper = child;
+      child.on("error", () => {
+        spawnFailedAt = Date.now();
+        if (helper === child) helper = undefined;
+      });
+      child.stdin?.on("error", () => {});
+      child.on("exit", () => {
+        if (helper === child) helper = undefined;
+      });
+      createInterface({ input: child.stdout! }).on("line", (line) => {
+        try {
+          const msg = JSON.parse(line);
+          if (typeof msg.wake === "string") {
+            held = msg.wake;
+            if (!timer) void deliver();
+          }
+        } catch {}
+      });
+      // A new helper knows nothing yet: tell it where things stand.
+      if (model) write({ event: "model", model });
+      if (dialog) write({ event: "dialog_open" });
+      write({ event: busy ? "busy" : "idle" });
+    };
+
+    const send = (event: Record<string, unknown>) => {
+      if (!helper) {
+        start();
+        return; // start() just told it the state, this event included
+      }
+      write(event);
     };
 
     // The session on screen, if one is.
@@ -33,52 +97,47 @@ export default Plugin.define({
       const route = context.ui?.router?.current?.();
       return route?.type === "session" ? route.sessionID : undefined;
     };
+    const sessionOf = (event: any): string | undefined => event?.data?.sessionID;
     const mine = (event: any) => {
-      const id = event?.data?.sessionID;
-      return id !== undefined && id === onScreen();
+      const id = sessionOf(event);
+      return id !== undefined && (id === onScreen() || id === turn);
+    };
+
+    const retry = () => {
+      if (!timer) timer = setTimeout(deliver, RETRY_MS);
     };
 
     const deliver = async () => {
       timer = undefined;
       if (!held) return;
-      if (busy || dialog) {
-        timer = setTimeout(deliver, RETRY_MS);
+      const sessionID = onScreen();
+      if (busy || dialog || !sessionID) {
+        retry();
         return;
       }
       const text = held;
       held = undefined;
       try {
-        let sessionID = onScreen();
-        if (!sessionID) {
-          const created = await context.client.session.create({
-            location: context.location ?? context.data.location.default(),
-          });
-          sessionID = created?.data?.id ?? created?.id;
-          if (sessionID) context.ui.router.navigate({ type: "session", sessionID });
-        }
-        if (sessionID) await context.client.session.prompt({ sessionID, text });
+        await context.client.session.prompt({ sessionID, text });
+        failedWake = undefined;
       } catch (err) {
-        context.ui?.toast?.show?.({ title: "tailbus", message: `Couldn't wake the session: ${err}`, variant: "error" });
+        // Keep the wake and try again; say so once, not every second.
+        held ??= text;
+        if (failedWake !== text) {
+          failedWake = text;
+          context.ui?.toast?.show?.({ title: "tailbus", message: `Couldn't wake the session yet: ${err}`, variant: "error" });
+        }
+        retry();
       }
     };
 
-    helper = spawn(BIN, ["hook", "native"], { stdio: ["pipe", "pipe", "ignore"], env: process.env });
-    helper.on("exit", () => {
-      helper = undefined;
-    });
-    createInterface({ input: helper.stdout! }).on("line", (line) => {
-      try {
-        const msg = JSON.parse(line);
-        if (typeof msg.wake === "string") {
-          held = msg.wake;
-          if (!timer) void deliver();
-        }
-      } catch {}
-    });
+    start();
 
     const stops = [
       context.data.on("session.execution.started", (e: any) => {
-        if (!mine(e)) return;
+        const id = sessionOf(e);
+        if (id === undefined || id !== onScreen()) return;
+        turn = id;
         busy = true;
         send({ event: "busy" });
       }),
@@ -86,6 +145,8 @@ export default Plugin.define({
         (type) =>
           context.data.on(type, (e: any) => {
             if (!mine(e)) return;
+            if (turn !== undefined && sessionOf(e) !== turn) return;
+            turn = undefined;
             busy = false;
             dialog = false;
             send({ event: "idle" });
@@ -102,17 +163,23 @@ export default Plugin.define({
         send({ event: "dialog_closed" });
       }),
       context.data.on("session.model.selected", (e: any) => {
-        const m = e?.data?.model;
-        if (mine(e) && m?.id) send({ event: "model", model: m.providerID ? `${m.providerID}/${m.id}` : m.id });
+        const name = modelName(e?.data?.model);
+        if (!mine(e) || !name) return;
+        model = name;
+        send({ event: "model", model });
       }),
     ];
     try {
-      const m = context.ui?.model?.current?.();
-      if (m?.id) send({ event: "model", model: m.providerID ? `${m.providerID}/${m.id}` : m.id });
+      const name = modelName(context.ui?.model?.current?.());
+      if (name) {
+        model = name;
+        send({ event: "model", model });
+      }
     } catch {}
     send({ event: "idle" });
 
     return () => {
+      stopped = true;
       for (const stop of stops) {
         try {
           stop?.();
