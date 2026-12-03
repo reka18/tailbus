@@ -264,6 +264,8 @@ impl Server {
                     client_pid: self.client_pid,
                     client: self.client.clone(),
                     billing: billing.clone(),
+                    // Claude Code's hooks report its model.
+                    model: None,
                 })?;
                 Ok((c, held))
             });

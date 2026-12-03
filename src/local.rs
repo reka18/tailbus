@@ -37,6 +37,10 @@ pub enum Request {
         /// How the session is billed, from `claude auth status`.
         #[serde(default)]
         billing: Option<crate::proto::Billing>,
+        /// The model it runs, when it's known at the start, as a bridge's
+        /// is. Hooks report a Claude Code session's later.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Send {
         agent: String,
@@ -98,6 +102,8 @@ pub enum Request {
         agent: String,
         session: String,
         client_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Seen>,
     },
     /// A turn is starting in a session, either from a prompt its user typed
     /// or from a wake. The reply hands over what's waiting, which must be
@@ -107,6 +113,8 @@ pub enum Request {
         session: String,
         client_pid: u32,
         typed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Seen>,
     },
     /// The permission hook's prompt: held until the user answers an alert
     /// on one of their Macs, or answers at the terminal. The reply is a
@@ -130,6 +138,20 @@ pub enum Request {
         agent: String,
         tool: String,
         input: serde_json::Value,
+        #[serde(default)]
+        session: String,
+        #[serde(default)]
+        client_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Seen>,
+    },
+    /// A session's model, from a hook: at session start, or after a switch.
+    /// An older daemon turns this down, which costs only the model.
+    Model {
+        agent: String,
+        session: String,
+        client_pid: u32,
+        model: Seen,
     },
     /// The subagent hook: whether a session may start another subagent. The
     /// reply is a `Verdict`, with the hook's refusal if it may not.
@@ -199,6 +221,7 @@ impl Request {
             | Request::Turn { agent, .. }
             | Request::Permission { agent, .. }
             | Request::ToolDone { agent, .. }
+            | Request::Model { agent, .. }
             | Request::Subagent { agent, .. }
             | Request::Progress { agent, .. }
             | Request::Ack { agent, .. }
@@ -270,6 +293,16 @@ pub struct Hello {
     pub machine: String,
     pub owner: String,
     pub version: String,
+}
+
+/// A model a hook saw a session run, and when: a switch at the time it was
+/// reported, a transcript's at its last reply. A newer sighting wins, so a
+/// transcript's last reply can't undo a switch made since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub model: String,
+    /// Unix milliseconds.
+    pub at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -562,4 +595,87 @@ pub fn recv(client: &mut Client, req: &Request) -> Result<Messages> {
         client.call::<serde_json::Value>(&Request::Confirm)?;
     }
     Ok(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hooks' requests both ways between this binary and 0.2.6's
+    /// daemon: an older daemon reads them, ignoring the model, and old
+    /// hooks' requests, without one, read here.
+    #[test]
+    fn hook_requests_carry_the_model_to_and_from_older_daemons() {
+        /// The requests as tailbus 0.2.6 has them.
+        #[derive(Deserialize, Serialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Old {
+            Hold {
+                agent: String,
+                session: String,
+                app: Option<String>,
+                client_pid: u32,
+                #[serde(default)]
+                client: Option<String>,
+                #[serde(default)]
+                billing: Option<crate::proto::Billing>,
+            },
+            Turn {
+                agent: String,
+                session: String,
+                client_pid: u32,
+                typed: bool,
+            },
+            ToolDone {
+                agent: String,
+                tool: String,
+                input: serde_json::Value,
+            },
+        }
+        let seen = Some(Seen {
+            model: "claude-opus-5-5".into(),
+            at: 1,
+        });
+        let new = [
+            Request::Hold {
+                agent: "a".into(),
+                session: "s".into(),
+                app: None,
+                client_pid: 1,
+                client: None,
+                billing: None,
+                model: Some("m".into()),
+            },
+            Request::Turn {
+                agent: "a".into(),
+                session: "s".into(),
+                client_pid: 1,
+                typed: true,
+                model: seen.clone(),
+            },
+            Request::ToolDone {
+                agent: "a".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({}),
+                session: "s".into(),
+                client_pid: 1,
+                model: seen,
+            },
+        ];
+        for req in &new {
+            let wire = serde_json::to_string(req).unwrap();
+            assert!(wire.contains("\"model\""), "{wire}");
+            let old: Old = serde_json::from_str(&wire).unwrap();
+            let back: Request =
+                serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+            match back {
+                Request::Hold { model, .. } => assert_eq!(model, None),
+                Request::Turn { model, typed, .. } => assert!(model.is_none() && typed),
+                Request::ToolDone { model, session, .. } => {
+                    assert!(model.is_none() && session.is_empty())
+                }
+                _ => panic!("read as another request"),
+            }
+        }
+    }
 }

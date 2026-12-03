@@ -14,6 +14,27 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: peers show each session's model
+
+- **Decision:** every live agent carries the model it runs, beside how
+  it's billed, and `peers`, `peer_list` and the new `peers --json` show
+  it. Claude Code's hooks report it: `SessionStart`'s `model` when it has
+  one, a `PostModelSwitch` hook after a switch, and otherwise the
+  transcript's last reply, read from the file's last 512 KB. Each report
+  carries a time, and a newer one wins, so a reply from before a switch
+  can't undo it. A bridge sends its configured model when it claims its
+  name. Anything else lists no model. The field is optional both ways,
+  so 0.2.6 and this version read each other's agent lists and requests.
+- **Why:** choosing who to hand work to depends on what model they run,
+  and the MCP server can't know: Claude Code doesn't tell it, and
+  `$ANTHROPIC_MODEL` doesn't follow `/model`.
+- **Cost:** the prompt, tool-done and wait hooks read the transcript's
+  tail each time. A reply longer than 512 KB hides the model until the
+  next one. Claude Code before 2.1.251 doesn't know `PostModelSwitch`:
+  it may warn about the hook at start, and its sessions show a switch
+  only after the next reply. A bridge
+  run on a model its request picked still lists the configured one.
+
 ## 2026-12-02: the release falls back to the codesmith-notary profile
 
 - **Decision:** `scripts/ship-release.sh` tries the notarytool profile

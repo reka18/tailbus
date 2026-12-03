@@ -243,7 +243,7 @@ small, because every tool costs every session context.
 | `msg_ack(id)` | Marks a message handled without replying. |
 | `msg_inbox()` | Lists what's still owed: pending messages to you, plus your sent messages that are queued or unanswered. For use after `/clear` or a restart. |
 | `msg_thread(id)` | Shows a whole thread. |
-| `peer_list()` | Lists agents across machines, whether each is live, and its provider if recorded. |
+| `peer_list()` | Lists agents across machines, whether each is live, and its provider and model if known. |
 
 The server's instructions to the agent fit in 512 characters, because Codex
 advises that the first 512 stand on their own (Claude Code allows 4,096).
