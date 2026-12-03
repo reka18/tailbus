@@ -35,7 +35,15 @@ export default function (pi: any) {
     const servers = pi.getMcpServers?.() ?? {};
     const names = Array.isArray(servers) ? servers.map((s: any) => s?.name) : Object.keys(servers);
     if (!names.includes(SERVER)) {
-      pi.registerMcpServer(SERVER, { command: BIN, args: ["mcp"], env: serverEnv(), timeout: 660 });
+      pi.registerMcpServer(SERVER, {
+        command: BIN,
+        args: ["mcp"],
+        env: serverEnv(),
+        timeout: 660,
+        // The bus tools are called by name, as the wake prompt says.
+        exposure: "direct",
+        description: "tailbus: messages to and from other AI agents on the bus",
+      });
     }
   } catch (err) {
     console.error(`tailbus: couldn't add its MCP server: ${err}`);
