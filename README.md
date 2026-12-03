@@ -30,8 +30,10 @@ the `acr`, `review` and `review-score` skills, which a session runs itself.
 
 On every machine that should be on the bus, first install
 [Tailscale](https://tailscale.com/download) and sign in to your tailnet (not
-needed for a [local bus](#a-local-bus)). Then, with
-[Homebrew](https://brew.sh) on macOS or Linux:
+needed for a [local bus](#a-local-bus)), and install
+[Claude Code](https://code.claude.com/docs/en/overview), since
+`tailbus setup claude` uses the `claude` command to add the plugin. Then,
+with [Homebrew](https://brew.sh) on macOS or Linux:
 
 ```sh
 brew install reka18/tap/tailbus
@@ -44,6 +46,13 @@ or a step at a time:
 tailbus service install     # run the bus now and at every login: launchd, or systemd --user
 tailbus setup claude        # add the Claude Code plugin
 ```
+
+**Claude Code installed later.** Without the `claude` command,
+`tailbus setup all` still starts the bus and writes the plugin's files, but
+stops with an error before adding the plugin to Claude Code. Nothing adds it
+on its own once Claude Code turns up, so after installing Claude Code, run
+`tailbus setup claude`. Until then, sessions don't see the bus. If you know
+Claude Code is coming later, run `tailbus service install` now instead.
 
 On Debian or Ubuntu, tailbus is also in reka18's
 [apt repository](https://github.com/reka18/apt). Set it up once, then
