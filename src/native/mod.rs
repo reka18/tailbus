@@ -57,11 +57,7 @@ pub struct Plan {
 
 /// Writes the app's plugin or extension into a folder of this launch's,
 /// and returns the arguments and environment to start the app with.
-pub fn prepare(
-    app_kind: AppKind,
-    name: Option<String>,
-    args: &[OsString],
-) -> Result<Start> {
+pub fn prepare(app_kind: AppKind, name: Option<String>, args: &[OsString]) -> Result<Start> {
     let paths = Paths::find()?;
     paths.make_state_dir()?;
     paths.check_socket()?;
