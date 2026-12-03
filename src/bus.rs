@@ -28,6 +28,8 @@ use crate::store::{Acked, Due, Incoming, Outgoing, Store, Stored, machine_part, 
 use crate::usage;
 use crate::util::{Address, is_id, new_id, now_ms, valid_name};
 
+mod approvals;
+
 const DAY_MS: i64 = 86_400_000;
 /// Why a request's recipient can't answer it, or ask about it.
 pub const CANCELLED: &str =
@@ -114,10 +116,8 @@ struct Live {
     starting: HashMap<String, (PathBuf, i64)>,
     /// What each teammate sent in the last hour.
     team_rates: crate::team::Rates,
-    /// Teammates' requests their recipient's user allowed it to act on.
-    team_approved: HashSet<String>,
-    /// The dialog asking about each teammate's request, while it's up.
-    team_asks: HashMap<String, String>,
+    /// The Mac dialog showing each approval held here, while it's up.
+    approval_dialogs: HashMap<String, String>,
 }
 
 /// Handoffs to an agent's sessions in a row, without its user typing.
@@ -472,108 +472,12 @@ impl Bus {
         if live.turns.get(agent).is_some_and(|t| t.attended) {
             return Ok(Vec::new());
         }
+        drop(live);
+        let db = self.db();
         Ok(serving
             .into_iter()
-            .filter(|r| !live.team_approved.contains(r))
+            .filter(|r| !db.approved(r).unwrap_or(false))
             .collect())
-    }
-
-    /// Asks `agent`'s user, on their Macs, whether it may act on teammate's
-    /// request `request`, doing `action`, and waits up to `wait` for the
-    /// click. Allow lets it use its usual tools for that request; Reject
-    /// answers the teammate that its user declined. Called again while
-    /// the dialog is up, it waits on the same dialog.
-    pub fn team_approve(
-        &self,
-        agent: &str,
-        request: &str,
-        action: &str,
-        wait: Duration,
-    ) -> Result<crate::local::TeamApproval> {
-        use crate::local::TeamApproval;
-        if !self.serving_team(agent)?.iter().any(|r| r == request) {
-            bail!("{request} isn't a teammate's request you're serving");
-        }
-        if lock(&self.live).team_approved.contains(request) {
-            return Ok(TeamApproval::Approved);
-        }
-        let pending = lock(&self.live).team_asks.get(request).cloned();
-        let ask = match pending {
-            Some(ask) => ask,
-            None => {
-                let m = self
-                    .db()
-                    .incoming(request)?
-                    .context("the request is gone")?;
-                let me = self.me()?;
-                let prompt = crate::ask::Prompt {
-                    title: format!("{APP_NAME}: a teammate asks {agent} to act"),
-                    text: format!(
-                        "{} ({}) asked {agent}@{}:\n\n{}\n\n{agent} would: {}\n\nAllow lets \
-                         {agent} do it now, with your usual permissions.",
-                        m.msg.team().unwrap_or("a teammate"),
-                        m.msg.from,
-                        me.machine,
-                        crate::alert::clean(&m.msg.body, 600),
-                        crate::alert::clean(action, 400),
-                    ),
-                    buttons: vec!["Reject".into(), "Allow".into()],
-                };
-                let (ask, sent) = crate::ask::ask(self, prompt)?;
-                if sent == 0 {
-                    crate::ask::close(self, &ask);
-                    return Ok(TeamApproval::NoDialog);
-                }
-                lock(&self.live)
-                    .team_asks
-                    .insert(request.to_string(), ask.clone());
-                ask
-            }
-        };
-        let deadline = Instant::now() + wait;
-        loop {
-            if let Some(answer) = crate::ask::answer(self, &ask) {
-                return self.settle_team_approval(agent, request, &ask, answer.choice == 1);
-            }
-            if Instant::now() >= deadline {
-                return Ok(TeamApproval::Waiting);
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-    }
-
-    /// Applies the user's click on a teammate's request.
-    fn settle_team_approval(
-        &self,
-        agent: &str,
-        request: &str,
-        ask: &str,
-        allowed: bool,
-    ) -> Result<crate::local::TeamApproval> {
-        lock(&self.live).team_asks.remove(request);
-        crate::ask::close(self, ask);
-        if allowed {
-            lock(&self.live).team_approved.insert(request.to_string());
-            self.event(format!("{agent}: its user allowed it to act on {request}"));
-            return Ok(crate::local::TeamApproval::Approved);
-        }
-        let teammate = self
-            .db()
-            .incoming(request)?
-            .context("the request is gone")?
-            .msg
-            .from;
-        self.send_draft(
-            agent,
-            &teammate,
-            format!("{agent}'s user declined this request, so {agent} won't act on it."),
-            Draft {
-                reply_to: Some(request.to_string()),
-                ..Draft::default()
-            },
-        )?;
-        self.event(format!("{agent}: its user declined {request}"));
-        Ok(crate::local::TeamApproval::Rejected)
     }
 
     /// Refuses a message from `from` while it serves a teammate's request,
@@ -1711,6 +1615,12 @@ impl Bus {
             self.check_ask(from, reply_to.as_deref(), pipe.is_some(), ask)?;
         }
         if let Some(answer) = ext.as_ref().and_then(|e| e.answer.as_ref()) {
+            // An answer to a team approval's ask goes to the approval.
+            if let Some(r) = reply_to.as_deref()
+                && let Some(sent) = self.answer_by_session(from, r, answer)?
+            {
+                return Ok(sent);
+            }
             self.check_answer(from, reply_to.as_deref(), answer)?;
         }
         let answering = ext.as_ref().is_some_and(|e| e.answer.is_some());
@@ -4511,7 +4421,9 @@ pub(crate) mod tests {
 mod team_tests {
     use super::tests::tailnet;
     use super::*;
-    use crate::proto::{Attachment, Extras, MessageBatch, Pipe, PipeStage, StoreStatus};
+    use crate::proto::{
+        ApprovalAnswer, Attachment, Extras, MessageBatch, Pipe, PipeStage, StoreStatus,
+    };
     use serde_json::json;
 
     const BOB: &str = "bob@example.com";
@@ -4841,18 +4753,76 @@ mod team_tests {
         rid
     }
 
+    fn waiting_id(state: crate::local::TeamApproval) -> String {
+        match state {
+            crate::local::TeamApproval::Waiting { id } => id,
+            other => panic!("not waiting: {other:?}"),
+        }
+    }
+
+    /// The approval's ask in `agent`'s queue, if it's there and open.
+    fn approval_ask(bus: &Bus, agent: &str) -> Option<String> {
+        bus.db()
+            .open_incoming(agent)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.msg.ask().is_some())
+            .map(|m| m.msg.id)
+    }
+
+    fn session_answer(bus: &Bus, agent: &str, ask: &str, reply: &str) -> Result<Sent> {
+        bus.send_draft(
+            agent,
+            "",
+            reply.into(),
+            Draft {
+                reply_to: Some(ask.into()),
+                ext: Some(Box::new(Extras {
+                    answer: Some(crate::proto::RunAnswer {
+                        reply: Some(reply.into()),
+                        ..crate::proto::RunAnswer::default()
+                    }),
+                    ..Extras::default()
+                })),
+                ..Draft::default()
+            },
+        )
+    }
+
+    fn mini(owner: &str) -> Whois {
+        Whois {
+            machine: "mini".into(),
+            owner: owner.into(),
+        }
+    }
+
     #[test]
-    fn with_no_mac_to_ask_the_session_stays_read_only() {
+    fn an_unanswered_approval_is_kept_and_the_session_stays_read_only() {
         let bus = team_bus();
         let rid = serving(&bus);
-        let state = bus
-            .team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
-            .unwrap();
-        assert_eq!(state, crate::local::TeamApproval::NoDialog);
+        let id = waiting_id(
+            bus.team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+                .unwrap(),
+        );
         assert_eq!(
             bus.team_restricting("api").unwrap(),
             std::slice::from_ref(&rid)
         );
+        // One record, in the store, listed for the CLI.
+        let here = bus.approvals_here().unwrap();
+        assert_eq!(here.len(), 1);
+        assert_eq!(
+            (here[0].id.as_str(), here[0].agent.as_str()),
+            (id.as_str(), "api")
+        );
+        assert_eq!(here[0].teammate, BOB);
+        assert!(here[0].action.contains("parse.rs"));
+        // Asked again, it's the same approval.
+        let again = waiting_id(
+            bus.team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+                .unwrap(),
+        );
+        assert_eq!(again, id);
         // Only a request it's serving can be asked about.
         let err = bus
             .team_approve("own", &rid, "edit", Duration::ZERO)
@@ -4864,23 +4834,26 @@ mod team_tests {
     }
 
     #[test]
-    fn allow_lifts_reading_only_for_that_request() {
+    fn allow_from_another_of_the_owners_machines_lifts_reading_for_that_request() {
         let bus = team_bus();
         let rid = serving(&bus);
-        let ask = crate::ask::fake(&bus);
-        lock(&bus.live).team_asks.insert(rid.clone(), ask.clone());
-        // Unanswered: still waiting, still read-only.
-        let state = bus
-            .team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
-            .unwrap();
-        assert_eq!(state, crate::local::TeamApproval::Waiting);
-        assert!(!bus.team_restricting("api").unwrap().is_empty());
-        crate::ask::answer_for_test(&bus, &ask, 1);
-        let state = bus
-            .team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
-            .unwrap();
-        assert_eq!(state, crate::local::TeamApproval::Approved);
+        let id = waiting_id(
+            bus.team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+                .unwrap(),
+        );
+        // `tailbus approve <id>` on the owner's mini reaches this bus.
+        let answer = ApprovalAnswer {
+            id: id.clone(),
+            allow: true,
+        };
+        assert_eq!(bus.answer_from(&mini("o"), &answer), Ok(true));
+        assert_eq!(
+            bus.team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+                .unwrap(),
+            crate::local::TeamApproval::Approved
+        );
         assert!(bus.team_restricting("api").unwrap().is_empty());
+        assert!(bus.approvals_here().unwrap().is_empty());
         let cwd = tempfile::tempdir().unwrap();
         let cwd = cwd.path().to_str().unwrap();
         assert!(
@@ -4897,17 +4870,77 @@ mod team_tests {
     }
 
     #[test]
-    fn reject_tells_the_teammate_and_ends_the_request() {
+    fn only_the_owners_own_machines_can_answer() {
         let bus = team_bus();
         let rid = serving(&bus);
-        let ask = crate::ask::fake(&bus);
-        lock(&bus.live).team_asks.insert(rid.clone(), ask.clone());
-        crate::ask::answer_for_test(&bus, &ask, 0);
-        let state = bus
-            .team_approve("api", &rid, "rm -rf target", Duration::ZERO)
-            .unwrap();
-        assert_eq!(state, crate::local::TeamApproval::Rejected);
-        // The refusal answered the request, so nothing holds api back.
+        let id = waiting_id(
+            bus.team_approve("api", &rid, "edit", Duration::ZERO)
+                .unwrap(),
+        );
+        let answer = ApprovalAnswer {
+            id: id.clone(),
+            allow: true,
+        };
+        // Not the teammate, not a login `allow` names, not a tagged machine.
+        for owner in [BOB, "full@example.com", crate::ask::TAGGED] {
+            let err = bus.answer_from(&mini(owner), &answer).unwrap_err();
+            assert!(err.contains("isn't one of this owner's machines"), "{err}");
+        }
+        assert_eq!(bus.approvals_here().unwrap().len(), 1);
+        assert!(!bus.team_restricting("api").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_first_answer_counts_and_the_other_surfaces_close() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        let id = waiting_id(
+            bus.team_approve("api", &rid, "edit", Duration::ZERO)
+                .unwrap(),
+        );
+        // Each live Claude Code session of the owner's got an ask for it.
+        let ask = approval_ask(&bus, "own").expect("own was asked");
+        assert!(approval_ask(&bus, "api").is_some());
+        // The CLI answers first...
+        let answer = ApprovalAnswer {
+            id: id.clone(),
+            allow: true,
+        };
+        assert_eq!(bus.answer_from(&mini("o"), &answer), Ok(true));
+        // ...so the sessions' asks are closed, and a later answer doesn't count.
+        assert!(approval_ask(&bus, "own").is_none());
+        assert!(approval_ask(&bus, "api").is_none());
+        bus.turn("own", "s-own", 1, true).unwrap();
+        let err = session_answer(&bus, "own", &ask, "reject").unwrap_err();
+        assert!(format!("{err:#}").contains("already answered"), "{err:#}");
+        let late = ApprovalAnswer { id, allow: false };
+        assert_eq!(bus.answer_from(&mini("o"), &late), Ok(false));
+        assert!(bus.team_restricting("api").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_answers_for_its_user_only_in_a_turn_they_are_in() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        waiting_id(
+            bus.team_approve("api", &rid, "rm -rf target", Duration::ZERO)
+                .unwrap(),
+        );
+        let ask = approval_ask(&bus, "own").unwrap();
+        // A turn its user didn't start: the session can't answer for them.
+        let err = session_answer(&bus, "own", &ask, "once").unwrap_err();
+        assert!(format!("{err:#}").contains("user's own answer"), "{err:#}");
+        assert!(approval_ask(&bus, "own").is_some());
+        // Its user answers the carousel: Reject.
+        bus.turn("own", "s-own", 1, true).unwrap();
+        let sent = session_answer(&bus, "own", &ask, "reject").unwrap();
+        assert_eq!(sent.kind, "answer");
+        assert_eq!(
+            bus.team_approve("api", &rid, "rm -rf target", Duration::ZERO)
+                .unwrap(),
+            crate::local::TeamApproval::Rejected
+        );
+        // The teammate is told, which answers the request.
         assert!(bus.serving_team("api").unwrap().is_empty());
         let open = bus.db().open_outgoing("api", 0).unwrap();
         let refusal = open
@@ -4920,6 +4953,46 @@ mod team_tests {
             refusal.msg.body
         );
         assert_eq!(refusal.msg.to, "helper@laptop");
+        assert!(approval_ask(&bus, "own").is_none());
+    }
+
+    #[test]
+    fn a_click_on_the_mac_dialog_answers_and_closes_the_rest() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        let id = waiting_id(
+            bus.team_approve("api", &rid, "edit", Duration::ZERO)
+                .unwrap(),
+        );
+        // A dialog stands in for the one on the owner's Macs.
+        let ask = crate::ask::fake(&bus);
+        lock(&bus.live)
+            .approval_dialogs
+            .insert(id.clone(), ask.clone());
+        crate::ask::answer_for_test(&bus, &ask, 1);
+        bus.watch_dialog(&id, &ask);
+        assert!(bus.team_restricting("api").unwrap().is_empty());
+        assert!(
+            approval_ask(&bus, "own").is_none(),
+            "the session's ask closed"
+        );
+        assert!(lock(&bus.live).approval_dialogs.is_empty());
+    }
+
+    #[test]
+    fn an_approval_outlives_a_restart() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        let id = waiting_id(
+            bus.team_approve("api", &rid, "edit", Duration::ZERO)
+                .unwrap(),
+        );
+        // Nothing about it is kept in memory: the store holds it, and the
+        // answer.
+        let me = bus.me().unwrap();
+        assert!(bus.db().approval(&id, &me.machine).unwrap().is_some());
+        bus.answer_approval(&id, true, "test").unwrap();
+        assert!(bus.db().approved(&rid).unwrap());
     }
 
     #[test]

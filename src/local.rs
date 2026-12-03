@@ -191,6 +191,15 @@ pub enum Request {
         #[serde(default)]
         wait_secs: Option<u64>,
     },
+    /// The owner's pending approvals, here and on their other machines:
+    /// a `Vec<Approval>`.
+    Approvals,
+    /// The owner's answer to approval `id`, wherever it's held. The reply
+    /// is a `String` saying what happened.
+    ApprovalAnswer {
+        id: String,
+        allow: bool,
+    },
     /// A tailbus terminal's watch on its session: returns the IDs of the
     /// messages that may wake `session` once they differ from `known`, or
     /// when `wait_secs` pass. Takes nothing: the session takes them itself.
@@ -275,6 +284,8 @@ impl Request {
             | Request::Ack { agent, .. }
             | Request::Inbox { agent } => Some(agent),
             Request::Hello
+            | Request::Approvals
+            | Request::ApprovalAnswer { .. }
             | Request::Confirm
             | Request::Thread { .. }
             | Request::AgentAdd { .. }
@@ -357,14 +368,12 @@ pub struct Seen {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamApproval {
-    /// Its user clicked Allow: it may act on the request.
+    /// Its owner allowed it: it may act on the request.
     Approved,
-    /// Its user clicked Reject, and the teammate was told.
+    /// Its owner rejected it, and the teammate was told.
     Rejected,
-    /// The dialog is up, unanswered so far.
-    Waiting,
-    /// None of its user's Macs could show the dialog.
-    NoDialog,
+    /// Unanswered so far: approval `id`, which every surface shows.
+    Waiting { id: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

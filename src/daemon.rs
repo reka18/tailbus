@@ -718,6 +718,10 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
                 output: refused.map(|why| permission::refuse_tool(&why)),
             })?;
         }
+        Request::Approvals => conn.write(&bus.approvals()?)?,
+        Request::ApprovalAnswer { id, allow } => {
+            conn.write(&bus.answer_from_cli(&id, allow)?)?;
+        }
         Request::TeamApprove {
             agent,
             request,

@@ -137,6 +137,13 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// List your pending team approvals, on all your machines: teammates'
+    /// requests your sessions are asking to act on.
+    Approvals,
+    /// Allow a session to act on a teammate's request (from `approvals`).
+    Approve { id: String },
+    /// Refuse it: the teammate is told you declined.
+    Reject { id: String },
     /// Show the daemon's state.
     Status,
     /// Follow the daemon's log of messages and sessions.
@@ -655,6 +662,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 print!("{}", format::peers(&peers));
             }
+        }
+        Cmd::Approvals => {
+            let list: Vec<crate::proto::Approval> = local::call(&socket, &Request::Approvals)?;
+            print!("{}", format::approvals(&list));
+        }
+        Cmd::Approve { id } => {
+            let said: String = local::call(&socket, &Request::ApprovalAnswer { id, allow: true })?;
+            println!("{said}");
+        }
+        Cmd::Reject { id } => {
+            let said: String = local::call(&socket, &Request::ApprovalAnswer { id, allow: false })?;
+            println!("{said}");
         }
         Cmd::Status => {
             let s: Status = local::call(&socket, &Request::Status)?;
