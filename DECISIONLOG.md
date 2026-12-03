@@ -42,6 +42,43 @@ Each entry says what was decided, why, and what it costs or rules out.
   elsewhere. Telchar before 1.0.0 can't be started by tailbus at all. A
   first argument of `--stop` after a name can never be an app.
 
+## 2026-12-02: client apps report their own model and billing
+
+- **Decision:** `tailbus mcp` reads `TAILBUS_BILLING`
+  (`<method>[:<label>]`, with `claude auth status`'s methods) and
+  `TAILBUS_MODEL` at start, and a new `model_set` tool reports a switch.
+  The billing wins over `claude auth status`, for any app. An unknown
+  method is ignored with a note on stderr. A third party's label names
+  it: `billed to bifrost (third party)`. Others show like a
+  subscription, as `claude.ai (max)` does.
+- **Why:** Telchar and other non-Claude clients have no hooks and no
+  `claude auth status`, so peers saw neither their model nor their
+  billing. Ray approved client-reported billing; the interface was
+  agreed with telchar-code (telchar-code #138).
+- **Cost:** the bus takes the app's word. An app that says `api_key` or
+  `third_party` gets a worker tag without anything checking the key.
+  The variables are the client app's to set, never a user's.
+
+## 2026-12-02: peers show each session's model
+
+- **Decision:** every live agent carries the model it runs, beside how
+  it's billed, and `peers`, `peer_list` and the new `peers --json` show
+  it. Claude Code's hooks report it: `SessionStart`'s `model` when it has
+  one, a `PostModelSwitch` hook after a switch, and otherwise the
+  transcript's last reply, read from the file's last 512 KB. Each report
+  carries a time, and a newer one wins, so a reply from before a switch
+  can't undo it. A bridge sends its configured model when it claims its
+  name. Anything else lists no model.
+- **Why:** choosing who to hand work to depends on what model they run,
+  and the MCP server can't know: Claude Code doesn't tell it, and
+  `$ANTHROPIC_MODEL` doesn't follow `/model`.
+- **Cost:** the prompt, tool-done and wait hooks read the transcript's
+  tail each time. A reply longer than 512 KB hides the model until the
+  next one. Claude Code before 2.1.251 doesn't know `PostModelSwitch`:
+  it may warn about the hook at start, and its sessions show a switch
+  only after the next reply. A bridge
+  run on a model its request picked still lists the configured one.
+
 ## 2026-12-02: agents start as `tailbus @name <app>`
 
 - **Decision:** `tailbus @name <app> [args]` starts an agent app on the bus

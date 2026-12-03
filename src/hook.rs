@@ -8,9 +8,14 @@
 //! `prompt` runs as each turn starts. It tells the bus whether the user
 //! typed the prompt, which starts the handoff count over, and brings along
 //! messages that don't wake a session by themselves.
+//!
+//! The hooks also report the session's model, for `peers`: from
+//! `SessionStart`'s input when it has one, from `PostModelSwitch`'s after a
+//! switch, and otherwise from the transcript's last reply.
 
 use std::env;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -21,9 +26,9 @@ use serde::Deserialize;
 
 use crate::config::APP_NAME;
 use crate::format::{self, Tools};
-use crate::local::{self, Client, Inbox, Messages, Request, Verdict, Woken};
+use crate::local::{self, Client, Inbox, Messages, Request, Seen, Verdict, Woken};
 use crate::permission;
-use crate::util::derive_agent_name;
+use crate::util::{derive_agent_name, now_ms, parse_rfc3339};
 
 /// Wakes Claude Code and shows it what the hook printed.
 const REWAKE: u8 = 2;
@@ -50,6 +55,13 @@ struct Input {
     /// `PreToolUse`: the call's ID.
     #[serde(default)]
     tool_use_id: String,
+    /// `SessionStart`: the session's model, which Claude Code doesn't always
+    /// include.
+    #[serde(default)]
+    model: Option<String>,
+    /// `PostModelSwitch`: the model the session switched to.
+    #[serde(default)]
+    to_model: Option<String>,
 }
 
 fn input() -> Input {
@@ -105,6 +117,94 @@ fn session_of(input: &Input) -> String {
     }
 }
 
+/// How much of a transcript's end to look through for the last reply: a
+/// reply with a large tool call can run long, but reading more would hold
+/// up every hook.
+const TRANSCRIPT_TAIL: u64 = 512 * 1024;
+
+/// The model of a transcript's last reply, read from its end only. None
+/// when there's no reply in that much of it.
+fn transcript_model(path: &str) -> Option<Seen> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TRANSCRIPT_TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TRANSCRIPT_TAIL).read_to_end(&mut tail).ok()?;
+    last_reply_model(&String::from_utf8_lossy(&tail))
+}
+
+/// The model and time of the last reply in transcript lines, skipping the
+/// partial first line a tail may begin with, subagents' replies, and
+/// Claude Code's own notices.
+fn last_reply_model(text: &str) -> Option<Seen> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default, rename = "isSidechain")]
+        sidechain: bool,
+        #[serde(default)]
+        timestamp: String,
+        #[serde(default)]
+        message: Option<Reply>,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        model: String,
+    }
+    text.lines().rev().find_map(|line| {
+        if !line.contains("\"assistant\"") {
+            return None;
+        }
+        let entry: Entry = serde_json::from_str(line).ok()?;
+        let model = entry.message?.model;
+        let fit = entry.kind == "assistant"
+            && !entry.sidechain
+            && !model.is_empty()
+            && model != "<synthetic>";
+        fit.then_some(())?;
+        Some(Seen {
+            model,
+            at: parse_rfc3339(&entry.timestamp)?,
+        })
+    })
+}
+
+/// Tells the bus the session's model, as a hook's input says it is now.
+fn report_model(socket: &Path, agent: &str, input: &Input, model: Option<&String>) {
+    let Some(model) = model.filter(|m| !m.trim().is_empty()) else {
+        return;
+    };
+    let _ = local::call::<serde_json::Value>(
+        socket,
+        &Request::Model {
+            agent: agent.to_string(),
+            session: session_of(input),
+            client_pid: std::os::unix::process::parent_id(),
+            model: Seen {
+                model: model.clone(),
+                at: now_ms(),
+            },
+        },
+    );
+}
+
+/// PostModelSwitch: the session's model changed.
+pub fn model_switch(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
+    if !in_claude_code() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let input = input();
+    let agent = agent_for(explicit, &input);
+    report_model(socket, &agent, &input, input.to_model.as_ref());
+    Ok(ExitCode::SUCCESS)
+}
+
 /// SessionStart: mentions messages handed to an earlier session and not yet
 /// handled. New ones arrive through `wait`.
 pub fn session_start(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
@@ -113,6 +213,7 @@ pub fn session_start(socket: &Path, explicit: Option<String>) -> Result<ExitCode
     }
     let input = input();
     let agent = agent_for(explicit, &input);
+    report_model(socket, &agent, &input, input.model.as_ref());
     let Ok(inbox) = local::call::<Inbox>(
         socket,
         &Request::Inbox {
@@ -155,6 +256,7 @@ pub fn prompt(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
         session: session_of(&input),
         client_pid: std::os::unix::process::parent_id(),
         typed,
+        model: transcript_model(&input.transcript_path),
     });
     if let Ok(got) = got
         && !got.messages.is_empty()
@@ -213,6 +315,9 @@ pub fn tool_done(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
             agent: agent_for(explicit, &input),
             tool: input.tool_name.clone(),
             input: input.tool_input.clone(),
+            session: session_of(&input),
+            client_pid: std::os::unix::process::parent_id(),
+            model: transcript_model(&input.transcript_path),
         },
     );
     Ok(ExitCode::SUCCESS)
@@ -252,6 +357,7 @@ pub fn wait(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
     let input = input();
     let agent = agent_for(explicit, &input);
     let session = session_of(&input);
+    let model = transcript_model(&input.transcript_path);
     // An orphaned wait would take messages for a session that's gone.
     let client_pid = exit_when_orphaned();
     let orphaned = move || std::os::unix::process::parent_id() != client_pid;
@@ -266,6 +372,7 @@ pub fn wait(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
             agent: agent.clone(),
             session: session.clone(),
             client_pid,
+            model: model.clone(),
         });
         match woken {
             Ok(Woken::Messages { messages }) => {
@@ -279,5 +386,30 @@ pub fn wait(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
             Ok(Woken::Replaced | Woken::Refused { .. }) => return Ok(ExitCode::SUCCESS),
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_last_replys_model_from_a_transcript_tail() {
+        let text = [
+            // A partial line, where a tail starts.
+            r#"t":"assistant","message":{"model":"cut"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-02T10:00:00.000Z","message":{"model":"claude-sonnet-5-5"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-02T10:01:00.500Z","message":{"model":"claude-opus-5-5"}}"#,
+            r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-02T10:02:00.000Z","message":{"model":"claude-haiku-5-5"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-02T10:03:00.000Z","message":{"model":"<synthetic>"}}"#,
+            r#"{"type":"user","timestamp":"2026-12-02T10:04:00.000Z","message":{"role":"user","content":"assistant"}}"#,
+        ]
+        .join("\n");
+        let seen = last_reply_model(&text).unwrap();
+        assert_eq!(seen.model, "claude-opus-5-5");
+        assert_eq!(Some(seen.at), parse_rfc3339("2026-12-02T10:01:00.500Z"));
+        assert!(last_reply_model(r#"{"type":"user"}"#).is_none());
+        assert!(transcript_model("").is_none());
+        assert!(transcript_model("/no/such/transcript.jsonl").is_none());
     }
 }

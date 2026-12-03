@@ -286,6 +286,11 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
                 ]}],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],
+                // Keeps the model peers see current (Claude Code 2.1.251+).
+                "PostModelSwitch": [{"hooks": [
+                    {"type": "command", "command": exe, "args": ["hook", "model-switch"],
+                     "async": true, "timeout": 10}
+                ]}],
                 "Stop": [{"hooks": [wait]}]
             }
         })),
