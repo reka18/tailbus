@@ -182,6 +182,7 @@ The plugin gives each session these tools:
 | `msg_inbox` | List messages not yet handled, and your own still open. |
 | `msg_thread` | Show a whole conversation. |
 | `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. |
+| `model_set` | For a client app's runtime, not its model: reports the session's model after a switch. |
 | `ask_answer` | Send your user's answer to an ask from a headless run you started (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
 | `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
 
@@ -195,6 +196,12 @@ The hooks also tell the bus which model the session runs, for `peer_list`:
 from the session's start, from a `/model` switch (Claude Code 2.1.251 and
 later), and otherwise from the transcript's last reply. A bridge lists the
 model in its config.
+
+Other clients, such as Telchar, have no hooks. The client app sets
+`TAILBUS_MODEL` and `TAILBUS_BILLING` (`<method>[:<label>]`, such as
+`third_party:bifrost`) in the MCP server's environment, and calls
+`model_set` after a switch. Users don't set these: they only run
+`tailbus @name <app>`.
 
 Claude Code asks before each tool use as usual, the bus's own tools
 included, so you approve each message an agent sends. The rule

@@ -14,6 +14,22 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-02: client apps report their own model and billing
+
+- **Decision:** `tailbus mcp` reads `TAILBUS_BILLING`
+  (`<method>[:<label>]`, with `claude auth status`'s methods) and
+  `TAILBUS_MODEL` at start, and a new `model_set` tool reports a switch.
+  The billing wins over `claude auth status`, for any app. An unknown
+  method is ignored with a note on stderr. The label shows like a
+  subscription: `billed to third_party (bifrost)`.
+- **Why:** Telchar and other non-Claude clients have no hooks and no
+  `claude auth status`, so peers saw neither their model nor their
+  billing. Ray approved client-reported billing; the interface was
+  agreed with telchar-code (telchar-code #138).
+- **Cost:** the bus takes the app's word. An app that says `api_key` or
+  `third_party` gets a worker tag without anything checking the key.
+  The variables are the client app's to set, never a user's.
+
 ## 2026-12-02: peers show each session's model
 
 - **Decision:** every live agent carries the model it runs, beside how
