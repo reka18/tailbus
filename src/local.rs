@@ -179,6 +179,18 @@ pub enum Request {
         #[serde(default)]
         cwd: String,
     },
+    /// A session asking its user to let it act on a teammate's request:
+    /// Allow or Reject on the user's Macs. Waits up to `wait_secs` for the
+    /// click. The reply is a `TeamApproval`.
+    TeamApprove {
+        agent: String,
+        /// The teammate's request.
+        request: String,
+        /// What the session would do, for the dialog.
+        action: String,
+        #[serde(default)]
+        wait_secs: Option<u64>,
+    },
     /// A tailbus terminal's watch on its session: returns the IDs of the
     /// messages that may wake `session` once they differ from `known`, or
     /// when `wait_secs` pass. Takes nothing: the session takes them itself.
@@ -256,6 +268,7 @@ impl Request {
             | Request::Model { agent, .. }
             | Request::Subagent { agent, .. }
             | Request::TeamTool { agent, .. }
+            | Request::TeamApprove { agent, .. }
             | Request::Pending { agent, .. }
             | Request::TurnEnded { agent }
             | Request::Progress { agent, .. }
@@ -338,6 +351,20 @@ pub struct Seen {
     pub model: String,
     /// Unix milliseconds.
     pub at: i64,
+}
+
+/// Where a session's request to act on a teammate's request stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamApproval {
+    /// Its user clicked Allow: it may act on the request.
+    Approved,
+    /// Its user clicked Reject, and the teammate was told.
+    Rejected,
+    /// The dialog is up, unanswered so far.
+    Waiting,
+    /// None of its user's Macs could show the dialog.
+    NoDialog,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -446,6 +473,9 @@ pub struct Peers {
 pub struct PeerMachine {
     pub machine: String,
     pub online: bool,
+    /// The teammate who owns it, when its owner is named in `team`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     /// Set when the machine's bus answered.
     #[serde(default)]
     pub agents: Option<AgentList>,

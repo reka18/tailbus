@@ -114,6 +114,10 @@ struct Live {
     starting: HashMap<String, (PathBuf, i64)>,
     /// What each teammate sent in the last hour.
     team_rates: crate::team::Rates,
+    /// Teammates' requests their recipient's user allowed it to act on.
+    team_approved: HashSet<String>,
+    /// The dialog asking about each teammate's request, while it's up.
+    team_asks: HashMap<String, String>,
 }
 
 /// Handoffs to an agent's sessions in a row, without its user typing.
@@ -458,6 +462,120 @@ impl Bus {
             .collect())
     }
 
+    /// The teammates' requests that hold `agent` to reading right now: the
+    /// ones it was handed and hasn't answered, that its user hasn't allowed
+    /// it to act on, in a turn its user didn't start. A turn its user
+    /// typed, or answered a question in, has every tool.
+    pub fn team_restricting(&self, agent: &str) -> Result<Vec<String>> {
+        let serving = self.serving_team(agent)?;
+        let live = lock(&self.live);
+        if live.turns.get(agent).is_some_and(|t| t.attended) {
+            return Ok(Vec::new());
+        }
+        Ok(serving
+            .into_iter()
+            .filter(|r| !live.team_approved.contains(r))
+            .collect())
+    }
+
+    /// Asks `agent`'s user, on their Macs, whether it may act on teammate's
+    /// request `request`, doing `action`, and waits up to `wait` for the
+    /// click. Allow lets it use its usual tools for that request; Reject
+    /// answers the teammate that its user declined. Called again while
+    /// the dialog is up, it waits on the same dialog.
+    pub fn team_approve(
+        &self,
+        agent: &str,
+        request: &str,
+        action: &str,
+        wait: Duration,
+    ) -> Result<crate::local::TeamApproval> {
+        use crate::local::TeamApproval;
+        if !self.serving_team(agent)?.iter().any(|r| r == request) {
+            bail!("{request} isn't a teammate's request you're serving");
+        }
+        if lock(&self.live).team_approved.contains(request) {
+            return Ok(TeamApproval::Approved);
+        }
+        let pending = lock(&self.live).team_asks.get(request).cloned();
+        let ask = match pending {
+            Some(ask) => ask,
+            None => {
+                let m = self
+                    .db()
+                    .incoming(request)?
+                    .context("the request is gone")?;
+                let me = self.me()?;
+                let prompt = crate::ask::Prompt {
+                    title: format!("{APP_NAME}: a teammate asks {agent} to act"),
+                    text: format!(
+                        "{} ({}) asked {agent}@{}:\n\n{}\n\n{agent} would: {}\n\nAllow lets \
+                         {agent} do it now, with your usual permissions.",
+                        m.msg.team().unwrap_or("a teammate"),
+                        m.msg.from,
+                        me.machine,
+                        crate::alert::clean(&m.msg.body, 600),
+                        crate::alert::clean(action, 400),
+                    ),
+                    buttons: vec!["Reject".into(), "Allow".into()],
+                };
+                let (ask, sent) = crate::ask::ask(self, prompt)?;
+                if sent == 0 {
+                    crate::ask::close(self, &ask);
+                    return Ok(TeamApproval::NoDialog);
+                }
+                lock(&self.live)
+                    .team_asks
+                    .insert(request.to_string(), ask.clone());
+                ask
+            }
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(answer) = crate::ask::answer(self, &ask) {
+                return self.settle_team_approval(agent, request, &ask, answer.choice == 1);
+            }
+            if Instant::now() >= deadline {
+                return Ok(TeamApproval::Waiting);
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Applies the user's click on a teammate's request.
+    fn settle_team_approval(
+        &self,
+        agent: &str,
+        request: &str,
+        ask: &str,
+        allowed: bool,
+    ) -> Result<crate::local::TeamApproval> {
+        lock(&self.live).team_asks.remove(request);
+        crate::ask::close(self, ask);
+        if allowed {
+            lock(&self.live).team_approved.insert(request.to_string());
+            self.event(format!("{agent}: its user allowed it to act on {request}"));
+            return Ok(crate::local::TeamApproval::Approved);
+        }
+        let teammate = self
+            .db()
+            .incoming(request)?
+            .context("the request is gone")?
+            .msg
+            .from;
+        self.send_draft(
+            agent,
+            &teammate,
+            format!("{agent}'s user declined this request, so {agent} won't act on it."),
+            Draft {
+                reply_to: Some(request.to_string()),
+                ..Draft::default()
+            },
+        )?;
+        self.event(format!("{agent}: its user declined {request}"));
+        Ok(crate::local::TeamApproval::Rejected)
+    }
+
     /// Refuses a message from `from` while it serves a teammate's request,
     /// unless it replies to one, and refuses an ask on a teammate's request
     /// at any time: a teammate can't be asked.
@@ -478,7 +596,7 @@ impl Bus {
         if asking && on_team {
             bail!("a teammate's request can't be asked about: answer it with what you can");
         }
-        let serving = self.serving_team(from)?;
+        let serving = self.team_restricting(from)?;
         if serving.is_empty() {
             return Ok(());
         }
@@ -500,10 +618,22 @@ impl Bus {
         input: &serde_json::Value,
         cwd: &str,
     ) -> Result<Option<String>> {
-        if self.serving_team(agent)?.is_empty() {
+        let serving = self.team_restricting(agent)?;
+        if serving.is_empty() {
             return Ok(None);
         }
-        Ok(crate::team::tool_allowed(tool, input, cwd, crate::config::app().name).err())
+        Ok(
+            crate::team::tool_allowed(tool, input, cwd, crate::config::app().name)
+                .err()
+                .map(|why| {
+                    format!(
+                        "{why}. If the teammate wants you to change something or run something, \
+                         ask your user first: team_approve(reply_to: \"{}\", action: what you'd \
+                         do). With their Allow you can go ahead.",
+                        serving[0]
+                    )
+                }),
+        )
     }
 
     // Waiting and events.
@@ -2541,6 +2671,7 @@ impl Bus {
                         client: holder.and_then(|h| h.client.clone()),
                         billing: holder.and_then(|h| h.billing.clone()),
                         tag_refused: holder.and_then(|h| h.tag_refused.clone()),
+                        team: holder.is_some_and(|h| h.team),
                         name: r.name,
                     }
                 })
@@ -2680,6 +2811,19 @@ impl Bus {
         let here = self.agent_list()?;
         let status = self.status()?;
         let port = self.cfg.port;
+        let team_of = |machine: &str| {
+            status
+                .peers
+                .iter()
+                .find(|p| p.machine == machine)
+                .filter(|p| {
+                    self.cfg
+                        .team
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&p.owner))
+                })
+                .map(|p| p.owner.clone())
+        };
         let asks: Vec<_> = status
             .peers
             .iter()
@@ -2692,12 +2836,14 @@ impl Bus {
             .filter_map(|h| h.join().ok())
             .map(|(machine, got)| match got {
                 Ok(list) => PeerMachine {
+                    team: team_of(&machine),
                     machine,
                     online: true,
                     agents: Some(list),
                     error: None,
                 },
                 Err(e) => PeerMachine {
+                    team: team_of(&machine),
                     machine,
                     online: true,
                     agents: None,
@@ -2711,6 +2857,7 @@ impl Bus {
                 .iter()
                 .filter(|p| !p.online)
                 .map(|p| PeerMachine {
+                    team: team_of(&p.machine),
                     machine: p.machine.clone(),
                     online: false,
                     agents: None,
@@ -4632,6 +4779,22 @@ mod team_tests {
                 .unwrap()
                 .is_none()
         );
+        // The refusal says how to ask the user to act on it.
+        let why = refused("Edit", json!({"file_path": "README.md"})).unwrap();
+        assert!(
+            why.contains(&format!("team_approve(reply_to: \"{rid}\"")),
+            "{why}"
+        );
+
+        // A turn its user typed keeps every tool, and the next turn the
+        // request starts is held to reading again.
+        bus.turn("api", "s-api", 1, true).unwrap();
+        assert!(refused("Bash", json!({"command": "cargo test"})).is_none());
+        bus.send("api", "sim", "help me".into(), None, None, None)
+            .unwrap();
+        bus.turn_ended("api").unwrap();
+        bus.turn("api", "s-api", 1, false).unwrap();
+        assert!(refused("Bash", json!({"command": "cargo test"})).is_some());
 
         // No new requests to other agents, and no asks of the teammate.
         let err = bus
@@ -4664,5 +4827,112 @@ mod team_tests {
         assert!(bus.serving_team("api").unwrap().is_empty());
         bus.send("api", "sim", "help me".into(), None, None, None)
             .unwrap();
+    }
+
+    /// `api` handed a teammate's request, in a turn the request started.
+    fn serving(bus: &Bus) -> String {
+        let req = from_bob("api", "please fix the failing test in parse.rs");
+        let rid = req.id.clone();
+        accept_one(bus, BOB, req).unwrap();
+        let got = bus.take("api", "s-api", 10, true).unwrap();
+        bus.deliver("api", &got, "s-api", Handoff::Tool).unwrap();
+        bus.unreserve(&got);
+        bus.turn("api", "s-api", 1, false).unwrap();
+        rid
+    }
+
+    #[test]
+    fn with_no_mac_to_ask_the_session_stays_read_only() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        let state = bus
+            .team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+            .unwrap();
+        assert_eq!(state, crate::local::TeamApproval::NoDialog);
+        assert_eq!(
+            bus.team_restricting("api").unwrap(),
+            std::slice::from_ref(&rid)
+        );
+        // Only a request it's serving can be asked about.
+        let err = bus
+            .team_approve("own", &rid, "edit", Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("isn't a teammate's request"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn allow_lifts_reading_only_for_that_request() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        let ask = crate::ask::fake(&bus);
+        lock(&bus.live).team_asks.insert(rid.clone(), ask.clone());
+        // Unanswered: still waiting, still read-only.
+        let state = bus
+            .team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+            .unwrap();
+        assert_eq!(state, crate::local::TeamApproval::Waiting);
+        assert!(!bus.team_restricting("api").unwrap().is_empty());
+        crate::ask::answer_for_test(&bus, &ask, 1);
+        let state = bus
+            .team_approve("api", &rid, "edit parse.rs", Duration::ZERO)
+            .unwrap();
+        assert_eq!(state, crate::local::TeamApproval::Approved);
+        assert!(bus.team_restricting("api").unwrap().is_empty());
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = cwd.path().to_str().unwrap();
+        assert!(
+            bus.team_tool_refused("api", "Edit", &json!({"file_path": "parse.rs"}), cwd)
+                .unwrap()
+                .is_none()
+        );
+        // A second teammate request isn't covered by the first's Allow.
+        let other = serving(&bus);
+        assert_eq!(
+            bus.team_restricting("api").unwrap(),
+            std::slice::from_ref(&other)
+        );
+    }
+
+    #[test]
+    fn reject_tells_the_teammate_and_ends_the_request() {
+        let bus = team_bus();
+        let rid = serving(&bus);
+        let ask = crate::ask::fake(&bus);
+        lock(&bus.live).team_asks.insert(rid.clone(), ask.clone());
+        crate::ask::answer_for_test(&bus, &ask, 0);
+        let state = bus
+            .team_approve("api", &rid, "rm -rf target", Duration::ZERO)
+            .unwrap();
+        assert_eq!(state, crate::local::TeamApproval::Rejected);
+        // The refusal answered the request, so nothing holds api back.
+        assert!(bus.serving_team("api").unwrap().is_empty());
+        let open = bus.db().open_outgoing("api", 0).unwrap();
+        let refusal = open
+            .iter()
+            .find(|o| o.msg.reply_to.as_deref() == Some(rid.as_str()))
+            .expect("the refusal is queued for the teammate");
+        assert!(
+            refusal.msg.body.contains("declined"),
+            "{}",
+            refusal.msg.body
+        );
+        assert_eq!(refusal.msg.to, "helper@laptop");
+    }
+
+    #[test]
+    fn peers_name_the_teammate_who_owns_a_machine() {
+        let bus = team_bus();
+        let peers = bus.peers().unwrap();
+        let laptop = peers
+            .machines
+            .iter()
+            .find(|m| m.machine == "laptop")
+            .unwrap();
+        assert_eq!(laptop.team.as_deref(), Some(BOB));
+        assert!(peers.here.agents.iter().any(|a| a.name == "api" && a.team));
+        assert!(peers.here.agents.iter().any(|a| a.name == "own" && !a.team));
     }
 }

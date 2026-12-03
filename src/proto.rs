@@ -753,6 +753,9 @@ pub struct AgentInfo {
     /// Why its session's client tag didn't hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_refused: Option<String>,
+    /// Its live session was started with `--team`: teammates can reach it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub team: bool,
 }
 
 /// How a session is billed, as `claude auth status` reports it.
