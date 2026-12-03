@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::ask;
-use crate::bus::Bus;
+use crate::bus::{Bus, Trust};
 use crate::config::APP_NAME;
+use crate::network::Whois;
 use crate::proto::{
     AgentList, AskAnswer, AskClose, AskShow, Attachment, MessageBatch, ReceiptBatch,
 };
@@ -199,7 +200,8 @@ fn route(bus: &Bus, req: &mut tiny_http::Request) -> Result<Value, Reject> {
     let who = bus
         .whois(ip)
         .map_err(|e| (403, format!("{ip} isn't a known tailnet peer: {e:#}")))?;
-    if !bus.allowed(&who).map_err(internal)? {
+    let trust = bus.trust(&who).map_err(internal)?;
+    if trust == Trust::None {
         bus.event(format!(
             "refused {} ({}): not allowed",
             who.machine, who.owner
@@ -211,6 +213,9 @@ fn route(bus: &Bus, req: &mut tiny_http::Request) -> Result<Value, Reject> {
                 who.machine, who.owner
             ),
         ));
+    }
+    if trust == Trust::Team {
+        return team_route(bus, &who, req);
     }
     if let Some(sha256) = req.url().strip_prefix("/v2/attachments/") {
         let sha256 = sha256.to_string();
@@ -251,6 +256,35 @@ fn route(bus: &Bus, req: &mut tiny_http::Request) -> Result<Value, Reject> {
             Ok(json!({}))
         }
         _ => Err((404, format!("no {} {}", req.method(), req.url()))),
+    }
+}
+
+/// What a teammate's machine may do: send messages, which [`Bus::accept`]
+/// holds to team mode's rules, pass on receipts, and list the `--team`
+/// sessions here. No attachments, and no dialogs or answers to them.
+fn team_route(bus: &Bus, who: &Whois, req: &mut tiny_http::Request) -> Result<Value, Reject> {
+    match (req.method(), req.url()) {
+        (Method::Post, "/v1/messages" | "/v2/messages") => {
+            let batch: MessageBatch = read_json(req)?;
+            let results = bus.accept(who, batch).map_err(internal)?;
+            Ok(serde_json::to_value(results).map_err(|e| internal(e.into()))?)
+        }
+        (Method::Post, "/v1/receipts" | "/v2/receipts") => {
+            let batch: ReceiptBatch = read_json(req)?;
+            bus.accept_receipts(who, batch).map_err(internal)?;
+            Ok(json!({}))
+        }
+        (Method::Get, "/v1/agents") => {
+            let list = bus.team_agent_list().map_err(internal)?;
+            Ok(serde_json::to_value(list).map_err(|e| internal(e.into()))?)
+        }
+        _ => Err((
+            403,
+            format!(
+                "{} ({}) is a teammate here, which allows messages and the agent list only",
+                who.machine, who.owner
+            ),
+        )),
     }
 }
 

@@ -187,6 +187,18 @@ pub struct Config {
     /// besides machines owned by this machine's own Tailscale user.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Teammates: Tailscale logins whose machines may see, and send
+    /// information requests to, only the sessions here started with
+    /// `--team`. Unlike `allow`, they get no other access.
+    #[serde(default)]
+    pub team: Vec<String>,
+    /// How many messages each teammate may send here in an hour, from all
+    /// its machines together.
+    #[serde(default = "default_team_rate")]
+    pub team_rate: u32,
+    /// The largest message a teammate may send, in bytes.
+    #[serde(default = "default_team_max_body")]
+    pub team_max_body: usize,
     /// Days to keep messages after they're acknowledged, and how long one
     /// can go undelivered or unanswered before it's stale.
     #[serde(default = "default_retention")]
@@ -275,6 +287,14 @@ fn default_attachment_retention() -> u32 {
 
 fn default_port() -> u16 {
     DEFAULT_PORT
+}
+
+fn default_team_rate() -> u32 {
+    30
+}
+
+fn default_team_max_body() -> usize {
+    8 * 1024
 }
 
 fn default_retention() -> u32 {
@@ -417,6 +437,8 @@ mod tests {
     #[test]
     fn everything_is_optional() {
         let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.team.is_empty());
+        assert_eq!((cfg.team_rate, cfg.team_max_body), (30, 8 * 1024));
         assert_eq!(cfg.port, DEFAULT_PORT);
         assert_eq!(cfg.retention_days, 30);
         assert_eq!(cfg.stale_days, 3);

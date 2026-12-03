@@ -31,6 +31,7 @@ mod refresh;
 mod run_usage;
 mod setup;
 mod store;
+mod team;
 mod usage;
 mod util;
 mod wrap;

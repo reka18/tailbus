@@ -2370,6 +2370,7 @@ impl Bridge {
                     // Its configured model: a request may pick another for
                     // its own run.
                     model: self.cfg.model.clone(),
+                    team: false,
                 })?;
                 Ok((client, held))
             });
@@ -7042,6 +7043,7 @@ mod tests {
                 client: None,
                 billing: None,
                 model: None,
+                team: false,
             })
             .unwrap();
         assert!(held.held, "{:?}", held.reason);

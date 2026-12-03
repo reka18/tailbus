@@ -218,6 +218,8 @@ enum HookCmd {
     Permission,
     ToolDone,
     Subagent,
+    /// Before each tool call of a `--team` session.
+    Team,
     ModelSwitch,
 }
 
@@ -326,7 +328,7 @@ fn parse() -> Cli {
         .bin_name(app.name)
         .about(app.about)
         .after_help(format!(
-            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude, codex, gemini, telchar, opencode, pi or omp. Codex and Gemini run inside a {n}\nterminal, which types a prompt in when a message arrives and the session is idle; opencode, pi\nand omp load a {n} plugin for that launch, which wakes them from inside.\n  {n} @<name> telchar --headless   run Telchar with no terminal, as a service, in this folder\n  {n} @<name> --stop               stop and remove that service",
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude, codex, gemini, telchar, opencode, pi or omp. Codex and Gemini run inside a {n}\nterminal, which types a prompt in when a message arrives and the session is idle; opencode, pi\nand omp load a {n} plugin for that launch, which wakes them from inside.\n  {n} @<name> telchar --headless   run Telchar with no terminal, as a service, in this folder\n  {n} @<name> --stop               stop and remove that service\n  {n} @<name> claude --team        let teammates (`team` in config.toml) see it and ask it for information",
             n = app.name
         ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
@@ -412,6 +414,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::Permission => hook::permission(&socket, explicit),
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Subagent => hook::subagent(&socket, explicit),
+                HookCmd::Team => hook::team(&socket, explicit),
                 HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
                 HookCmd::Wrap { .. } | HookCmd::Native => unreachable!("handled above"),
             };

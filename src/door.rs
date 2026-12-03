@@ -205,6 +205,8 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
                 client: None,
                 billing: None,
                 model,
+                // A door's agent takes messages only from this machine.
+                team: false,
             }
         }
         Request::Recv {
@@ -494,6 +496,7 @@ mod tests {
                 client: Some("acme".into()),
                 billing: None,
                 model: None,
+                team: false,
             })
             .unwrap();
         assert!(held.held);
@@ -766,6 +769,7 @@ mod tests {
                 client: None,
                 billing: None,
                 model: None,
+                team: false,
             },
             Request::Recv {
                 agent: "oss".into(),

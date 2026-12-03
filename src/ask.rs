@@ -387,6 +387,9 @@ mod tests {
         let tagged = crate::bus::tests::bus_owned_by(TAGGED);
         let refused = show(&tagged, &whois("other", TAGGED), req).unwrap_err();
         assert!(refused.contains("isn't owned by"), "{refused}");
-        assert!(!tagged.allowed(&whois("other", TAGGED)).unwrap());
+        assert_eq!(
+            tagged.trust(&whois("other", TAGGED)).unwrap(),
+            crate::bus::Trust::None
+        );
     }
 }
