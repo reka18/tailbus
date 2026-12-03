@@ -174,47 +174,55 @@ Each decision has a short why, so it survives later simplification.
     logins that get much less:
     - They see only live sessions started with `tailbus @name claude
       --team`, with the app and model but not the billing. Every other
-      agent here is invisible to them, and messages to it are refused,
-      except a reply to a message it sent them.
+      agent here is invisible to them, and anything they send it is
+      refused. A teammate's message is handed only to a live `--team`
+      session (`take`, the inbox and threads skip it otherwise), so a
+      session started without `--team`, or a name it moved to, never gets
+      it.
     - They may send requests, notices, replies, progress notes and cancels
-      of their own requests, within `team_max_body` bytes and
-      `team_rate` messages an hour per login. No `/pipe` step, run options,
+      of their own requests, within `team_max_body` bytes and `team_rate`
+      newly stored messages an hour per login. No `/pipe` step, run options,
       ask, answer, attachment, or dialog.
     - The receiving bus marks each of their messages with the login
-      Tailscale reported (`team` on the message), overwriting anything the
-      sender put there, and clears the mark on anything else.
-    - In the turns a teammate's request starts, a `--team` session that
-      holds the request (handed, unanswered) may only read in its folder
-      (Read, Grep, Glob, with links resolved) and use the bus's message
-      tools, through Claude Code's `PreToolUse` hook; the bus takes only its
-      reply to that request, and no ask of the teammate. A turn its user
-      typed or answered a question in keeps every tool. With the daemon
-      down, the hook refuses the call.
-    - **Approve to act, one mechanism on every platform:** to do what a
-      teammate asks, the session calls `team_approve` with what it would
-      do. That makes one approval record, in the store of the bus on the
-      session's machine (so a restart keeps it). Every surface the owner
-      has shows it, and the first answer counts; the rest close:
-      `tailbus approvals` / `approve <id>` / `reject <id>` on any of the
-      owner's machines, reaching the one holding it (`/v1/approvals`); the
-      Mac dialog, through the existing asks; an ask in each of the owner's
-      live Claude Code sessions, answered with `ask_answer` and counted only
-      in a turn the user is in; and `notify-send` on Linux. Answers count
-      only from the owner's own machines (the same Tailscale owner), and an
-      agent's token can't list or answer approvals. Allow lifts
-      reading-only for that request alone; Reject answers the teammate that
-      the owner declined; unanswered, it stays read-only.
+      Tailscale reported (`team` on the message), and the sending bus clears
+      the mark on anything local.
+    - **The turn is held, not the request:** any turn a teammate's text
+      enters (handed over, or read through the inbox or a thread) may only
+      read in its folder (Read, Grep, Glob; links resolved; `~` refused; not
+      in `/` or the home folder) and use `msg_send`, `msg_recv`, `msg_wait`,
+      `msg_inbox` and `team_approve`, through Claude Code's `PreToolUse`
+      hook, which blocks on failure. Its sends must reply to the teammate
+      whose text it holds: that sender, asking nothing back, with no
+      attachment, ask or step; `msg_ack` is refused. Only the turn's end
+      lifts it.
+    - **Only a person approves:** to act on what a teammate asks, the
+      session calls `team_approve`. That makes one approval record, in the
+      store of the bus on the session's machine. It counts only from a
+      click on the Mac dialog, or `tailbus approve <id>` / `reject <id>` at
+      a terminal on any of the owner's machines, which needs a TTY and the
+      approval's code typed in, and reaches the machine holding it
+      (`/v1/approvals`). The owner's sessions get a notice with none of the
+      teammate's text, which doesn't wake them and can't be answered; doors
+      get none. `notify-send` points at the CLI on Linux. Only the owner's
+      own machines can answer. An Allow is keyed by agent, request and
+      teammate login, moves with `agent mv`, and is pruned with its request.
+      A Reject answers the teammate only while their request is open.
+    - Only Claude Code, with the plugin's team hook installed, can take
+      `--team`: the launcher refuses it otherwise, and the bus ignores the
+      flag. The launcher always sets `TAILBUS_TEAM`, so it's never
+      inherited, and takes `--team` only right after the app.
     - `peers` names the teammate who owns a machine on each of its agents,
       and marks this machine's sessions open to teammates.
-    - Only Claude Code can be held to that, so the launcher refuses `--team`
-      for every other app, and the bus ignores the flag from one.
     - *Why:* to "allow agent fleets across users to coordinate development
       ... without letting one user's agents drive another's without that
       user's oversight", and "We need a unified way of doing this across
-      platforms" (Ray, on #68). The request text is untrusted, so a
-      teammate's reach is limited by what the session can do, and acting
-      needs the owner's click. Both sides list each other in `team`; it's
-      per session so nothing is exposed by accident.
+      platforms" (Ray, on #68). Its review showed the request-keyed rules
+      leaking (a reply or cancel lifting the hold mid-turn, notices not
+      holding at all, a session approving for its user), so the turn is
+      what's held, and only a person approves. The request text is
+      untrusted, so a teammate's reach is limited by what the session can
+      do, and acting needs the owner's own step. Both sides list each other
+      in `team`; it's per session so nothing is exposed by accident.
 
 ## Components
 
