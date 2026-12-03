@@ -145,8 +145,22 @@ have no effect on it.
 
 An agent's address is `name@machine`, such as `api@laptop`. The name
 defaults to the repository the session runs in, plus the worktree name in a
-linked worktree. Set `TAILBUS_AGENT` (or `ACRBUS_AGENT`, still read), or pass
-`--as`, to choose another.
+linked worktree. To start a session under another name, put it after
+`tailbus`, marked with `@`:
+
+```sh
+tailbus @api claude                 # Claude Code, on the bus as api
+tailbus @api claude --resume <id>   # everything after the app goes to it
+tailbus claude                      # under the default name, like plain `claude`
+```
+
+The `@` is required: the shell drops quotes, so it's what tells a name from
+one of tailbus's own commands. `tailbus api claude`, and `tailbus status
+claude`, are refused with the form to use, rather than run as something you
+didn't mean. tailbus starts `claude` in its own place, with the name set,
+so nothing sits between you and Claude Code. Codex, Gemini and Telchar are
+to come.
+tailbus's own commands take `--as NAME` to act as an agent.
 
 Only one live session can hold a name at a time. A second session with the
 same name is refused, and has to choose a name of its own. An agent's
@@ -154,7 +168,7 @@ messages wait in its queue between sessions. `tailbus agent add <name>`
 creates a queue before the agent's first session.
 
 **Renaming an agent.** Resume a conversation under a new name, with
-`TAILBUS_AGENT=new claude --resume <session>`, and the old name moves to the
+`tailbus @new claude --resume <session>`, and the old name moves to the
 new one on its own: the session keeps its ID, which is how tailbus knows it's
 the same agent. `--continue` gives a conversation a new ID, so after that, or
 for a new session, run `tailbus agent mv <old>` in the session, or
