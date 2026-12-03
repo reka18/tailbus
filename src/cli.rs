@@ -294,7 +294,7 @@ fn parse() -> Cli {
         .bin_name(app.name)
         .about(app.about)
         .after_help(format!(
-            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude (codex and gemini to come).",
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude (codex, gemini and telchar to come).",
             n = app.name
         ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());

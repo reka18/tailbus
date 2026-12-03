@@ -22,14 +22,15 @@ Each entry says what was decided, why, and what it costs or rules out.
   A name must start with `@`. A bare word before an app's name, such as
   `tailbus api claude` or `tailbus status claude`, is refused with the
   marked form. Codex and Gemini are recognized, and refused until tailbus
-  can run them in a terminal of its own.
+  can run them in a terminal of its own; Telchar too, until tailbus can
+  start a session already shared and relayed to.
 - **Why:** one command to start any agent, in place of an environment
   variable in front of each app, so later apps that need wrapping start
   the same way. The marker is `@` because the shell drops quotes, so
   tailbus can't see them; with a marker, a name can never be taken for a
   command, and a command can never run when a name was meant.
 - **Cost:** `@` on every named launch. A first argument starting with `@`,
-  or one of `claude`, `codex` or `gemini`, is never a tailbus command, so
+  or one of `claude`, `codex`, `gemini` or `telchar`, is never a tailbus command, so
   those words can't become commands later.
 
 ## 2026-12-02: the release falls back to the codesmith-notary profile

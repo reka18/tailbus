@@ -25,6 +25,9 @@ pub enum AppKind {
     /// run inside a terminal of its own. Not yet built.
     Codex,
     Gemini,
+    /// Telchar, whose open sessions take bus requests through its relay.
+    /// Starting one already shared and relayed to is not yet built.
+    Telchar,
 }
 
 impl AppKind {
@@ -33,6 +36,7 @@ impl AppKind {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
+            "telchar" => Some(Self::Telchar),
             _ => None,
         }
     }
@@ -42,6 +46,7 @@ impl AppKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::Telchar => "telchar",
         }
     }
 }
@@ -103,7 +108,7 @@ fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Launch> {
         bail!("say which app to start as {raw}: {APP_NAME} @{raw} claude");
     };
     let Some(app) = AppKind::from_word(word) else {
-        bail!("{APP_NAME} can start claude, codex or gemini, not `{word}`");
+        bail!("{APP_NAME} can start claude, codex, gemini or telchar, not `{word}`");
     };
     Ok(Launch {
         name: Some(raw.to_string()),
@@ -136,6 +141,10 @@ pub fn run(launch: Launch) -> Result<std::convert::Infallible> {
             "{APP_NAME} can't start {} yet: its sessions can't be woken for a message from \
              outside, so {APP_NAME} will run it inside a terminal of its own, which isn't built",
             app.word()
+        ),
+        AppKind::Telchar => bail!(
+            "{APP_NAME} can't start telchar yet: until it can, share the session with \
+             `/bus share NAME` and relay to it with a bridge (Telchar's docs, \"tailbus\")"
         ),
     }
 }
@@ -204,6 +213,13 @@ mod tests {
         assert_eq!(l.name, None);
         assert_eq!(l.app, AppKind::Claude);
         assert_eq!(l.args, args(&["-c"]));
+    }
+
+    #[test]
+    fn telchar_is_an_app() {
+        let l = launch(&["@api", "telchar"]).unwrap().unwrap();
+        assert_eq!(l.app, AppKind::Telchar);
+        assert!(launch(&["api", "telchar"]).unwrap().is_err());
     }
 
     #[test]

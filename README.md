@@ -158,7 +158,8 @@ The `@` is required: the shell drops quotes, so it's what tells a name from
 one of tailbus's own commands. `tailbus api claude`, and `tailbus status
 claude`, are refused with the form to use, rather than run as something you
 didn't mean. tailbus starts `claude` in its own place, with the name set,
-so nothing sits between you and Claude Code. Codex and Gemini are to come.
+so nothing sits between you and Claude Code. Codex, Gemini and Telchar are
+to come.
 Setting `TAILBUS_AGENT` (or `ACRBUS_AGENT`, still read) before the app, or
 passing `--as` to a tailbus command, still works too.
 
