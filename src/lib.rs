@@ -22,6 +22,7 @@ mod hook;
 mod launch;
 mod local;
 mod mcp;
+mod native;
 mod net;
 pub mod network;
 mod permission;

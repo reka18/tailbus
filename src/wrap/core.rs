@@ -142,6 +142,9 @@ pub struct Core {
     last_output: Instant,
     /// Starting counts as idle once the screen is still.
     idle_when_quiet: bool,
+    /// A turn with no output for `SILENT_TURN` counts as ended. Off for an
+    /// app that says itself when every turn ends (`native`).
+    silent_turns: bool,
     waiting: Vec<Waits>,
     /// Messages a prompt was typed in for, never typed in for again.
     injected: HashSet<String>,
@@ -158,10 +161,21 @@ impl Core {
             last_key: None,
             last_output: now,
             idle_when_quiet,
+            silent_turns: true,
             waiting: Vec::new(),
             injected: HashSet::new(),
             nudge: None,
             model: None,
+        }
+    }
+
+    /// For an app that runs tailbus's plugin or extension, which reports
+    /// every turn's start and end, so a quiet turn is never taken for one
+    /// that ended, and no keystrokes are seen.
+    pub fn native(now: Instant) -> Core {
+        Core {
+            silent_turns: false,
+            ..Core::new(now, false)
         }
     }
 
@@ -257,7 +271,7 @@ impl Core {
             {
                 self.phase = Phase::Idle;
             }
-            Phase::Busy if quiet >= SILENT_TURN => {
+            Phase::Busy if self.silent_turns && quiet >= SILENT_TURN => {
                 // A dialog still open stays open: it waits on the user.
                 let dialog = self.dialog;
                 self.end_turn();

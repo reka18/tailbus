@@ -210,6 +210,8 @@ enum HookCmd {
         /// The app's name for the hook event, such as `Stop`.
         event: String,
     },
+    /// Beside tailbus's plugin in opencode, pi or omp: wakes the session.
+    Native,
     SessionStart,
     Prompt,
     Wait,
@@ -237,6 +239,12 @@ enum SetupApp {
     Gemini,
     /// Check Telchar is ready for the bus (1.0.0 or later), after installing it.
     Telchar,
+    /// Check opencode is ready for the bus (2.2.0 or later), after installing it.
+    Opencode,
+    /// Check pi is ready for the bus (1.7.0 or later), after installing it.
+    Pi,
+    /// Check omp is ready for the bus (18.12.3 or later), after installing it.
+    Omp,
     /// Everything: the daemon's service, and each agent app that's installed.
     All,
     /// After a new binary is in place: bring what setup wrote up to it.
@@ -318,7 +326,7 @@ fn parse() -> Cli {
         .bin_name(app.name)
         .about(app.about)
         .after_help(format!(
-            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude, codex, gemini or telchar (Telchar 1.0.0 or later). Codex and Gemini run inside\na {n} terminal, which types a prompt in when a message arrives and the session is idle.\n  {n} @<name> telchar --headless   run Telchar with no terminal, as a service, in this folder\n  {n} @<name> --stop               stop and remove that service",
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude, codex, gemini, telchar, opencode, pi or omp. Codex and Gemini run inside a {n}\nterminal, which types a prompt in when a message arrives and the session is idle; opencode, pi\nand omp load a {n} plugin for that launch, which wakes them from inside.\n  {n} @<name> telchar --headless   run Telchar with no terminal, as a service, in this folder\n  {n} @<name> --stop               stop and remove that service",
             n = app.name
         ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
@@ -361,6 +369,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
     {
         return Ok(crate::wrap::hook::run(app, event));
     }
+    if let Cmd::Hook {
+        command: HookCmd::Native,
+    } = &cli.command
+    {
+        crate::native::watch::run()?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = Paths::find()?;
     paths.check_socket()?;
     let socket = paths.socket();
@@ -398,7 +413,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Subagent => hook::subagent(&socket, explicit),
                 HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
-                HookCmd::Wrap { .. } => unreachable!("handled above"),
+                HookCmd::Wrap { .. } | HookCmd::Native => unreachable!("handled above"),
             };
         }
         Cmd::Setup { app } => match app {
@@ -406,6 +421,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             SetupApp::Codex => setup::setup_app("codex")?,
             SetupApp::Gemini => setup::setup_app("gemini")?,
             SetupApp::Telchar => setup::setup_app("telchar")?,
+            SetupApp::Opencode => setup::setup_app("opencode")?,
+            SetupApp::Pi => setup::setup_app("pi")?,
+            SetupApp::Omp => setup::setup_app("omp")?,
             SetupApp::All => setup::all(&paths)?,
             SetupApp::Refresh => crate::refresh::run(&paths)?,
         },
