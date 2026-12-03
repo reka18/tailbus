@@ -245,6 +245,9 @@ small, because every tool costs every session context.
 | `msg_thread(id)` | Shows a whole thread. |
 | `peer_list()` | Lists agents across machines, whether each is live, and its provider and model if known. |
 | `model_set(model)` | For a client app's runtime: reports the session's model after a switch. Not for the agent to call. |
+| `msg_cancel(run_id)` | Cancels a request the caller sent. A bridge kills its run and answers; a session gets a `cancel` message on the request, and its bus refuses an answer or ask on it from then on. |
+| `ask_send(reply_to, ask)` | Asks the user behind an open request sent to the caller: a permission (offering `once`, `session`, `reject`) or questions. Returns the ask's id; the answer arrives as an `answer` message on it. |
+| `ask_answer(reply_to, reply? \| answers? \| dismissed?)` | Sends the caller's user's answer to an ask on one of its requests, checked against the ask. |
 
 The server's instructions to the agent fit in 512 characters, because Codex
 advises that the first 512 stand on their own (Claude Code allows 4,096).

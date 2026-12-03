@@ -49,7 +49,8 @@ pub struct Extras {
     /// On a bridge's reply, how the run went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<RunResult>,
-    /// Asks a bridge to cancel the run with this ID.
+    /// Cancels the sender's request with this ID: a bridge kills its run,
+    /// and a session is told to stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel: Option<String>,
     /// A progress note on a request its sender is still working on: it
@@ -90,7 +91,7 @@ pub struct AskPermission {
     pub resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// The replies offered: `once` and `reject`, never more.
+    /// The replies offered, from [`ASK_OFFERS`].
     pub offer: Vec<String>,
 }
 
@@ -114,9 +115,9 @@ pub struct AskOption {
     pub description: String,
 }
 
-/// The replies a relayed permission may offer: a relayed answer grants
-/// this run once, never more.
-pub const ASK_OFFERS: [&str; 2] = ["once", "reject"];
+/// The replies a permission may offer: allow it once, allow it for the
+/// rest of the asking session (or run), or reject it.
+pub const ASK_OFFERS: [&str; 3] = ["once", "session", "reject"];
 /// The /pipe question shape: a header of at most 12 characters, and 2 to 4
 /// options.
 pub const ASK_HEADER_MAX: usize = 12;
@@ -124,7 +125,7 @@ pub const ASK_OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
 
 impl RunAsk {
     /// Whether it can be shown as it is: one permission offering only
-    /// `once` and `reject`, or questions in the /pipe shape.
+    /// `once`, `session` and `reject`, or questions in the /pipe shape.
     pub fn check(&self) -> Result<(), String> {
         match (&self.permission, self.questions.is_empty()) {
             (Some(p), true) => {
@@ -133,7 +134,7 @@ impl RunAsk {
                 }
                 if p.offer.is_empty() || p.offer.iter().any(|o| !ASK_OFFERS.contains(&o.as_str())) {
                     return Err(
-                        "a relayed permission offers once and reject, and nothing else".into(),
+                        "a permission offers once, session or reject, and nothing else".into(),
                     );
                 }
                 Ok(())
@@ -193,7 +194,12 @@ impl RunAnswer {
             },
             (None, Some(answers), false) => {
                 if ask.permission.is_some() {
-                    return Err("it asks a permission, so it takes a reply: once or reject".into());
+                    return Err(format!(
+                        "it asks a permission, so it takes a reply: {}",
+                        ask.permission
+                            .as_ref()
+                            .map_or(String::new(), |p| p.offer.join(" or "))
+                    ));
                 }
                 if answers.len() != ask.questions.len() {
                     return Err(format!(
@@ -567,6 +573,11 @@ impl Message {
         self.ext.as_ref().and_then(|e| e.answer.as_ref())
     }
 
+    /// The request a cancel is for: its sender cancelling it.
+    pub fn cancel(&self) -> Option<&str> {
+        self.ext.as_ref().and_then(|e| e.cancel.as_deref())
+    }
+
     /// Shows under a request without answering it: a progress note, or an
     /// ask.
     pub fn is_update(&self) -> bool {
@@ -581,7 +592,8 @@ impl Message {
     /// What it is to its recipient: a request asks for an answer, and an
     /// ask on one of its requests asks for its user's, while a response (to
     /// one of the recipient's messages), a progress note on one of its
-    /// requests, an answer to an ask, or a notice needs nothing back.
+    /// requests, an answer to an ask, a cancel of a request it was sent,
+    /// or a notice needs nothing back.
     pub fn kind(&self) -> &'static str {
         if self.is_progress() {
             "progress"
@@ -589,6 +601,8 @@ impl Message {
             "ask"
         } else if self.answer().is_some() {
             "answer"
+        } else if self.cancel().is_some() {
+            "cancel"
         } else if self.expects_reply {
             "request"
         } else if self.reply_to.is_some() {
@@ -824,6 +838,7 @@ mod tests {
     #[test]
     fn an_ask_is_a_permission_for_this_run_or_questions_in_the_pipe_shape() {
         assert!(permission(&["once", "reject"]).check().is_ok());
+        assert!(permission(&["once", "session", "reject"]).check().is_ok());
         assert!(permission(&["once", "always"]).check().is_err());
         assert!(permission(&[]).check().is_err());
         let questions = |qs: Vec<AskQuestion>| RunAsk {
@@ -866,6 +881,9 @@ mod tests {
         };
         assert!(reply("once").check(&ask).is_ok());
         assert!(reply("always").check(&ask).is_err());
+        assert!(reply("session").check(&ask).is_err(), "not offered");
+        let offered = permission(&["once", "session", "reject"]);
+        assert!(reply("session").check(&offered).is_ok());
         let dismissed = RunAnswer {
             dismissed: true,
             ..RunAnswer::default()
