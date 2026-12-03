@@ -141,6 +141,22 @@ pub enum Request {
         #[serde(default)]
         tool_use_id: String,
     },
+    /// A tailbus terminal's watch on its session: returns the IDs of the
+    /// messages that may wake `session` once they differ from `known`, or
+    /// when `wait_secs` pass. Takes nothing: the session takes them itself.
+    /// The reply is a `Waiting`.
+    Pending {
+        agent: String,
+        session: String,
+        #[serde(default)]
+        known: Vec<String>,
+        wait_secs: u64,
+    },
+    /// A tailbus terminal saw a turn of `agent`'s session end, as Claude
+    /// Code's `wait` hook tells by starting again.
+    TurnEnded {
+        agent: String,
+    },
     /// The messages just received were handed on.
     Confirm,
     /// A progress note on a request `agent` was sent and hasn't answered.
@@ -200,6 +216,8 @@ impl Request {
             | Request::Permission { agent, .. }
             | Request::ToolDone { agent, .. }
             | Request::Subagent { agent, .. }
+            | Request::Pending { agent, .. }
+            | Request::TurnEnded { agent }
             | Request::Progress { agent, .. }
             | Request::Ack { agent, .. }
             | Request::Inbox { agent } => Some(agent),
@@ -299,6 +317,20 @@ pub struct Messages {
     /// Why there are none, when the agent is paused by the handoff limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+}
+
+/// The answer to `Pending`: what may wake the session now, oldest first.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Waiting {
+    pub messages: Vec<Waits>,
+}
+
+/// One message that may wake a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waits {
+    pub id: String,
+    /// Its sender, `name@machine`.
+    pub from: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

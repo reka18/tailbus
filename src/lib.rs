@@ -31,3 +31,4 @@ mod setup;
 mod store;
 mod usage;
 mod util;
+mod wrap;

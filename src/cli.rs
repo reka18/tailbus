@@ -198,6 +198,13 @@ enum AgentCmd {
 
 #[derive(Subcommand)]
 enum HookCmd {
+    /// A tailbus terminal's hook, run by Codex or Gemini inside it.
+    Wrap {
+        /// `codex` or `gemini`.
+        app: String,
+        /// The app's name for the hook event, such as `Stop`.
+        event: String,
+    },
     SessionStart,
     Prompt,
     Wait,
@@ -294,7 +301,7 @@ fn parse() -> Cli {
         .bin_name(app.name)
         .about(app.about)
         .after_help(format!(
-            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude (codex, gemini and telchar to come).",
+            "To start an agent app on the bus:\n  {n} @<name> <app> [app's args]   under that name, such as {n} @api claude\n  {n} <app> [app's args]           under the folder's name\n<app> is claude, codex or gemini (telchar to come). Codex and Gemini run inside a\n{n} terminal, which types a prompt in when a message arrives and the session is idle.",
             n = app.name
         ));
     let mut cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
@@ -329,6 +336,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         bridge::print_kinds();
         return Ok(ExitCode::SUCCESS);
     }
+    // Before anything that could fail aloud: it must print nothing the app
+    // would read.
+    if let Cmd::Hook {
+        command: HookCmd::Wrap { app, event },
+    } = &cli.command
+    {
+        return Ok(crate::wrap::hook::run(app, event));
+    }
     let paths = Paths::find()?;
     paths.check_socket()?;
     let socket = paths.socket();
@@ -338,7 +353,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Daemon => daemon::run(&paths)?,
         Cmd::Mcp => {
             let agent = agent_name(cli.agent)?;
-            let session = env::var("CLAUDE_CODE_SESSION_ID")
+            // A tailbus terminal names the session, so its hooks and
+            // this server are the same one.
+            let session = env_var("SESSION")
+                .ok_or(env::VarError::NotPresent)
+                .or_else(|_| env::var("CLAUDE_CODE_SESSION_ID"))
                 .or_else(|_| env::var("CODEX_THREAD_ID"))
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -361,6 +380,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::Permission => hook::permission(&socket, explicit),
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Subagent => hook::subagent(&socket, explicit),
+                HookCmd::Wrap { .. } => unreachable!("handled above"),
             };
         }
         Cmd::Setup { app } => match app {

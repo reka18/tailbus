@@ -21,8 +21,8 @@ pub enum AppKind {
     /// Claude Code. Its tailbus plugin wakes a session for a message on
     /// its own, so tailbus only names it and steps aside.
     Claude,
-    /// Apps whose sessions can't be woken from outside, which tailbus will
-    /// run inside a terminal of its own. Not yet built.
+    /// Apps whose sessions can't be woken from outside, which tailbus runs
+    /// inside a terminal of its own (`wrap`).
     Codex,
     Gemini,
     /// Telchar, whose open sessions take bus requests through its relay.
@@ -137,11 +137,12 @@ pub fn run(launch: Launch) -> Result<std::convert::Infallible> {
             let claude = crate::setup::find_claude()?;
             exec(&claude, &launch.args, name.as_deref())
         }
-        app @ (AppKind::Codex | AppKind::Gemini) => bail!(
-            "{APP_NAME} can't start {} yet: its sessions can't be woken for a message from \
-             outside, so {APP_NAME} will run it inside a terminal of its own, which isn't built",
-            app.word()
-        ),
+        AppKind::Codex | AppKind::Gemini => {
+            let app =
+                crate::wrap::core::App::from_word(launch.app.word()).expect("codex or gemini");
+            let code = crate::wrap::run(app, name, launch.args)?;
+            std::process::exit(code)
+        }
         AppKind::Telchar => bail!(
             "{APP_NAME} can't start telchar yet: until it can, share the session with \
              `/bus share NAME` and relay to it with a bridge (Telchar's docs, \"tailbus\")"
