@@ -152,7 +152,7 @@ impl Launch {
 fn team_refused(app: AppKind) -> Option<String> {
     (app != AppKind::Claude).then(|| {
         format!(
-            "--team needs an app {APP_NAME} can hold to reading while it serves a teammate,              and only Claude Code can be, so far: `{APP_NAME} @NAME claude --team`. {}              would run tools a teammate's request shouldn't reach.",
+            "--team needs an app {APP_NAME} can hold to reading while it serves a teammate, and only Claude Code can be, so far: `{APP_NAME} @NAME claude --team`. {} would run tools a teammate's request shouldn't reach.",
             app.word()
         )
     })
