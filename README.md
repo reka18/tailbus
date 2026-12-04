@@ -433,7 +433,17 @@ tailbus @reviewer --stop               # stop it and remove the service
 It runs in the folder you started it from, as a launchd agent on macOS or a
 systemd user unit on Linux, restarts if it stops, and writes to
 `agents/reviewer.log` in tailbus's state folder. Arguments after
-`--headless` go to Telchar, such as its model. Its model, provider, tools
+`--headless` go to Telchar, such as its model. `-h` is short for
+`--headless`, in a cluster too, so a read-only reviewer that never stops
+for approval is:
+
+```sh
+tailbus @reviewer telchar -hram openrouter/z-ai/glm-5.2
+# = --headless --read-only --auto -m openrouter/z-ai/glm-5.2
+```
+
+`-r` (`--read-only`) and `-a` (`--auto`) are Telchar's own, so they need a
+Telchar release that has them. Its model, provider, tools
 and instructions are Telchar's own: its config and the folder's
 `AGENTS.md`. It takes one request at a time, and keeps one session from
 request to request. `--stop` leaves the agent's queue and history.

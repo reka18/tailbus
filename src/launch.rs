@@ -130,13 +130,13 @@ pub struct Launch {
 
 impl Launch {
     fn new(name: Option<String>, app: AppKind, args: &[OsString]) -> Self {
-        let headless = app == AppKind::Telchar && args.iter().any(|a| a == "--headless");
         let team = args.iter().any(|a| a == "--team");
-        let args = args
-            .iter()
-            .filter(|a| !(headless && *a == "--headless") && *a != "--team")
-            .cloned()
-            .collect();
+        let args: Vec<OsString> = args.iter().filter(|a| *a != "--team").cloned().collect();
+        let (headless, args) = if app == AppKind::Telchar {
+            take_headless(args)
+        } else {
+            (false, args)
+        };
         Launch {
             name,
             app,
@@ -145,6 +145,69 @@ impl Launch {
             team,
         }
     }
+}
+
+/// Telchar's short options that take a value: in a cluster, the rest of
+/// it, or else the next argument, is that value.
+const TELCHAR_VALUE_SHORTS: &[char] = &['m', 's', 'w'];
+/// Telchar's long options that take the next argument as their value.
+const TELCHAR_VALUE_LONGS: &[&str] = &["--model", "--session", "--agent"];
+
+/// Takes Telchar's `--headless` out of its args, also as `-h` in a short
+/// cluster such as `-hram x`, which leaves `-ram x`. A letter after one
+/// that takes a value is part of that value, and so is the argument after
+/// such an option, so `-m h` or `-mh` isn't headless.
+fn take_headless(args: Vec<OsString>) -> (bool, Vec<OsString>) {
+    let mut headless = false;
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.to_str() else {
+            out.push(arg);
+            continue;
+        };
+        if text == "--" {
+            out.push(arg);
+            out.extend(iter);
+            break;
+        }
+        if text == "--headless" {
+            headless = true;
+            continue;
+        }
+        if TELCHAR_VALUE_LONGS.contains(&text) {
+            out.push(arg);
+            out.extend(iter.next());
+            continue;
+        }
+        let Some(cluster) = text.strip_prefix('-').filter(|c| {
+            !c.is_empty() && !c.starts_with('-') && c.chars().all(|c| c.is_ascii_alphabetic())
+        }) else {
+            out.push(arg);
+            continue;
+        };
+        let mut kept = String::from("-");
+        let mut value_next = false;
+        for (i, c) in cluster.char_indices() {
+            if TELCHAR_VALUE_SHORTS.contains(&c) {
+                kept.push_str(&cluster[i..]);
+                value_next = i + c.len_utf8() == cluster.len();
+                break;
+            }
+            if c == 'h' {
+                headless = true;
+            } else {
+                kept.push(c);
+            }
+        }
+        if kept.len() > 1 {
+            out.push(kept.into());
+        }
+        if value_next {
+            out.extend(iter.next());
+        }
+    }
+    (headless, out)
 }
 
 /// Why `--team` can't go with this app, if it can't: only Claude Code can
@@ -621,6 +684,35 @@ mod tests {
         let unnamed = start(&["telchar", "--headless"]);
         assert!(unnamed.headless);
         assert_eq!(unnamed.name, None);
+    }
+
+    #[test]
+    fn telchar_h_in_a_short_cluster_is_headless() {
+        let l = start(&["@rev", "telchar", "-hram", "openrouter/z-ai/glm-5.2"]);
+        assert!(l.headless);
+        assert_eq!(l.args, args(&["-ram", "openrouter/z-ai/glm-5.2"]));
+        let alone = start(&["@rev", "telchar", "-h", "-m", "x"]);
+        assert!(alone.headless);
+        assert_eq!(alone.args, args(&["-m", "x"]));
+        let after = start(&["@rev", "telchar", "-rh"]);
+        assert!(after.headless);
+        assert_eq!(after.args, args(&["-r"]));
+    }
+
+    #[test]
+    fn an_h_that_is_a_value_is_not_headless() {
+        for case in [
+            &["@rev", "telchar", "-mh"][..],
+            &["@rev", "telchar", "-m", "-h"],
+            &["@rev", "telchar", "--model", "-h"],
+            &["@rev", "telchar", "-rm", "-h"],
+            &["@rev", "telchar", "--", "-h"],
+            &["@rev", "telchar", "-x9h"],
+        ] {
+            let l = start(case);
+            assert!(!l.headless, "{case:?}");
+            assert_eq!(l.args, args(&case[2..]), "{case:?}");
+        }
     }
 
     #[test]

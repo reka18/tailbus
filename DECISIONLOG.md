@@ -14,6 +14,22 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-03: `-h` is short for Telchar's `--headless`
+
+- **Decision:** `tailbus @name telchar` reads `-h` as `--headless`, alone
+  or in a short cluster, so `tailbus @rev telchar -hram <provider>/<model>`
+  runs a headless Telchar with `-ram <provider>/<model>`: `--read-only`,
+  `--auto` and the model. A letter after one of Telchar's short options
+  that take a value (`-m`, `-s`, `-w`), the argument after such an option,
+  and anything after `--` are left alone. Telchar takes the same letters
+  itself (Ray: "Both"), so the shorthand means the same with or without
+  tailbus.
+- **Why:** Ray asked for a shorthand for the read-only reviewer the review
+  skill starts. He left the letters to me: `-a` is `--auto`, the boolean an
+  unattended reviewer needs, which `--read-only` can't loosen.
+- **Cost:** `tailbus @name telchar -h` no longer shows Telchar's help; use
+  `--help`. `-r` and `-a` need a Telchar release that has them.
+
 ## 2026-12-03: Bridges and /pipe are removed for 1.0
 
 - **Decision:** tailbus 1.0 removes every bridge kind (`claude`, `telchar`

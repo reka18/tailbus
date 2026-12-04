@@ -207,7 +207,7 @@ Each decision has a short why, so it survives later simplification.
 | `tailbus setup claude\|codex\|gemini\|telchar\|opencode\|pi\|omp` | Run once per app, including one installed after tailbus. For Claude Code it writes and installs the plugin; the others get the bus at each launch, so it checks the app is there and new enough (Telchar 1.0.0, opencode 2.2.0, pi 1.7.0, omp 18.12.3) and says what's left to do by hand, such as trusting Codex's hooks. `setup all` does the service and every app it finds. |
 | `tailbus hook native` | Run by tailbus's plugin in opencode, pi or omp. Reads the session's turn, dialog and model events as JSON lines, watches the bus with `Pending`, and writes a line when the plugin should wake the session, by the tailbus terminal's rules. Reports turn ends and the model to the daemon. |
 | `tailbus bot` | `add`, `list`, `remove` and `log` for [bots](#bots). |
-| `tailbus @name telchar --headless` | Runs Telchar with no terminal as a service of its own (launchd or systemd) in the current folder; `tailbus @name --stop` stops and removes it. |
+| `tailbus @name telchar --headless` (or `-h`, also in a cluster such as `-hram <model>`) | Runs Telchar with no terminal as a service of its own (launchd or systemd) in the current folder; `tailbus @name --stop` stops and removes it. |
 | `tailbus` CLI | `send`, `recv [--wait \| --follow]`, `ack`, `inbox`, `agent add/list`, `peers`, `status` and `tail`. `--follow` prints a one-line notice per message, for Grok Build's monitor. |
 
 ## Message lifecycle
