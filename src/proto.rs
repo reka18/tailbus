@@ -426,6 +426,9 @@ pub struct AgentInfo {
     /// How its live session is billed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<Billing>,
+    /// Its live session was started with `--team`: teammates can reach it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub team: bool,
 }
 
 /// How a session is billed, as `claude auth status` reports it.

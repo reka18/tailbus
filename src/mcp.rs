@@ -492,6 +492,38 @@ impl Server {
                     format::sent(&sent)
                 ))
             }
+            "team_approve" => {
+                let state: crate::local::TeamApproval = local::call(
+                    socket,
+                    &Request::TeamApprove {
+                        agent: self.agent.clone(),
+                        request: need("reply_to")?,
+                        action: need("action")?,
+                        wait_secs: args["wait"].as_u64(),
+                    },
+                )?;
+                Ok(match state {
+                    crate::local::TeamApproval::Approved => {
+                        "Approved: your user allowed it. Do the work with your usual tools, \
+                         then answer the teammate."
+                    }
+                    crate::local::TeamApproval::Rejected => {
+                        "Rejected: your user declined, and the teammate has been told. Don't \
+                         act on the request."
+                    }
+                    crate::local::TeamApproval::Waiting => {
+                        "Waiting: the dialog is still up on your user's Macs. Call team_approve \
+                         again to keep waiting, or answer the teammate with what you can do \
+                         without acting."
+                    }
+                    crate::local::TeamApproval::NoDialog => {
+                        "None of your user's Macs could show the dialog, so you can't act on \
+                         this request now. Answer the teammate with what you can tell them, \
+                         and say your user has to be asked another way."
+                    }
+                }
+                .to_string())
+            }
             "msg_ack" => {
                 let _: Value = local::call(
                     socket,
@@ -796,7 +828,31 @@ fn extras(args: &Value) -> Result<Option<Extras>> {
     }))
 }
 
+/// Every tool: the core list, and `team_approve`, which one `json!` can't
+/// also hold.
 fn tools() -> Value {
+    let mut list = tools_core();
+    if let Some(list) = list.as_array_mut() {
+        list.push(team_approve_tool());
+    }
+    list
+}
+
+/// Asking the user to let a session act on a teammate's request.
+fn team_approve_tool() -> Value {
+    json!({
+        "name": "team_approve",
+        "description": "Ask your user to let you act on a teammate's request (team=\"...\"), which you can otherwise only answer by reading: Allow or Reject on their Macs. Say exactly what you'd do. Waits up to wait seconds (default 300, at most 600) for the click. Approved: do it, with your usual tools. Rejected: the teammate has been told; don't act on it. Waiting: call it again to keep waiting.",
+        "inputSchema": {"type": "object", "properties": {
+            "reply_to": {"type": "string", "description": "The teammate's request's id"},
+            "action": {"type": "string", "description": "What you'd do, for your user to judge: the files you'd change or the commands you'd run"},
+            "wait": {"type": "integer", "description": "Seconds to wait for the click, at most 600"}
+        }, "required": ["reply_to", "action"]},
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+    })
+}
+
+fn tools_core() -> Value {
     // Closed world: everything stays among agents on your own tailnet. Codex
     // runs tools marked this way without asking each time.
     let acts = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
@@ -962,6 +1018,29 @@ fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_approve_is_a_tool() {
+        let list = tools();
+        let names: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"team_approve"), "{names:?}");
+        assert!(names.contains(&"msg_send"), "{names:?}");
+        let tool = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "team_approve")
+            .unwrap();
+        assert_eq!(
+            tool["inputSchema"]["required"],
+            json!(["reply_to", "action"])
+        );
+    }
 
     #[test]
     fn a_session_whose_server_is_behind_the_daemon_is_told_to_restart() {

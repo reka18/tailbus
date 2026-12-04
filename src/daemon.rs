@@ -675,6 +675,16 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
                 output: refused.map(|why| permission::refuse_tool(&why)),
             })?;
         }
+        Request::TeamApprove {
+            agent,
+            request,
+            action,
+            wait_secs,
+        } => {
+            check_name(&agent)?;
+            let wait = Duration::from_secs(wait_secs.unwrap_or(300).min(600));
+            conn.write(&bus.team_approve(&agent, &request, &action, wait)?)?;
+        }
         Request::Pending {
             agent,
             session,
