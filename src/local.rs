@@ -14,11 +14,6 @@ use crate::config::APP_NAME;
 use crate::proto::{AgentList, Message};
 use crate::store::{Incoming, Outgoing};
 
-/// How `tailbus bridge` sessions' names start. Like the CLI's, their
-/// handoffs don't count toward the limit: nobody can type in a bridge's
-/// session to clear it, and a bridge only ever sends responses.
-pub const BRIDGE_SESSION: &str = "bridge-";
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -31,14 +26,12 @@ pub enum Request {
         app: Option<String>,
         /// The agent app's process, which owns the session.
         client_pid: u32,
-        /// The client the session is a worker for, from `ACRBUS_CLIENT`.
-        #[serde(default)]
-        client: Option<String>,
         /// How the session is billed, from `claude auth status`.
         #[serde(default)]
         billing: Option<crate::proto::Billing>,
-        /// The model it runs, when it's known at the start, as a bridge's
-        /// is. Hooks report a Claude Code session's later.
+        /// The model it runs, when it's known at the start, from the app's
+        /// environment or `model_set`. Hooks report a Claude Code session's
+        /// later.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// Started with `--team`: teammates may see it and send it
@@ -55,11 +48,8 @@ pub enum Request {
         /// a reply doesn't.
         #[serde(default)]
         expects_reply: Option<bool>,
-        /// A `/pipe` step.
-        #[serde(default)]
-        pipe: Option<crate::proto::Pipe>,
-        /// A bridge's result and attachments. An older daemon drops these,
-        /// which costs the detail and not the reply.
+        /// Attachments, a progress note, an ask or an answer. An older
+        /// daemon drops these.
         #[serde(default)]
         ext: Option<Box<crate::proto::Extras>>,
     },
@@ -86,8 +76,8 @@ pub enum Request {
         id: String,
         wait_secs: u64,
     },
-    /// Asks the bridge running one of this agent's runs to cancel it. The
-    /// reply is a `Sent`.
+    /// Cancels one of this agent's requests: the session working on it is
+    /// told to stop. The reply is a `Sent`.
     Cancel {
         agent: String,
         run_id: String,
@@ -156,16 +146,6 @@ pub enum Request {
         session: String,
         client_pid: u32,
         model: Seen,
-    },
-    /// The subagent hook: whether a session may start another subagent. The
-    /// reply is a `Verdict`, with the hook's refusal if it may not.
-    Subagent {
-        agent: String,
-        /// The session's transcript, beside which its subagents' are kept.
-        transcript: String,
-        /// The tool call that would start it.
-        #[serde(default)]
-        tool_use_id: String,
     },
     /// The team hook, before each tool call of a `--team` session: whether
     /// it may make the call while it serves a teammate's request. The reply
@@ -254,7 +234,6 @@ impl Request {
             | Request::Permission { agent, .. }
             | Request::ToolDone { agent, .. }
             | Request::Model { agent, .. }
-            | Request::Subagent { agent, .. }
             | Request::TeamTool { agent, .. }
             | Request::Pending { agent, .. }
             | Request::TurnEnded { agent }

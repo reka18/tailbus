@@ -14,6 +14,52 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-03: Bridges and /pipe are removed for 1.0
+
+- **Decision:** tailbus 1.0 removes every bridge kind (`claude`, `telchar`
+  and `codesmith`) and the `/pipe` feature, as a hard break with no
+  compatibility shims. The one exception: `tailbus setup refresh`, and the
+  daemon as it starts, warn of each `[bridges.*]` table left in a config,
+  as they did for the removed `pi` and `omp` kinds. Those tables, and
+  `/pipe`'s `[clients]` and `max_subagents`, are ignored, so they never
+  stop the daemon. A headless agent is now `tailbus @name telchar
+  --headless`, stopped with `tailbus @name --stop`. Asks (`ask_send`,
+  `ask_answer`), cancels, attachments, `tailbus call`, and billing and
+  model reporting in peers stay.
+- **Why:** one way in, `tailbus @name <app>`. Bridges were a stopgap from
+  before agent apps could join the bus as sessions, and Telchar headless
+  replaces them (Ray). Of `/pipe`, Ray: "I don't think that feature makes
+  sense anymore."
+- **Cost:**
+  - Per-request run options: model, effort, tools, MCP servers, timeout
+    and working directory. `tailbus call` loses `--model`, `--effort`,
+    `--tools`, `--session`, `--run-timeout`, `--workdir` and `--continue`,
+    and `msg_send` its `options`.
+  - Continuing an earlier run (`continue`).
+  - Per-sender folders and sessions, and fresh sessions per request.
+  - A bridge run's separate `HOME` and `PATH`, and the list of tailbus
+    paths a run kept away from (`TAILBUS_DENY_PATHS`, `{DENY_PATH}`).
+  - Per-run logs and archives, run statuses and exit codes beyond a reply
+    or none, and dollar prices. Sessions still report tokens
+    (`tailbus usage`).
+  - `tailbus bridge kinds|status|log|run|install|uninstall`, and
+    `tailbus service install --now`, which only waited for bridge runs.
+  - Headless Claude Code. Its replacement is Telchar headless, which uses
+    Telchar's own tools and `AGENTS.md`, not Claude Code's tools, plugins,
+    skills, hooks or `CLAUDE.md`, even on its Claude Code route.
+  - Concurrency: a headless agent handles one request at a time, where a
+    bridge could run several at once (`max_concurrent`).
+  - All the `pipe_*` tools (`pipe_send`, `pipe_questions`, `pipe_answers`,
+    `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result`), the
+    `/pipe` command and personal skill, plan estimates, the subagent cap
+    and its hook, and client workers (`TAILBUS_CLIENT`, the worker tag in
+    peer lists).
+  - tailbus 1.0 needs Telchar 1.0 for headless agents, and Telchar 1.0
+    isn't released yet.
+  - A bridge service already installed fails to start until it's removed
+    by hand, and a `~/.claude/skills/pipe` that an earlier `setup claude`
+    wrote stays until deleted.
+
 ## 2026-12-03: Team mode, information requests only
 
 - **Decision:** a third trust tier, built for

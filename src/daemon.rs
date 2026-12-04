@@ -20,12 +20,12 @@ use crate::bus::{Bus, Claim, Draft, Handoff, Waited};
 use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::local::{
-    self, AgentStatus, Awaited, BRIDGE_SESSION, Events, Held, Hello, Item, Messages, Request,
-    Status, Thread, Verdict, Waiting, Waits, Woken,
+    self, AgentStatus, Awaited, Events, Held, Hello, Item, Messages, Request, Status, Thread,
+    Verdict, Waiting, Waits, Woken,
 };
 use crate::net;
 use crate::permission;
-use crate::proto::{MAX_BATCH, PipeStage};
+use crate::proto::MAX_BATCH;
 use crate::store::{Incoming, Store};
 use crate::util::{now_ms, valid_name};
 
@@ -81,19 +81,6 @@ pub fn run(paths: &Paths) -> Result<()> {
         thread::spawn(move || {
             for line in crate::refresh::at_start(&paths) {
                 bus.event(line);
-            }
-        });
-    }
-    {
-        // What bridges leave, which they keep to be looked at,
-        // goes here once it's old, and nowhere else.
-        let (bus, paths) = (bus.clone(), paths.clone());
-        thread::spawn(move || {
-            loop {
-                for line in crate::cleanup::sweep(&paths) {
-                    bus.event(line);
-                }
-                thread::sleep(crate::cleanup::EVERY);
             }
         });
     }
@@ -415,7 +402,6 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             session,
             app,
             client_pid,
-            client,
             billing,
             model,
             team,
@@ -425,7 +411,6 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
                 session: &session,
                 app: app.as_deref(),
                 client_pid,
-                client: client.as_deref(),
                 billing: billing.as_ref(),
                 model: model.as_deref(),
                 team,
@@ -451,19 +436,11 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             body,
             reply_to,
             expects_reply,
-            pipe,
             ext,
         } => {
-            // A pipe task goes only to a live session, found by client name
-            // or address.
-            let to = match &pipe {
-                Some(p) if p.stage == PipeStage::Task => bus.pipe_target(&to)?,
-                _ => to,
-            };
             let draft = Draft {
                 reply_to,
                 expects_reply,
-                pipe,
                 ext,
                 awaited: false,
             };
@@ -482,7 +459,6 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             let draft = Draft {
                 reply_to,
                 expects_reply,
-                pipe: None,
                 ext,
                 awaited: wait_secs.is_some(),
             };
@@ -501,7 +477,6 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             let draft = Draft {
                 reply_to: Some(reply_to),
                 expects_reply: Some(false),
-                pipe: None,
                 ext: Some(Box::new(crate::proto::Extras {
                     progress: true,
                     ..Default::default()
@@ -532,12 +507,9 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             check_name(&agent)?;
             bus.db().agent_live(&agent, None, now_ms())?;
             let max = max.clamp(1, 100);
-            // An agent session's handoffs count toward the limit; the CLI's,
-            // a bridge's and a door's don't.
-            let how = if session == "cli"
-                || session.starts_with(BRIDGE_SESSION)
-                || session.starts_with(crate::door::DOOR_SESSION)
-            {
+            // An agent session's handoffs count toward the limit; the CLI's
+            // and a door's don't.
+            let how = if session == "cli" || session.starts_with(crate::door::DOOR_SESSION) {
                 Handoff::Free
             } else {
                 Handoff::Tool
@@ -690,21 +662,6 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             check_name(&agent)?;
             bus.saw_model(&agent, &session, client_pid, model);
             conn.write(&serde_json::json!({}))?;
-        }
-        Request::Subagent {
-            agent,
-            transcript,
-            tool_use_id,
-        } => {
-            check_name(&agent)?;
-            let refused = if transcript.is_empty() {
-                None
-            } else {
-                bus.subagent_refused(&agent, transcript.as_ref(), &tool_use_id)?
-            };
-            conn.write(&Verdict {
-                output: refused.map(|why| permission::refuse_tool(&why)),
-            })?;
         }
         Request::TeamTool {
             agent,
@@ -1033,10 +990,7 @@ mod tests {
 
         /// A request from `from` to `to`, here.
         fn ask(&self, from: &str, to: &str) -> String {
-            self.bus
-                .send(from, to, "hi".into(), None, None, None)
-                .unwrap()
-                .id
+            self.bus.send(from, to, "hi".into(), None, None).unwrap().id
         }
     }
 
@@ -1065,7 +1019,6 @@ mod tests {
             json!({ "op": "turn", "agent": "api", "session": "s", "client_pid": 1, "typed": true }),
             json!({ "op": "permission", "agent": "api", "session": "s", "tool": "Bash", "input": {} }),
             json!({ "op": "tool_done", "agent": "api", "tool": "Bash", "input": {} }),
-            json!({ "op": "subagent", "agent": "api", "transcript": "" }),
             json!({ "op": "progress", "agent": "api", "reply_to": id, "body": "half" }),
             json!({ "op": "ack", "agent": "api", "id": id }),
             json!({ "op": "inbox", "agent": "api" }),

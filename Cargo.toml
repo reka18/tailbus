@@ -9,11 +9,9 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["ai-agents", "tailscale", "messaging", "mcp", "cli"]
 categories = ["command-line-utilities", "network-programming"]
-# Only what the build needs (the bridge presets in src/ and the skills
-# setup.rs embeds) plus the docs crates.io shows.
+# Only what the build needs (src/ and the skills setup.rs embeds) plus the docs crates.io shows.
 include = [
     "/src/**",
-    "/plugin/commands/pipe.md",
     "/plugin/skills/*/SKILL.md",
     "/README.md",
     "/LICENSE-MIT",

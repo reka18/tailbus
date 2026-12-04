@@ -4,8 +4,10 @@
 
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
+use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,30 +16,25 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 
 use crate::attach::Attachments;
-use crate::bridge::on_stop_signal;
 use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::local::{self, Awaited, Client, Item, Request, Sent};
-use crate::proto::{Extras, MAX_BODY, RunOptions, RunStatus};
+use crate::proto::{Extras, MAX_BODY};
 
-/// The run was `failed`.
-const FAILED: u8 = 1;
-/// The run hit its timeout, as the `timeout` command's own code says.
-const TIMED_OUT: u8 = 124;
-/// This call's own `--timeout` passed first.
+/// This call's `--timeout` passed with no reply.
 const WAIT_TIMED_OUT: u8 = 125;
 /// The agent refused it, or marked it handled without answering.
 const REFUSED: u8 = 77;
-/// The run was cancelled, as a shell reports an interrupt.
+/// The request was cancelled, as a shell reports an interrupt.
 const CANCELLED: u8 = 130;
-/// Interrupted with `--no-cancel`, so the run goes on.
+/// Interrupted with `--no-cancel`, so the request stays open.
 const LEFT_RUNNING: u8 = 131;
 /// It never reached the agent: the bus is down, or it couldn't be delivered.
 const UNDELIVERED: u8 = 69;
 /// A local problem before anything was sent, such as a file too large.
 const LOCAL_PROBLEM: u8 = 66;
 
-/// How long a cancelled run gets to report back before the call gives up.
+/// How long a cancel gets to reach the agent before the call gives up.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 /// With no `--timeout`, a call waits as long as the bus lets it.
 const FOREVER: u64 = 7 * 86_400;
@@ -46,23 +43,11 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(1);
 pub struct Args {
     pub to: String,
     pub body: Option<String>,
-    pub options: RunOptions,
     pub attach: Vec<PathBuf>,
     pub timeout: Option<u64>,
     pub no_cancel: bool,
     pub json: bool,
     pub verbose: bool,
-}
-
-/// The exit code for a run's status.
-pub fn exit_code(status: RunStatus) -> u8 {
-    match status {
-        RunStatus::Ok => 0,
-        RunStatus::Failed => FAILED,
-        RunStatus::Timeout => TIMED_OUT,
-        RunStatus::Refused => REFUSED,
-        RunStatus::Cancelled => CANCELLED,
-    }
 }
 
 fn say(code: u8, why: impl std::fmt::Display) -> ExitCode {
@@ -95,12 +80,7 @@ fn attachments(paths: &Paths) -> Result<Attachments> {
 
 /// What goes beside a call's text. A message too long to send is attached
 /// instead, so nothing's cut.
-fn extras(
-    paths: &Paths,
-    options: RunOptions,
-    files: &[PathBuf],
-    body: &mut String,
-) -> Result<Extras> {
+fn extras(paths: &Paths, files: &[PathBuf], body: &mut String) -> Result<Extras> {
     let store = attachments(paths)?;
     let mut attached = Vec::new();
     for file in files {
@@ -112,7 +92,6 @@ fn extras(
         *body = format!("The full message, {size} bytes, is in the attached file message.txt.");
     }
     Ok(Extras {
-        options: (options != RunOptions::default()).then_some(options),
         attachments: attached,
         ..Extras::default()
     })
@@ -157,73 +136,70 @@ fn wait(
 /// Prints a reply, and returns how the call exits.
 fn show(item: &Item, args: &Args) -> Result<u8> {
     let msg = &item.msg;
-    let result = msg.result();
-    let code = result.map_or(0, |r| exit_code(r.status));
     if args.json {
         let out = json!({
-            "status": result.map_or("ok", |r| r.status.as_str()),
-            "run_id": result.map_or(msg.reply_to.as_deref(), |r| Some(r.run_id.as_str())),
-            "exit_code": result.and_then(|r| r.exit_code),
-            "duration_ms": result.map(|r| r.duration_ms),
-            "stderr_tail": result.and_then(|r| r.stderr_tail.as_deref()),
-            "applied": result.and_then(|r| r.applied.as_ref()),
-            "usage": result.and_then(|r| r.usage.as_ref()),
-            "session_id": result.and_then(|r| r.session_id.as_deref()),
-            "warnings": result.map_or(&[][..], |r| &r.warnings),
+            "status": "ok",
+            "request_id": msg.reply_to,
             "body": msg.body,
             "attachments": msg.attachments(),
         });
         println!("{out}");
-        return Ok(code);
+        return Ok(0);
     }
-    let full = result.and_then(|r| r.full_reply.as_ref());
-    let file = full.and_then(|sha| msg.attachments().iter().find(|a| &a.sha256 == sha));
-    match file.and_then(|a| a.path.as_ref()) {
-        Some(path) => {
-            let mut file = File::open(path).with_context(|| format!("reading {path}"))?;
-            io::copy(&mut file, &mut io::stdout())?;
-        }
-        None => println!("{}", msg.body),
-    }
-    if let Some(tail) = result.and_then(|r| r.stderr_tail.as_ref()) {
-        eprintln!("{tail}");
-    }
-    for warning in result.map_or(&[][..], |r| &r.warnings) {
-        eprintln!("{APP_NAME}: the agent warned: {warning}");
-    }
-    for a in msg.attachments().iter().filter(|a| Some(&a.sha256) != full) {
+    println!("{}", msg.body);
+    for a in msg.attachments() {
         eprintln!(
             "{APP_NAME}: attached {} at {}",
             a.name,
             a.path.as_deref().unwrap_or("nowhere on this machine")
         );
     }
-    if let (true, Some(r)) = (args.verbose, result) {
-        eprintln!(
-            "{APP_NAME}: run {}: {}, {} ms, {}",
-            r.run_id,
-            r.status.as_str(),
-            r.duration_ms,
-            serde_json::to_string(&r.applied)?
+    Ok(0)
+}
+
+/// The write end of the pipe `on_stop_signal` reads.
+static STOP_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn stop_signal(signal: libc::c_int) {
+    // A second one ends the process the usual way.
+    let byte = signal as u8;
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::write(
+            STOP_PIPE.load(Ordering::Relaxed),
+            (&raw const byte).cast(),
+            1,
         );
-        if let Some(id) = &r.session_id {
-            eprintln!("{APP_NAME}: its agent's session is {id}");
-        }
-        if let Some(u) = &r.usage {
-            let usd = u
-                .usd
-                .map_or(String::new(), |usd| format!(", ${usd:.4} by its count"));
-            eprintln!(
-                "{APP_NAME}: used {} model call(s): {} tokens in ({} read from cache, {} written to it), {} out{usd}",
-                u.calls,
-                u.input_tokens + u.cache_read_tokens + u.cache_write_tokens,
-                u.cache_read_tokens,
-                u.cache_write_tokens,
-                u.output_tokens
-            );
-        }
     }
-    Ok(code)
+}
+
+/// Calls `work` on a thread of its own when a signal to stop arrives. It's
+/// a handler and a pipe, not a blocked signal and `sigwait`, for what each
+/// does to the agent: a blocked signal is inherited, so an agent couldn't
+/// be asked to stop, and lifting it in `pre_exec` makes Rust `fork` rather
+/// than `posix_spawn`. On macOS that lets one run hold another's `spawn`
+/// open for as long as it lasts.
+fn on_stop_signal(work: impl FnOnce(i32) + Send + 'static) -> Result<()> {
+    let mut ends = [0; 2];
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("making a pipe");
+    }
+    for end in ends {
+        unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    STOP_PIPE.store(ends[1], Ordering::Relaxed);
+    let handler = stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        unsafe { libc::signal(signal, handler) };
+    }
+    let mut pipe = unsafe { File::from_raw_fd(ends[0]) };
+    thread::spawn(move || {
+        let mut byte = [0];
+        if pipe.read_exact(&mut byte).is_ok() {
+            work(i32::from(byte[0]));
+        }
+    });
+    Ok(())
 }
 
 pub(crate) fn cancel_run(socket: &Path, agent: &str, run: &str) -> Result<Sent> {
@@ -236,8 +212,8 @@ pub(crate) fn cancel_run(socket: &Path, agent: &str, run: &str) -> Result<Sent> 
     )
 }
 
-/// On an interrupt, cancels the run unless told not to, and leaves the call
-/// to report how that went. If it can't, this ends the call.
+/// On an interrupt, cancels the request unless told not to, and ends the
+/// call.
 fn watch_for_interrupt(
     socket: PathBuf,
     agent: String,
@@ -250,19 +226,18 @@ fn watch_for_interrupt(
             process::exit(i32::from(CANCELLED));
         };
         if no_cancel {
-            eprintln!("{APP_NAME}: run {id} is still going");
+            eprintln!("{APP_NAME}: request {id} is still open");
             process::exit(i32::from(LEFT_RUNNING));
         }
         if let Err(e) = cancel_run(&socket, &agent, &id) {
-            eprintln!("{APP_NAME}: couldn't cancel run {id}: {e:#}");
+            eprintln!("{APP_NAME}: couldn't cancel request {id}: {e:#}");
             process::exit(i32::from(UNDELIVERED));
         }
-        thread::sleep(CANCEL_WAIT);
-        eprintln!("{APP_NAME}: run {id} hasn't said it stopped");
+        eprintln!("{APP_NAME}: cancelled request {id}");
         process::exit(i32::from(CANCELLED));
     });
     if let Err(e) = watched {
-        eprintln!("{APP_NAME}: an interrupt won't cancel this run: {e:#}");
+        eprintln!("{APP_NAME}: an interrupt won't cancel this request: {e:#}");
     }
 }
 
@@ -271,12 +246,7 @@ pub fn call(paths: &Paths, agent: String, mut args: Args) -> ExitCode {
         Ok(body) => body,
         Err(e) => return say(LOCAL_PROBLEM, format!("{e:#}")),
     };
-    let ext = match extras(
-        paths,
-        std::mem::take(&mut args.options),
-        &args.attach,
-        &mut body,
-    ) {
+    let ext = match extras(paths, &args.attach, &mut body) {
         Ok(ext) => ext,
         Err(e) => return say(LOCAL_PROBLEM, format!("{e:#}")),
     };
@@ -314,7 +284,7 @@ pub(crate) fn request(
         *run = Some(sent.id.clone());
     }
     if args.verbose {
-        eprintln!("{APP_NAME}: run {}", sent.id);
+        eprintln!("{APP_NAME}: request {}", sent.id);
     }
     match wait(socket, client, agent, &sent.id, until)? {
         Awaited::Reply { item } => show(&item, args),
@@ -324,8 +294,7 @@ pub(crate) fn request(
         }
         Awaited::Unanswered => {
             eprintln!(
-                "{APP_NAME}: {} marked it handled without answering. A bridge does that with \
-                 requests from anyone but its owner.",
+                "{APP_NAME}: {} marked it handled without answering",
                 sent.to
             );
             Ok(REFUSED)
@@ -334,7 +303,9 @@ pub(crate) fn request(
             eprintln!("{APP_NAME}: no reply within {wait_secs} seconds");
             if !args.no_cancel {
                 cancel_run(socket, agent, &sent.id)
-                    .map_err(|e| eprintln!("{APP_NAME}: couldn't cancel run {}: {e:#}", sent.id))
+                    .map_err(|e| {
+                        eprintln!("{APP_NAME}: couldn't cancel request {}: {e:#}", sent.id)
+                    })
                     .ok();
             }
             Ok(WAIT_TIMED_OUT)
@@ -342,8 +313,7 @@ pub(crate) fn request(
     }
 }
 
-/// Cancels one of `agent`'s requests, and says how its bridge or session
-/// took it.
+/// Cancels one of `agent`'s requests, and says how its session took it.
 pub fn cancel(paths: &Paths, agent: String, run: &str) -> ExitCode {
     let socket = paths.socket();
     let asked = cancel_run(&socket, &agent, run).and_then(|sent| {
@@ -357,7 +327,7 @@ pub fn cancel(paths: &Paths, agent: String, run: &str) -> ExitCode {
     match asked {
         Ok(Awaited::Reply { item }) => {
             println!("{}", item.msg.body);
-            ExitCode::from(item.msg.result().map_or(0, |r| exit_code(r.status)))
+            ExitCode::SUCCESS
         }
         Ok(Awaited::Undelivered { why }) => say(UNDELIVERED, why),
         // A session takes a cancel without answering it.
@@ -368,8 +338,8 @@ pub fn cancel(paths: &Paths, agent: String, run: &str) -> ExitCode {
         Ok(Awaited::TimedOut) => say(
             UNDELIVERED,
             anyhow!(
-                "the agent hasn't answered. A bridge answers a cancel; a session is told to \
-                 stop when it next takes messages, and doesn't answer"
+                "the agent hasn't taken it yet: its session is told to stop when it next \
+                 takes messages"
             ),
         ),
         Err(e) if e.is::<local::Refused>() => say(REFUSED, format!("{e:#}")),
@@ -383,22 +353,18 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn every_status_has_its_own_exit_code() {
-        let statuses = [
-            RunStatus::Ok,
-            RunStatus::Failed,
-            RunStatus::Timeout,
-            RunStatus::Refused,
-            RunStatus::Cancelled,
+    fn every_outcome_has_its_own_exit_code() {
+        let codes = [
+            WAIT_TIMED_OUT,
+            REFUSED,
+            CANCELLED,
+            LEFT_RUNNING,
+            UNDELIVERED,
+            LOCAL_PROBLEM,
         ];
-        let mut codes: HashSet<u8> = statuses.into_iter().map(exit_code).collect();
-        assert_eq!(codes.len(), statuses.len());
-        assert_eq!(exit_code(RunStatus::Ok), 0);
-        // Nor do the call's own outcomes pass for one of them.
-        for own in [WAIT_TIMED_OUT, LEFT_RUNNING, UNDELIVERED, LOCAL_PROBLEM] {
-            assert!(codes.insert(own), "{own}");
-        }
-        // Or for a usage error, which is clap's 2.
-        assert!(!codes.contains(&2));
+        let set: HashSet<u8> = codes.into_iter().collect();
+        assert_eq!(set.len(), codes.len());
+        // None passes for a reply's 0, or a usage error, which is clap's 2.
+        assert!(!set.contains(&0) && !set.contains(&2));
     }
 }

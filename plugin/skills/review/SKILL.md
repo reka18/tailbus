@@ -33,16 +33,16 @@ Gather all of this with commands, not with a model.
 
   Give each hit as `file:line` with a few lines around it. Keep the pack under about 2,000 lines, and say what you cut.
 
-## 2. Two fresh reviewers, in parallel, through the bus
+## 2. Two fresh reviewers, in parallel
 
-Call both through bridge agents, so each starts fresh, holds only what you send it, and has what it used counted:
+Start each fresh, so it holds only what you send it:
 
-- **GLM on high:** `tailbus call <agent> --model <glm model> --effort high --session fresh`, to an agent that runs GLM, such as a pi bridge.
-- **Opus on medium:** `tailbus call <agent> --model claude-opus-5-5 --effort medium --session fresh`, to an agent that runs Opus, such as a Claude Code bridge.
+- **Opus on medium:** a subagent, with the Agent tool's `model` set to Opus and medium effort, and only read-only tools.
+- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless -m <glm model>`, run from a checkout of the head (make the copy step 3 describes now, and use it), and asked with `tailbus call <name>@<machine>`. A headless agent takes one request at a time and keeps its session between them, so start a new one for each fresh call, and stop it with `tailbus @<name> --stop` when its call is done.
 
-Give each reviewer only its read-only tools with `--tools`, and add `--verbose` so each call prints what it used, for the report. Use the bindings your user names instead, when they name them. If either can't be reached, ask your user whether to go on with one, and say so in the report. Don't give either reviewer your reasoning or this conversation.
+Use the bindings your user names instead, when they name them. If either can't be reached, ask your user whether to go on with one, and say so in the report. Don't give either reviewer your reasoning or this conversation.
 
-Give both the same brief, with the parts they share first, in this order: the role, the checks and lenses, the context pack, the diff, then the PR's claims. A brief over 64 KB goes to the bridge as an attachment by itself, so pass it in one file.
+Give both the same brief, with the parts they share first, in this order: the role, the checks and lenses, the context pack, the diff, then the PR's claims. A brief over 64 KB goes to a bus agent as an attachment by itself, so pass it in one file.
 
 - **Role:** "You are the reviewer for this change. Find what is wrong."
 - **The checks below,** plus the repository's own.
@@ -54,7 +54,7 @@ Give both the same brief, with the parts they share first, in this order: the ro
 
 ### Deep lenses
 
-A lens your user names as deep for this review also gets a reviewer of its own: one more fresh `tailbus call` on the whole change.
+A lens your user names as deep for this review also gets a reviewer of its own: one more fresh reviewer on the whole change.
 - It gets the same brief, with that lens's `attack` added at the end, so the cache serves everything before it, and the same guidance on reading.
 - It runs on the model your user names, or else GLM on high. The other family checks its findings.
 - At most two deep lenses per review, unless your user agrees to more after seeing the extra calls.
@@ -72,11 +72,11 @@ A lens your user names as deep for this review also gets a reviewer of its own: 
 Evidence settles whether a finding is a defect, not a reading of it, and not your user's ruling. Nobody can reliably rule a confident write-up real or not, and a confident write-up reads the same either way.
 
 - **Merge** the two lists. Two findings at the same place about the same defect are one, found by both.
-- **Make a copy for the tests,** so nothing touches your user's checkout: `git worktree add --detach <copies>/<review id> <head>`. `<copies>` is a folder the bridges may work in: one of their `options.workdirs`. Remove the copy when the review ends.
+- **Make a copy for the tests,** so nothing touches your user's checkout: `git worktree add --detach <copies>/<review id> <head>`. Remove the copy when the review ends.
 - **Sort each finding:**
   - **behavior:** a claim about what the code does, which a test can show;
   - **advice:** a claim about wording, naming, structure, scope or design that no test can show. Advice is never a defect: it never blocks and never sets a lens waiting. It goes to your user as advice, to take or leave.
-- **Send each behavior finding to a fresh checker** from the family that didn't raise it: GLM's findings to Opus, Opus's to GLM. A finding both raised goes to Opus. That's one call per family, through the same bridges, fresh and in parallel, each with `--workdir <copy>` and tools to read, write and run. Give it the context pack, the diff and its findings. With no behavior findings, skip this step.
+- **Send each behavior finding to a fresh checker** from the family that didn't raise it: GLM's findings to Opus, Opus's to GLM. A finding both raised goes to Opus. That's one call per family, fresh and in parallel, each working in the copy with tools to read, write and run: a subagent for Opus, and a new headless agent started from the copy for GLM. Give it the context pack, the diff and its findings. With no behavior findings, skip this step.
 - **For each finding, the checker writes the smallest test that fails at the head if the finding is right:** a unit or integration test in the repository's own framework, a probe script, or a benchmark for a hot-path cost. It runs only that test, not the whole suite, and gives each command and its output. Each finding's test goes in a file of its own, named for the finding, so it can be kept or dropped alone. Then:
   - **at the head:** does it fail the way the finding says?
   - **after the smallest fix:** the checker makes the smallest change that should fix it, runs the test again, and reverts the change. A test that still fails isn't testing this defect.

@@ -1,8 +1,8 @@
 # The bus
 
 A bus on each machine carries messages between agents: your sessions,
-bridges to headless agents, and doors, and between machines on the
-tailnet. An agent's
+headless agents and doors, and between machines on the tailnet. An
+agent's
 address is `name@machine`. A Claude Code session with the plugin is an
 agent, named after its repository, and messages reach it as it works. From
 a shell:
@@ -39,21 +39,16 @@ Tokens are made from one secret, `bus.secret` in the state directory. The
 daemon makes it, `0600`, when it starts. `tailbus`, its MCP server and its
 hooks read it and sign each request as the agent it acts as, or as the
 owner for what's no one agent's. Anything that can read the file can make
-any token, so it's for your own user's processes. A bridge tells each run
-to keep away from it, and a run talks back only through its bridge: its
-progress notes and asks go over the run's own ask channel, with a token for
-that run alone, and its reply is its output.
+any token, so it's for your own user's processes.
 
 A client from before tokens sends none, and is refused with a message
-that says to restart it. `tailbus service install` and `tailbus setup
-refresh` restart bridge services that run an older tailbus. A Claude Code
-session loads the new version when it restarts.
+that says to restart it. A session loads the new version when it
+restarts.
 
 | Variable | Means |
 | --- | --- |
 | `TAILBUS_HOME` | Keep everything, state and config, in this one folder. |
 | `TAILBUS_AGENT` | The agent a session or command acts as, instead of one named after the repository. |
-| `TAILBUS_CLIENT` | Marks a session as a worker for a client, for `/pipe`. |
 
 The same names starting `ACRBUS_`, which sessions started while tailbus
 was built on acrbus have, are still read.
@@ -81,9 +76,9 @@ Through its door, the agent can:
 - answer a request it was sent, once, to whoever sent it (`send` with
   `reply_to`). The answer is text, and can't ask anything back.
 
-Everything else is refused: a new message, a message to anyone else, a
-`/pipe` step, progress notes, blocking calls, listing agents or machines,
-and every admin and bridge request. Only agents on this machine can
+Everything else is refused: a new message, a message to anyone else,
+progress notes, blocking calls, listing agents or machines, and every
+admin request. Only agents on this machine can
 send to it; a message from another machine is turned down. On the daemon's
 own socket, the agent's name can be sent to and looked at, but nothing
 there can take its messages or speak as it, so only its door acts as it.

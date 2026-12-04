@@ -1,7 +1,7 @@
 //! `tailbus setup` and `tailbus service`: wiring tailbus into Claude Code,
 //! checking the other agent apps,
-//! and running the daemon and bridges as services: launchd agents on
-//! macOS, systemd user units on Linux.
+//! and running the daemon as a service: a launchd agent on macOS, a
+//! systemd user unit on Linux.
 
 use std::env;
 use std::fs;
@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use crate::bridge;
 use crate::config::{APP_NAME, Paths, app, env_var};
 use crate::local::{self, Hello, Request};
 
@@ -168,7 +167,6 @@ pub fn claude(paths: &Paths, install: bool) -> Result<()> {
     let exe = installed_exe(paths)?;
     let plugin = write_plugin(&exe)?;
     println!("Wrote the Claude Code plugin to {}", plugin.display());
-    install_pipe_skill()?;
     let (root, name) = (plugin_root()?, app().name);
 
     if !install {
@@ -227,8 +225,7 @@ pub(crate) fn plugin_dir() -> Result<PathBuf> {
 }
 
 /// Writes every file of the plugin, running `exe`: its marketplace entry,
-/// manifest, MCP server, hooks, the /pipe command and the skills. Returns
-/// its folder.
+/// manifest, MCP server, hooks and the skills. Returns its folder.
 pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
     let exe = exe.to_string_lossy();
     let name = app().name;
@@ -281,17 +278,11 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
                     {"type": "command", "command": exe, "args": ["hook", "permission"],
                      "timeout": PERMISSION_HOOK_TIMEOUT_SECS}
                 ]}],
-                // Holds a /pipe task to its cap on subagents running at once.
-                "PreToolUse": [
-                    {"matcher": "Agent|Task", "hooks": [
-                        {"type": "command", "command": exe, "args": ["hook", "subagent"], "timeout": 10}
-                    ]},
-                    // Holds a --team session to reading while it serves a
-                    // teammate. Any other session returns at once.
-                    {"hooks": [
-                        {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
-                    ]}
-                ],
+                // Holds a --team session to reading while it serves a
+                // teammate. Any other session returns at once.
+                "PreToolUse": [{"hooks": [
+                    {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
+                ]}],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],
                 // Keeps the model peers see current (Claude Code 2.1.251+).
@@ -303,8 +294,15 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
             }
         })),
     )?;
-    // The /pipe command, and the ACR method its workers follow.
-    write(&plugin.join("commands/pipe.md"), &pipe_text())?;
+    // The plugin's folder is all this binary's: a command an earlier
+    // version wrote, such as /pipe, goes.
+    match fs::remove_dir_all(plugin.join("commands")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("removing the plugin's old commands");
+        }
+        _ => {}
+    }
+    // The ACR method.
     write(
         &plugin.join("skills/acr/SKILL.md"),
         include_str!("../plugin/skills/acr/SKILL.md"),
@@ -322,88 +320,10 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
     Ok(plugin)
 }
 
-const PIPE: &str = include_str!("../plugin/commands/pipe.md");
-
 /// The home variable a service is given: under the program's first
 /// environment prefix, which is the one it writes.
 pub(crate) fn home_var() -> String {
     format!("{}_HOME", app().env.first().copied().unwrap_or("TAILBUS"))
-}
-
-/// The `/pipe` command.
-fn pipe_text() -> String {
-    PIPE.to_string()
-}
-
-/// The end of the mark on the personal `/pipe` skill that says setup wrote
-/// it, so setup replaces only its own: the same whichever program wrote it.
-const PIPE_MARK_END: &str = "setup claude`, which rewrites this file. -->";
-
-fn pipe_mark() -> String {
-    format!("<!-- Installed by `{APP_NAME} {PIPE_MARK_END}")
-}
-
-/// The `/pipe` command as a personal skill. A plugin's commands always
-/// carry the plugin's name, as `/tailbus:pipe`, and a personal skill is the
-/// way to have a plain `/pipe`. Only your user starts it.
-fn pipe_skill() -> String {
-    let pipe = pipe_text();
-    let rest = pipe.strip_prefix("---\n").unwrap_or(&pipe);
-    let (front, body) = rest.split_once("\n---\n").unwrap_or(("", rest));
-    let mark = pipe_mark();
-    format!("---\nname: pipe\ndisable-model-invocation: true\n{front}\n---\n{mark}\n{body}")
-}
-
-/// Where the personal `/pipe` skill goes.
-pub(crate) fn pipe_skill_path() -> Result<PathBuf> {
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|d| !d.is_empty())
-        .map_or_else(
-            || home().map(|h| h.join(".claude")),
-            |d| Ok(PathBuf::from(d)),
-        )?;
-    Ok(config.join("skills/pipe/SKILL.md"))
-}
-
-/// What's at the personal `/pipe` skill's place.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PipeSkill {
-    Absent,
-    /// Written by setup: current, or from another version.
-    Ours {
-        current: bool,
-    },
-    /// Someone else's, which setup leaves alone.
-    Theirs,
-}
-
-pub(crate) fn pipe_skill_state(path: &Path) -> PipeSkill {
-    match fs::read_to_string(path) {
-        Err(_) => PipeSkill::Absent,
-        Ok(text) if !text.contains(PIPE_MARK_END) => PipeSkill::Theirs,
-        Ok(text) => PipeSkill::Ours {
-            current: text == pipe_skill(),
-        },
-    }
-}
-
-/// Writes the personal `/pipe` skill, the version this binary has.
-pub(crate) fn write_pipe_skill(path: &Path) -> Result<()> {
-    write(path, &pipe_skill())
-}
-
-fn install_pipe_skill() -> Result<()> {
-    let path = pipe_skill_path()?;
-    if pipe_skill_state(&path) == PipeSkill::Theirs {
-        println!(
-            "Left {} alone, since {APP_NAME} didn't write it. /{APP_NAME}:pipe works either way.",
-            path.display()
-        );
-        return Ok(());
-    }
-    write_pipe_skill(&path)?;
-    println!("Wrote {}, so /pipe works in every session.", path.display());
-    Ok(())
 }
 
 /// The agent apps `tailbus @NAME <app>` starts, in the order `setup all`
@@ -481,7 +401,7 @@ fn app_version(program: &Path) -> Option<String> {
 /// fails if no app is installed, or if any app's setup failed, after
 /// trying the rest.
 pub fn all(paths: &Paths) -> Result<()> {
-    service_install(paths, false)?;
+    service_install(paths)?;
     let (mut found, mut missing, mut skipped, mut failed) = (0, Vec::new(), Vec::new(), Vec::new());
     for name in APPS {
         if find_program(name).is_none() {
@@ -715,7 +635,7 @@ pub(crate) fn linger_hint() {
 /// What tells this home's services from the default home's: nothing for
 /// the default, or a short hash of this home's folder, so a second home on
 /// the same machine, such as a test's, never replaces the first one's
-/// daemon or bridges.
+/// daemon.
 fn instance(paths: &Paths) -> Option<String> {
     if Paths::default_state().ok().as_deref() == Some(paths.state.as_path()) {
         return None;
@@ -732,19 +652,11 @@ pub(crate) fn daemon_label(paths: &Paths) -> String {
     }
 }
 
-fn bridge_label(paths: &Paths, agent: &str) -> String {
-    format!("{}.bridge.{agent}", daemon_label(paths))
-}
-
 pub(crate) fn daemon_unit(paths: &Paths) -> String {
     match instance(paths) {
         Some(i) => format!("{}-{i}", app().name),
         None => app().name.to_string(),
     }
-}
-
-fn bridge_unit(paths: &Paths, agent: &str) -> String {
-    format!("{}-bridge-{agent}", daemon_unit(paths))
 }
 
 /// A launchd agent that runs this binary at login and restarts it if it
@@ -865,59 +777,15 @@ pub(crate) fn stop_launch_agent(label: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The longest an update waits for what's under way to finish.
-const QUIET_WAIT: Duration = Duration::from_secs(30 * 60);
-
-/// What a restart would cut short now: runs on these bridges.
-fn under_way(paths: &Paths, bridges: &[String]) -> usize {
-    bridges.iter().map(|b| bridge::busy(paths, b)).sum()
-}
-
-/// Waits until no run on these bridges, which a restart would cut short,
-/// is under way. `now` doesn't wait.
-fn wait_for_quiet(paths: &Paths, bridges: &[String], now: bool) -> Result<()> {
-    if now {
-        return Ok(());
-    }
-    let until = Instant::now() + QUIET_WAIT;
-    let mut told = false;
-    loop {
-        let runs = under_way(paths, bridges);
-        if runs == 0 {
-            return Ok(());
-        }
-        if !told {
-            println!(
-                "Waiting for {runs} bridge run(s) under way to finish before restarting. \
-                 --now restarts at once."
-            );
-            told = true;
-        }
-        if Instant::now() >= until {
-            bail!(
-                "still busy after {} minutes: try again later, or pass --now",
-                QUIET_WAIT.as_secs() / 60
-            );
-        }
-        thread::sleep(Duration::from_secs(2));
-    }
-}
-
 /// Runs the daemon as a service that starts at login and restarts if it
 /// stops. Running it again replaces the running daemon, for upgrades.
-pub fn service_install(paths: &Paths, now: bool) -> Result<()> {
+pub fn service_install(paths: &Paths) -> Result<()> {
     let manager = manager(
         &format!("{APP_NAME} service"),
         &format!("{APP_NAME} daemon"),
     )?;
     paths.make_state_dir()?;
-    // A restart drops every connection to the daemon: bridges reconnect, but
-    // a run's reply can be cut short.
-    let bridges: Vec<String> = crate::config::Config::load(&paths.config)
-        .map(|c| c.bridges.keys().cloned().collect())
-        .unwrap_or_default();
     let exe = installed_exe(paths)?;
-    wait_for_quiet(paths, &bridges, now)?;
     let (label, unit) = (daemon_label(paths), daemon_unit(paths));
     let job = match manager {
         Manager::Launchd => {
@@ -958,7 +826,6 @@ pub fn service_install(paths: &Paths, now: bool) -> Result<()> {
                 if manager == Manager::Systemd {
                     linger_hint();
                 }
-                restart_older_bridges(paths, &[]);
                 return Ok(());
             }
             Err(e) if Instant::now() >= until => {
@@ -984,125 +851,6 @@ pub fn service_uninstall(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// Runs a bridge as a service, the way `service_install` runs the daemon.
-/// Running it again replaces the running bridge.
-pub fn bridge_install(paths: &Paths, agent: &str, now: bool) -> Result<()> {
-    let manager = manager(
-        &format!("{APP_NAME} bridge install"),
-        &format!("{APP_NAME} bridge run"),
-    )?;
-    paths.make_state_dir()?;
-    let settings = bridge::load(paths, agent)?;
-    let exe = installed_exe(paths)?;
-    wait_for_quiet(paths, &[agent.to_string()], now)?;
-    let dir = bridge::state_dir(paths, agent);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let log = dir.join("bridge.log");
-    let since = crate::util::now_ms();
-    let (job, shown) = match manager {
-        Manager::Launchd => {
-            let label = bridge_label(paths, agent);
-            let domain = LaunchAgent {
-                label: &label,
-                args: &["bridge", "run", agent],
-                log: &log,
-                throttle: 30,
-                // Long enough for its runs' grace period and to stop what's left.
-                exit_timeout: Some(settings.shutdown_grace_secs + 10),
-            }
-            .start(&exe)?;
-            (
-                format!("launchd {domain}/{label}"),
-                log.display().to_string(),
-            )
-        }
-        Manager::Systemd => {
-            let name = bridge_unit(paths, agent);
-            let daemon = daemon_unit(paths);
-            let description = format!("{APP_NAME} bridge: {agent}");
-            let job = UserUnit {
-                name: &name,
-                description: &description,
-                args: &["bridge", "run", agent],
-                after: Some(&daemon),
-            }
-            .start(&exe)?;
-            (job, format!("journalctl --user -u {name}"))
-        }
-    };
-    let until = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < until {
-        if bridge::started_since(paths, agent, since) {
-            println!("The {agent} bridge is running ({job}).");
-            println!("Log: {shown}");
-            if manager == Manager::Systemd {
-                linger_hint();
-            }
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    bail!(
-        "{job} started the {agent} bridge, but it isn't up. Is the {APP_NAME} daemon running? See {shown}"
-    )
-}
-
-/// Restarts each running bridge that's an older tailbus than this one,
-/// but those in `done`, so it runs this binary: the daemon refuses an
-/// older bridge, which can't say which agent it is. Says what it did, and
-/// returns whether there was any.
-pub fn restart_older_bridges(paths: &Paths, done: &[String]) -> bool {
-    let agents: Vec<String> = crate::config::Config::load(&paths.config)
-        .map(|c| c.bridges.keys().cloned().collect())
-        .unwrap_or_default();
-    let mut any = false;
-    for agent in agents {
-        if done.contains(&agent) || !bridge::runs_older(paths, &agent) {
-            continue;
-        }
-        any = true;
-        if bridge_job(paths, &agent).is_none() {
-            println!(
-                "The {agent} bridge runs an older {APP_NAME} and isn't a service here: restart it."
-            );
-            continue;
-        }
-        println!("The {agent} bridge runs an older {APP_NAME}: restarting it.");
-        if let Err(e) = bridge_install(paths, &agent, false) {
-            println!("Couldn't restart the {agent} bridge: {e:#}");
-        }
-    }
-    any
-}
-
-pub fn bridge_uninstall(paths: &Paths, agent: &str) -> Result<()> {
-    let path = match manager(
-        &format!("{APP_NAME} bridge uninstall"),
-        &format!("{APP_NAME} bridge run"),
-    )? {
-        Manager::Launchd => stop_launch_agent(&bridge_label(paths, agent))?,
-        Manager::Systemd => stop_unit(&bridge_unit(paths, agent))?,
-    };
-    println!("Stopped the {agent} bridge and removed {}.", path.display());
-    Ok(())
-}
-
-/// Where a bridge's service is running, if it is.
-pub fn bridge_job(paths: &Paths, agent: &str) -> Option<String> {
-    if cfg!(target_os = "macos") {
-        let label = bridge_label(paths, agent);
-        return domains().into_iter().find_map(|domain| {
-            let job = format!("{domain}/{label}");
-            let out = launchctl(&["print", &job]).ok()?;
-            out.status.success().then_some(job)
-        });
-    }
-    let unit = format!("{}.service", bridge_unit(paths, agent));
-    systemctl(&["is-active", "--quiet", &unit])
-        .ok()
-        .map(|()| format!("systemd --user {unit}"))
-}
-
 pub(crate) fn read_config(paths: &Paths) -> Result<toml_edit::DocumentMut> {
     let text = match fs::read_to_string(&paths.config) {
         Ok(text) => text,
@@ -1111,13 +859,6 @@ pub(crate) fn read_config(paths: &Paths) -> Result<toml_edit::DocumentMut> {
     };
     text.parse()
         .with_context(|| format!("in {}", paths.config.display()))
-}
-
-pub(crate) fn write_config(paths: &Paths, doc: &toml_edit::DocumentMut) -> Result<()> {
-    // Checked before it's written, so a mistake never lands.
-    let text = doc.to_string();
-    toml::from_str::<crate::config::Config>(&text).context("the config it would write")?;
-    write(&paths.config, &text)
 }
 
 #[cfg(test)]
@@ -1229,84 +970,19 @@ mod tests {
         // Named after the program: tailbus here, tailbus in tailbus.
         let (label, name) = (app().label, app().name);
         assert_eq!(daemon_label(&default), label);
-        assert_eq!(
-            bridge_label(&default, "claude-acr"),
-            format!("{label}.bridge.claude-acr")
-        );
         assert_eq!(daemon_unit(&default), name);
-        assert_eq!(
-            bridge_unit(&default, "coder"),
-            format!("{name}-bridge-coder")
-        );
 
         let other = Paths {
             state: PathBuf::from("/tmp/a-test-home"),
             config: PathBuf::from("/tmp/a-test-home/config.toml"),
         };
-        let label = bridge_label(&other, "claude-acr");
+        let label = daemon_label(&other);
         assert!(label.starts_with(&format!("{}.", app().label)), "{label}");
-        assert!(label.ends_with(".bridge.claude-acr"), "{label}");
-        assert_ne!(label, bridge_label(&default, "claude-acr"));
-        assert_ne!(daemon_label(&other), daemon_label(&default));
-        assert!(bridge_unit(&other, "coder").starts_with(&format!("{name}-")));
-        assert_ne!(bridge_unit(&other, "coder"), bridge_unit(&default, "coder"));
+        assert_ne!(label, daemon_label(&default));
+        assert!(daemon_unit(&other).starts_with(&format!("{name}-")));
+        assert_ne!(daemon_unit(&other), daemon_unit(&default));
         // The same home always gets the same names.
-        assert_eq!(label, bridge_label(&other, "claude-acr"));
-    }
-
-    /// A bridge setup writes, as the bridge reads it: over its kind's
-    /// defaults.
-    fn temp(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("tb-setup-{name}-{}", &crate::util::new_id()[14..]));
-        fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
-    }
-
-    #[test]
-    fn an_update_waits_for_runs_under_way() {
-        let dir = temp("quiet");
-        let paths = Paths {
-            config: dir.join("config.toml"),
-            state: dir.join("state"),
-        };
-        let bridges = ["busy".to_string(), "idle".to_string()];
-        assert_eq!(under_way(&paths, &bridges), 0);
-        let me = std::process::id();
-        let status = |agent: &str, running: &str| {
-            let d = paths.state.join("bridge").join(agent);
-            fs::create_dir_all(&d).unwrap();
-            fs::write(
-                d.join("status.json"),
-                format!(
-                    r#"{{"pid": {me}, "started_at": 0, "stopped_at": null, "running": {{{running}}},
-                    "answered": 0, "failed": 0, "ignored": 0, "last_failure": null}}"#
-                ),
-            )
-            .unwrap();
-        };
-        status(
-            "busy",
-            r#""r1": {"sender": "a@here", "since": 0, "attempt": 1}"#,
-        );
-        status("idle", "");
-        assert_eq!(under_way(&paths, &bridges), 1);
-        // A bridge's own restart only waits for its own runs.
-        assert_eq!(under_way(&paths, &["idle".to_string()]), 0);
-        assert!(
-            wait_for_quiet(&paths, &bridges, true).is_ok(),
-            "--now doesn't wait"
-        );
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_pipe_skill_is_the_command_under_its_own_name() {
-        let skill = pipe_skill();
-        assert!(skill.starts_with("---\nname: pipe\ndisable-model-invocation: true\ndescription:"));
-        assert!(skill.contains("argument-hint:"));
-        assert!(skill.contains(&format!("---\n{}\n", pipe_mark())));
-        assert!(skill.contains("Arguments: $ARGUMENTS"));
-        assert_eq!(skill.matches("\n---\n").count(), 1);
+        assert_eq!(label, daemon_label(&other));
     }
 }
 

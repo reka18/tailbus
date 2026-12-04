@@ -70,13 +70,13 @@ pub struct Local {
 
 impl Local {
     /// `machine` defaults to the hostname. `owner` has no default: it's who
-    /// every message here comes from, which each bridge's `owner` must match.
+    /// every message here comes from.
     pub fn new(machine: Option<&str>, owner: Option<&str>) -> Result<Local> {
         let owner = owner.map(str::trim).unwrap_or_default();
         if owner.is_empty() {
             bail!(
                 "a local bus needs `owner` in config.toml: who its messages come from, \
-                 such as your email address. Each bridge's `owner` must match it."
+                 such as your email address."
             );
         }
         let machine = match machine {

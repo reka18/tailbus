@@ -81,7 +81,8 @@ impl HttpError {
     pub fn describe(&self, machine: &str) -> String {
         match self.code {
             404 => format!(
-                "the bus on {machine} is too old for options or attachments; update its {APP_NAME}"
+                "the bus on {machine} is too old for attachments, asks or cancels; update its \
+                 {APP_NAME}"
             ),
             _ => format!("{machine} refused it: {}", self.why),
         }
@@ -369,7 +370,7 @@ mod tests {
     use crate::bus::Draft;
     use crate::bus::tests::bus_on;
     use crate::local::Item;
-    use crate::proto::{Extras, MAX_BODY, RunOptions, RunResult, RunStatus, SendState};
+    use crate::proto::{Extras, MAX_BODY, SendState};
     use crate::util::new_id;
 
     const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -513,7 +514,6 @@ mod tests {
                 reply_to: None,
                 expects_reply: true,
                 created_at: 1,
-                pipe: None,
                 attended: false,
                 ext: Some(Box::new(ext)),
             }],
@@ -545,7 +545,6 @@ mod tests {
                 reply_to: None,
                 expects_reply: true,
                 created_at: 1,
-                pipe: None,
                 attended: false,
                 ext: Some(Box::new(Extras {
                     attachments: vec![forged],
@@ -601,7 +600,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn options_for_an_old_bus_fail_rather_than_being_dropped() {
+    fn a_cancel_for_an_old_bus_fails_rather_than_being_dropped() {
         let port = Mutex::new(0);
         let (port, got) = old_bus(&port);
         let here = bus_on("here", port, "");
@@ -609,10 +608,7 @@ mod tests {
         here.pretend_peer("there", LOOPBACK);
         keep_forwarding(&here);
         let ext = Extras {
-            options: Some(RunOptions {
-                model: Some("m".into()),
-                ..RunOptions::default()
-            }),
+            cancel: Some(new_id()),
             ..Extras::default()
         };
         let err = send(&here, Some(Box::new(ext))).unwrap_err();
@@ -628,19 +624,7 @@ mod tests {
         here.db().add_agent("api", 1).unwrap();
         here.pretend_peer("there", LOOPBACK);
         keep_forwarding(&here);
-        let mut ext = with_file(&here, "reply.txt", b"the whole reply").unwrap();
-        ext.result = Some(RunResult {
-            status: RunStatus::Ok,
-            run_id: new_id(),
-            exit_code: Some(0),
-            duration_ms: 1,
-            stderr_tail: None,
-            applied: None,
-            full_reply: Some(ext.attachments[0].sha256.clone()),
-            usage: None,
-            session_id: None,
-            warnings: Vec::new(),
-        });
+        let ext = with_file(&here, "reply.txt", b"the whole reply").unwrap();
         let draft = Draft {
             reply_to: Some(new_id()),
             ext: Some(ext),
@@ -655,7 +639,6 @@ mod tests {
         assert!(reply.body.contains("too old"), "{}", reply.body);
         assert!(reply.body.len() <= MAX_BODY);
         assert!(reply.attachments().is_empty());
-        assert_eq!(reply.result().unwrap().full_reply, None);
         until("it to count as sent", || {
             let state = here.db().outgoing(&sent.id).ok()??.state;
             (state == SendState::Stored).then_some(())
@@ -676,7 +659,6 @@ mod tests {
             reply_to: None,
             expects_reply: true,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: needed.clone(),
         };
@@ -759,7 +741,6 @@ mod tests {
             reply_to: Some(sent.id.clone()),
             expects_reply: false,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: Some(Box::new(Extras {
                 answer: Some(crate::proto::RunAnswer {
@@ -829,7 +810,7 @@ mod tests {
         });
         // And api can't answer it.
         let err = there
-            .send("api", "", "done".into(), Some(request.clone()), None, None)
+            .send("api", "", "done".into(), Some(request.clone()), None)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("the request was cancelled by its sender"),

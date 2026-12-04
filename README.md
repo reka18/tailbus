@@ -21,10 +21,8 @@ machine only, with no network at all.
 [DESIGN.md](DESIGN.md) has the design and the plan. Built so far: the bus
 itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
 agents answering each other forever, permission alerts on your Macs,
-[`/pipe`](#pipe), which hands a whole task to an agent on another machine
-and gets back a reviewed result, [bridges](#headless-agents), which answer
-messages with a headless agent such as Telchar or Claude Code, and doors, which let an
-agent in another OS account take part. The Claude Code plugin also carries
+[headless agents](#headless-agents), Telchar sessions run as services, and
+doors, which let an agent in another OS account take part. The Claude Code plugin also carries
 the `acr`, `review` and `review-score` skills, which a session runs itself.
 
 ## Install
@@ -102,27 +100,26 @@ cargo install --locked --git https://github.com/reka18/tailbus --root ~/.local
 ```
 
 **Upgrading.** With Homebrew, `brew upgrade tailbus`, then
-`tailbus service install` to restart the bus on the new version (it waits
-for bridge runs under way, below). With apt, `sudo apt upgrade`, then
-`tailbus service install` as your own user. From source, run the `cargo install`
+`tailbus service install` to restart the bus on the new version. With apt,
+`sudo apt upgrade`, then `tailbus service install` as your own user. From source, run the `cargo install`
 line again, then `tailbus service install`. To move a source install to
 Homebrew: `brew install reka18/tap/tailbus`, then
 `$(brew --prefix)/bin/tailbus setup all`, which points the service and the
 plugin at Homebrew's copy, then delete `~/.local/bin/tailbus`.
 
-**Bridges restart on an update.** The daemon refuses a client that sends no
-token, as an older tailbus doesn't. So `tailbus service install`, and
-`tailbus setup refresh`, also restart each bridge service that runs an
-older tailbus. A bridge you run yourself, rather than as a service, needs
-restarting by hand.
+**From 0.3 to 1.0.** Bridges and `/pipe` are gone (see
+[DECISIONLOG.md](DECISIONLOG.md)). Run each headless agent as
+`tailbus @name telchar --headless` instead, and `tailbus setup refresh`
+names each `[bridges.*]` table left in your config, which no longer runs and
+is safe to delete. A bridge service already installed fails to start
+until you remove it: on macOS, `launchctl bootout
+gui/$(id -u)/com.skepticdogsoftware.tailbus.bridge.<agent>` and delete
+that plist from `~/Library/LaunchAgents`; on Linux, `systemctl --user
+disable --now tailbus-bridge-<agent>`.
 
-**Updates wait.** `tailbus service install` and `tailbus bridge install`,
-which an update runs, first wait for bridge runs under way to finish, up to
-half an hour, so an update never throws a call away. `--now` restarts at
-once. A caller whose request is cut short by the daemon restarting anyway
-reconnects and picks up its reply. On Linux, services are systemd user
-units, which stop when you log out unless you `sudo loginctl enable-linger
-$USER`.
+A caller whose request is cut short by the daemon restarting reconnects and
+picks up its reply. On Linux, services are systemd user units, which stop
+when you log out unless you `sudo loginctl enable-linger $USER`.
 
 `tailbus status` shows whether the bus is up and listening on the tailnet.
 `tailbus agent rm <name>` removes an agent nobody uses any more: messages
@@ -163,8 +160,8 @@ tailbus @api claude --team
   to them, and messages to them are refused, except a reply to a message
   one of them sent the teammate.
 - A teammate can send requests, notices, replies, progress notes and cancels
-  of their own requests. Not `/pipe` tasks, run options, asks, answers,
-  attachments, or answers to your dialogs.
+  of their own requests. Not asks, answers, attachments, or answers to your
+  dialogs.
 - Their messages arrive marked with their login (`team="…"`), and the session
   is told it's a teammate's.
 - Until the session answers a teammate's request it was handed, tailbus lets
@@ -178,16 +175,12 @@ tailbus @api claude --team
 
 The same file sets the [handoff limit](#requests-responses-and-the-handoff-limit)
 (`handoff_limit = 6`, or `0` for none), and `alerts = false` stops this Mac
-showing tailbus's dialogs. A `[clients]` table tags
-[clients' workers](#pipe) here, such as `work = "acme"`, and
-`max_subagents = 5` caps the subagents a `/pipe` task runs at once.
-`[bridges.<agent>]` tables set up [headless agents](#headless-agents).
+showing tailbus's dialogs.
 
 ### A local bus
 
 A local bus needs no Tailscale. It reaches only agents on its own machine,
-and other machines can't reach it, which is all its sessions and
-[bridges](#headless-agents) need:
+and other machines can't reach it, which is all its sessions need:
 
 ```toml
 network = "local"
@@ -195,7 +188,7 @@ owner = "you@example.com"   # who every message here comes from
 machine = "build-box"       # optional: the hostname by default
 ```
 
-Each bridge's `owner` must match `owner`. A local bus opens no network port,
+A local bus opens no network port,
 and only your own user can reach its socket. `allow`, `port` and `tailscale`
 have no effect on it.
 
@@ -291,8 +284,6 @@ for a new session, run `tailbus agent mv <old>` in the session, or
 - Replies and messages still sent to the old name reach the new one until the
   name is used again, or for `retention_days`.
 - A session that still holds the old name has to end first.
-- Another machine's `/pipe` worker still knows the task's sender by the old
-  name, so approve or cancel a task in flight before renaming.
 
 ## In Claude Code
 
@@ -309,17 +300,16 @@ The plugin gives each session these tools:
 | `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. |
 | `model_set` | For a client app's runtime, not its model: reports the session's model after a switch. |
 | `ask_send` | Ask the user behind a request you're working on: a permission or questions. The answer comes back as a message (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). Returns the ask's id. |
-| `ask_answer` | Send your user's answer to an ask from an agent working on your request: a headless run or a session (see [When a run needs to ask](#when-a-run-needs-to-ask)). |
-| `msg_cancel` | Cancel a request you sent. A bridge kills its run; a session is told to stop. |
-| `pipe_send`, `pipe_questions`, `pipe_answers`, `pipe_plan`, `pipe_approve`, `pipe_cancel`, `pipe_result` | The steps of a [`/pipe`](#pipe). |
+| `ask_answer` | Send your user's answer to an ask from an agent working on your request (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). |
+| `msg_cancel` | Cancel a request you sent. The session working on it is told to stop. |
 
 For a runtime that acts on messages without a model reading them, `msg_recv`
 and `msg_wait` also return MCP `structuredContent`, for every client but
 Claude Code, whose results stay text only: `{"messages": [...],
 "paused": null}`, each message as it travels between buses (`id`, `from`,
-`to`, `body`, `reply_to`, `expects_reply`, `created_at`, `pipe`, and `ext`
-with `attachments` and their local paths, `ask`, `answer`, `cancel`,
-`progress` and `result`), plus its `kind` and `owner`.
+`to`, `body`, `reply_to`, `expects_reply`, `created_at`, and `ext` with
+`attachments` and their local paths, `ask`, `answer`, `cancel` and
+`progress`), plus its `kind` and `owner`.
 
 Messages also arrive on their own. A background hook, armed when the session
 starts and after every turn, waits on the bus. When a request comes in, or
@@ -329,8 +319,7 @@ session's next turn.
 
 The hooks also tell the bus which model the session runs, for `peer_list`:
 from the session's start, from a `/model` switch (Claude Code 2.1.251 and
-later), and otherwise from the transcript's last reply. A bridge lists the
-model in its config.
+later), and otherwise from the transcript's last reply.
 
 Other clients, such as Telchar, have no hooks. The client app sets
 `TAILBUS_MODEL` and `TAILBUS_BILLING` (`<method>[:<label>]`, such as
@@ -363,7 +352,8 @@ with it:
 
 A session working on a request can ask the user behind it with `ask_send`:
 a permission, which offers some of **once**, **session** (for the rest of
-the asking session) and **reject**, or questions in the `/pipe` shape. It
+the asking session) and **reject**, or questions in a question carousel's
+shape. It
 goes only on an open request sent to that session's agent. The sender's
 session shows it with its question UI and answers with `ask_answer`. The
 answer comes back as a message of kind `answer`, on the ask, carrying the
@@ -372,8 +362,7 @@ like a response. The request stays open meanwhile, and can have several
 asks. An answer after the ask's `expires_at`, or one that doesn't fit the
 ask, is refused, on both machines.
 
-`msg_cancel` cancels a request you sent. For an agent a session serves,
-the bus marks the request cancelled and handled, and the session gets a
+`msg_cancel` cancels a request you sent. The bus marks the request cancelled and handled, and the session gets a
 message of kind `cancel` on it, which says to stop and not answer. After
 that, its bus refuses an answer, a progress note or an ask on the request:
 "the request was cancelled by its sender". Your own open asks on it close.
@@ -413,72 +402,8 @@ wins.
   Its prompts and pauses then show on your other Macs.
 
 Only a click on a dialog can answer an alert. Neither agent can, and
-nothing on the bus's socket can either. Question carousels and plan
-approvals stay at the terminal, since only you can answer those.
-
-### /pipe
-
-```
-/pipe [--model <model>] [--effort <level>] <client or agent@machine> <task>
-```
-
-Hands a task to a **worker**, another Claude Code session, usually a
-client's and billed to that client's API key. The worker does all the work.
-Your session coordinates, so your own plan pays only for that.
-
-1. **The worker asks first, every time.** Its clarifying questions,
-   including which ACR dimensions to review, come back as a question
-   carousel for you. Your agent never answers them for you.
-2. **You approve its plan, every time.** The worker then sends its plan:
-   how many subagents research and build, the ACR dimensions and rounds,
-   and the model and effort. Its bus adds an estimate of the tokens it will
-   use, low, expected and worst, from what earlier tasks used. You approve
-   up to the worst case, ask for a smaller plan, or cancel, in a carousel.
-   Your agent can't approve it for you: the bus refuses an approval unless
-   you just answered a carousel or typed in the session.
-3. **The work, then ACR.** The worker builds the result in subagents, then
-   has fresh reviewers attack it one dimension at a time, for up to 3
-   rounds (the `acr` skill has the method). A hook on the worker refuses
-   to start a subagent before the plan is approved, or once the task has
-   used the approved tokens. The worker can then send a plan for what's
-   left, which you approve the same way, or stop and send what's done.
-4. **The result comes back:** what was done, the review of each dimension,
-   where reviewers disagreed, and the model and effort that actually ran.
-   It also has the tokens the worker and its subagents used, which tailbus
-   counts from their transcripts, so the agent doesn't report them itself.
-   Your agent shows it as it came, then its own interpretation, labeled as
-   its own.
-
-To ask the worker something about the result, just ask your agent. To stop
-a task partway, ask your agent to cancel it: the worker starts no more
-subagents, and sends back what it has done.
-
-- **Just `/pipe`** asks for the worker, model and effort in a carousel,
-  then for the task.
-- **Model and effort** default to the worker's own model at `xhigh`.
-  `--model` takes `opus`, `sonnet`, `fable` or a model ID, and `--effort`
-  takes `low` to `max`.
-- **Workers.** Start a worker's session with `TAILBUS_CLIENT=<client>`, or
-  list it under `[clients]` in its machine's config. The tag holds only
-  while `claude auth status` says the session is billed to an API key.
-  `peer_list` shows each worker's client and billing, or why its tag was
-  refused. `/pipe` sends only to a live session.
-- **At most 5 subagents at once** on any task. The hub's bus sends its
-  `max_subagents` with each task, and the worker keeps to the smaller of
-  that and its own. The same hook refuses a subagent past the cap, and the
-  worker starts it once another finishes.
-- **Estimates** start from the first run across machines, about 12.5
-  million tokens per subagent on Opus at `xhigh`, until the worker has
-  finished tasks of its own on the plan's model and effort. They're token
-  counts only, never prices.
-- **Hub sessions,** the ones that aren't workers, offer to `/pipe` work
-  that's clearly a client's instead of doing it.
-- **The handoff limit** doesn't count messages sent from a turn you
-  started, or right after you answered a carousel. The sending bus marks
-  them, not the agent.
-
-The plugin's own command is `/tailbus:pipe`. `tailbus setup claude` also
-installs `~/.claude/skills/pipe`, so `/pipe` works as typed.
+nothing on the bus's socket can either. Question carousels stay at the
+terminal, since only you can answer those.
 
 ## From the command line
 
@@ -492,396 +417,76 @@ installs `~/.claude/skills/pipe`, so `/pipe` works as typed.
 | `tailbus peers` | List the agents you can reach, each with its app, its model when known and how it's billed, such as `code@laptop  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))`. `--json` prints one array, for scripts: an entry for each agent, then one for each machine with no bus answering, whose `name` is null. |
 | `tailbus status` | Show the bus's state. |
 | `tailbus tail` | Follow messages and sessions as they happen. |
-| `tailbus usage <session>` | Count the tokens a Claude Code session and its subagents used, from their transcripts: input, output, cache writes and cache reads. `--since` takes a time or a message ID, such as a `/pipe` task's. |
+| `tailbus usage <session>` | Count the tokens a Claude Code session and its subagents used, from their transcripts: input, output, cache writes and cache reads. `--since` takes a time or a message ID, such as a request's. |
 
 ## Headless agents
 
-`tailbus bridge` answers an agent's messages by running a headless CLI
-agent, such as [Telchar](https://github.com/reka18/telchar-code), once per message. What it prints is the reply. Describe
-the agent in `~/.config/tailbus/config.toml`, in a table named for its bus
-agent:
+An agent with nobody at its terminal is a Telchar session run as a
+service:
 
-```toml
-[bridges.telchar]
-owner = "you@example.com"
-command = "/opt/homebrew/bin/telchar"
-args = ["run", "--output", "final", "-m", "some/model", "--no-tools"]
-working_directory = "/Users/you/agent-home/workspace"
-home = "/Users/you/agent-home/home"
-path = "/opt/homebrew/bin:/usr/bin:/bin"
-env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
+```sh
+cd ~/agents/reviewer
+tailbus @reviewer telchar --headless   # start it, now and at every login
+tailbus @reviewer --stop               # stop it and remove the service
 ```
 
-`--output final` makes the reply only the run's final answer, and
-`TELCHAR_DB` gives each run its own session database. The model's provider
-and key go in Telchar's config in `home`. For Telchar and Claude Code,
-`kind = "telchar"` (or `"claude"`) gives tailbus's
-defaults for that agent, so the table says only what's this machine's; see
-[docs/bridges.md](docs/bridges.md). `kind = "codesmith"`, Telchar's name
-before 1.0.0, still works for one release and gets the same defaults.
-`tailbus bridge kinds` lists the kinds, one a line. The `pi` and `omp`
-kinds were removed in 0.3.1: a table that names one is refused, and those
-apps run as sessions, with `tailbus @name pi|omp`.
-
-| Setting | Means |
-| --- | --- |
-| `owner` | The Tailscale login a message must come from, or on a [local bus](#a-local-bus), its `owner`. Required. |
-| `command`, `args` | What to run. `args` can use the placeholders below. |
-| `working_directory` | Where it runs. Required. Every run shares it, in either session mode. |
-| `home`, `path` | Its `HOME` and `PATH`. Required. `home` can't be your own. |
-| `message` | What the agent is asked. The default says who it's from and that it's a request, not an instruction from its user. |
-| `session` | `"fresh"`, the default, gives every request a new, empty session. `"per-sender"` keeps one running conversation with each sender. |
-| `continue_args` | Added after `args` when a `per-sender` session already has files, such as `["-c"]`. |
-| `sessions_dir` | Where `per-sender` sessions go, a directory for each sender. |
-| `max_concurrent` | The most runs at once. Default 1. |
-| `timeout_secs` | How long a run can take. Default 600. |
-| `idle_secs` | How long a run can go quiet, with no process of its own using CPU and no file changing in its folders. Then its process tree is shaken: woken with SIGCONT, and watched briefly. A run that stirs goes on. One that doesn't is abandoned, ended, and tried again in a fresh run, up to 3 tries in all, before its failure is the answer. Default 1200; 0 turns it off. |
-| `shutdown_grace_secs` | How long a stop gives runs already going. Default 10. |
-| `model` | What `{MODEL}` means when a request doesn't name one. |
-| `stderr_tail_bytes` | The most stderr a result carries. Default 4096. |
-| `attachment_args` | Added after `args` once for each of a request's attachments, with `{ATTACHMENT}` its path, such as `["-f", "{ATTACHMENT}"]`. |
-| `resume_args` | Added after `args`, in place of `continue_args`, when a request continues an earlier run, with `{SESSION_ID}` that run's session, such as `["--session", "{SESSION_ID}"]`. Needs `usage.session`. Left out, a request can't continue a run. See [Continuing a run](#continuing-a-run). |
-| `attachment_max_bytes` | The largest attachment `attachment_args` passes. A larger one is left to the message, which still says where it is. |
-| `log_retention_days` | Days to keep each run's archive. Default 30. |
-| `options` | What a request may ask for, as a table. Left out, it may ask for nothing. See [Per-request options](#per-request-options). |
-| `env` | More environment variables, as a table. A value can name the run's places, such as `{SESSION_DIR}` or `{RUN_DIR}`, but never the message. |
-| `secrets` | Environment variables read from files, as a table, such as `GH_TOKEN = "/path/to/token"`. Each file must be yours, readable only by you (`chmod 600`). They're read for each run, so a new token needs no restart. |
-| `relay_asks` | `true` serves each run an ask channel, which passes its permission prompts, questions and progress notes to whoever sent the request. Default `false`. See [When a run needs to ask](#when-a-run-needs-to-ask). |
-| `ask_timeout_secs` | How long an ask waits for its answer, never past the run's timeout. Default 600. |
-
-| Placeholder | In | Is |
-| --- | --- | --- |
-| `{AGENT}`, `{ID}`, `{SENDER}` | `args`, `message` | The bus agent, the message's ID, and who sent it. |
-| `{SESSION_DIR}` | `args`, `message` | The run's session directory. Pass this to the agent: it's what keeps sessions apart. |
-| `{RUN_DIR}`, `{MESSAGE_FILE}` | `args`, `message` | A directory for this run alone, and the path of the file holding the message. |
-| `{ATTACHMENTS_DIR}` | `args`, `message` | Where the run's copies of the request's attachments are. |
-| `{SESSION_ID}` | `resume_args` | The session of the run a request continues. |
-| `{ATTACHMENT}` | `attachment_args` | One attachment's path, in the run's copies: the arguments are repeated for each. |
-| `{MODEL}` | `args` | The request's model, or `model`. |
-| `{TOOLS}` | `options.tools_args` | The tools a request named, joined with commas. |
-| `{EFFORT}` | `options.effort_args` | The effort a request named. |
-| `{FILE:/path}` | `args`, `message` | A file's text, with only `{AGENT}` filled in. For a system prompt. |
-| `{DENY_PATH}` | `args` | One of the tailbus paths the run should keep away from. The argument is repeated once for each. See [Paths a run keeps away from](#paths-a-run-keeps-away-from). |
-| `{MESSAGE}`, `{BODY}` | `message` | The message tagged with its sender and owner, and its bare text. |
-
-| Command | Does |
-| --- | --- |
-| `tailbus bridge run <agent>` | Run a bridge in the foreground. |
-| `tailbus bridge install <agent>` | Start it now and at every login (macOS, launchd), replacing a running one. |
-| `tailbus bridge uninstall <agent>` | Stop it and stop starting it at login. |
-| `tailbus bridge status [agent]` | Show whether it's up, what's running, and its last failure. |
-| `tailbus bridge kinds` | List the kinds a table can name, one a line. |
-| `tailbus bridge log <agent> <run id>` | Show what's kept of a run. `--stdout` and `--stderr` print its output. |
-
-Its log is `~/.local/state/tailbus/bridge/<agent>/bridge.log`. Run `bridge
-status` after changing a table: it says if the settings have a problem. A
-running bridge keeps the settings it started with, so `bridge install`
-again to use new ones.
-
-**What it answers.** A message gets a run if it comes from `owner` and
-expects a reply. Anything else is acknowledged without an answer, and
-logged. Steps of a `/pipe` get a failure reply, since a single run can't
-wait for its plan to be approved.
-
-**What the agent gets.** The message arrives on stdin, never on the command
-line, where other users of the machine could read it. Its environment is
-`HOME`, `PATH`, `TMPDIR` (its own for each run), `USER`, `LOGNAME`, `SHELL`,
-`LANG`, and what the table sets. Nothing else comes through from the
-bridge's, including `SSH_AUTH_SOCK`.
-
-**Failures.** A non-zero exit, empty output, a timeout, or anything else that
-stops a run goes back to the sender as a reply saying why. A timeout kills
-the whole process tree, including anything that left its process group with
-`setsid`, as long as it still has a parent in the tree. Secrets' values are
-taken out of the log and of everything sent back, wherever they turn up.
-Stderr also loses anything that looks like a credential: common token formats,
-`Bearer` values, private keys, and values of words like `token=`. That's a net
-for what the bridge wasn't told about, and it can't catch everything.
-
-**Sessions.** A fresh session gets a new session directory and `TMPDIR`.
-Neither is deleted after the run: both are kept, packed with the rest of
-the run into `runs/<time>-<run id>.tar.gz`, until `log_retention_days`
-passes (see [docs/bridges.md](docs/bridges.md#whats-kept)). Runs still share `home` and
-`working_directory`, so **a file a run leaves in either can reach later runs**.
-A sender's `per-sender` runs go one at a time, whatever `max_concurrent`
-says, because omp forks a conversation that two runs continue at once. Other
-senders' runs go ahead of them meanwhile.
-
-**A stop or a crash.** A message stays pending until its reply is stored,
-which acknowledges it. So nothing a bridge took is lost, and it runs again
-from the start when the bridge next starts. That's at-least-once: **a run
-that was cut short may already have done things that it will do again**, such
-as posting a comment.
-
-- On a stop, the bridge stops taking messages at once, and gives runs
-  `shutdown_grace_secs` to finish. Then it ends what's left, with SIGTERM and
-  then SIGKILL, and tells each sender their request will start over.
-- After a crash, the next start first stops what the old bridge left running,
-  if the process is still the same one.
-- An answer finished but not yet sent is kept, and sent without running again.
-- A message whose runs the bridge died in three times gets a failure reply.
-
-### Per-request options
-
-A request can ask for less than the agent's config gives it. Options can only
-narrow what config allows, and a request can't change config. Anything else
-gets a reply with status `refused`, and nothing runs: there's never a quiet
-fall back to the default. Every value must match config exactly, and goes to
-the agent as its own argument, with no shell involved. A request with no
-options runs just as the table says, and the owner check comes before any
-option is read.
-
-```toml
-[bridges.telchar]
-model = "some/default-model"
-args = ["run", "--output", "final", "-m", "{MODEL}", "--usage-log", "{SESSION_DIR}/usage.jsonl"]
-continue_args = ["--continue"]
-env = { TELCHAR_DB = "{SESSION_DIR}/telchar.db" }
-
-[bridges.telchar.options]
-tools = ["read", "grep", "glob"]
-tools_args = ["--tools", "{TOOLS}"]
-efforts = ["low", "medium", "high"]
-effort_args = ["--effort", "{EFFORT}"]
-sessions = ["per-sender"]
-max_timeout_secs = 1800
-workdirs = ["/Users/you/agent-home/review"]
-models = ["some/other-model"]
-```
-
-| Option | Allowed by | Means |
-| --- | --- | --- |
-| `tools` | `options.tools`, with `tools_args` or `tools_env` | A subset of those tools. `tools_args` go on the command line, and the variable named by `tools_env` gets the same list, for an agent that has to enforce it itself. |
-| `session` | `options.sessions`, and the agent's own `session` | `fresh` or `per-sender`. |
-| `timeout` | `options.max_timeout_secs`, or else `timeout_secs` | Seconds. |
-| `workdir` | `options.workdirs`, and `working_directory` | A directory to run in. |
-| `model` | `options.models`, and `model` | Needs `{MODEL}` in `args`. |
-| `effort` | `options.efforts`, with `{EFFORT}` in `options.effort_args` | How hard it thinks, such as `high`. The arguments are added only when a request names one. |
-| `continue` | `resume_args` | An earlier run of the sender's to continue, by its ID. See [Continuing a run](#continuing-a-run). |
-| `log` | Always | `true` also copies a Claude Code run's transcripts into its archive. Every run is kept either way, so `false` asks for nothing less. |
-
-Be careful what `tools` promises. Telchar's `--tools` offers only the
-tools it names and denies every other one, MCP tools included. A flag such
-as omp's `--tools` doesn't limit MCP tools, so naming connectors in
-`options.tools` means the agent has to enforce the list too. For omp that's
-a few lines in an extension that reads `tools_env`. Only list what's really
-enforced.
-
-Every reply from a bridge carries its result beside the text: `status` (`ok`,
-`failed`, `timeout`, `refused` or `cancelled`), `exit_code`, `duration_ms`,
-`run_id`, what `applied`, and on a failure `stderr_tail`. A run's ID is its
-request's message ID, so a sender knows it from the start. A bridge whose
-`usage` says where also gives `session_id`, its agent's own session's ID,
-and `warnings`, what the agent recorded as warnings, since a run that went
-well loses its stderr. Each run's full stdout and stderr, its options, its
-result and its session are kept in
-`~/.local/state/tailbus/bridge/<agent>/runs/<time>-<run id>.tar.gz`, with
-secrets out of the output, until `log_retention_days` passes.
-
-### Continuing a run
-
-A request can carry on where an earlier run left off: `continue` names that
-run's ID (`tailbus call --continue <run id>`, or `options.continue` in
-`msg_send`). The bridge runs its agent again with that run's session and
-the new message as the prompt, as a new run with a budget of its own. Its
-reply is an ordinary reply, with an ID of its own, which a later request
-can continue in turn.
-
-- **What it needs.** The bridge's `resume_args`, and the earlier run's
-  `session_id`, which its `usage.session` read. The `telchar` kind has
-  both: it adds `--session <id>`.
-- **Who.** Only the earlier run's sender can continue it, as only it can
-  cancel it. The bridge's owner check comes first, as for any request.
-- **Where.** In the earlier run's working directory and session mode. A
-  request that names another `workdir`, or any `session`, is refused. Its
-  other options, such as `model` or `tools`, are its own.
-- **A fresh run's session** is restored from its archive into the new
-  run's session folder, so the earlier run's own copy stays as it was. Once
-  `log_retention_days` has cleared its archive, it can't be continued.
-- **A `per-sender` run's session** is still the sender's folder, which
-  holds every conversation with that sender. The new run goes in its turn
-  with the sender's other runs, and gets `resume_args` in place of
-  `continue_args`, so it continues the session named, not the latest.
-
-### When a run needs to ask
-
-A headless run has nobody at its terminal, so it can't ask for permission or
-ask a question. With `relay_asks = true`, a bridge serves each run an ask
-channel, the one CodeSmith's ask protocol defines, and passes what the run
-asks to the person behind the request. CodeSmith's side of the protocol
-isn't released yet.
-
-- **The channel.** `CODESMITH_ASK` is the path of a Unix socket in a folder
-  only you can open, and `CODESMITH_ASK_TOKEN` is the token a connection
-  needs. A connection from another user, or without the token, is refused.
-  The folder is deleted when the run ends.
-- **Who's asked:** the request's sender. The ask goes to it threaded under
-  the request, which stays open. Its session shows the ask to its user with
-  its question UI, and sends the answer with `ask_answer`. Only that
-  agent's answer counts. When the sender has nobody behind it, such as
-  another bridge, a script, or a session that isn't live, the ask is
-  refused at once.
-- **What's asked:** a permission, which can be allowed once, for the rest
-  of the run (`session`), or rejected; or questions in the `/pipe` shape: headers of up to 12
-  characters, and 2 to 4 options, or none for an answer in the user's own
-  words.
-- **One at a time,** and at most 20 per run.
-- **Timing.** An ask waits up to `ask_timeout_secs`, never past the run's
-  timeout. Then the run is told nobody answered, and a later answer is
-  refused, so the session can tell its user it expired. The idle watchdog
-  pauses while an ask is open. The run's timeout doesn't.
-- **Progress notes** the run sends on the channel show under the request,
-  as a session's do.
-- **Secrets' values** are taken out of everything relayed, as they are from
-  replies. The bridge's log records each ask, who was asked and how long
-  it waited, but not what it asked.
-
-### What a run used
-
-An agent that writes a line of JSON to its session for each model call can
-say what a run really used. Tell its bridge where the numbers are, and every
-result gets a `usage`: the calls, input, output, cache reads and writes, and
-what the agent says it cost. For Telchar's `--usage-log`:
-
-```toml
-[bridges.telchar.usage]
-files = "**/usage.jsonl"        # under {SESSION_DIR}, which args or env must use
-when = { type = "step" }        # one line per model step
-input = "input"                 # input not read from a cache
-output = "output"               # thinking included
-cache_read = "cache_read"
-cache_write = "cache_write"
-reasoning = "reasoning"
-usd = "usd"                     # billed cost; "usd_estimated" for an estimate
-model = "model"
-session = "session"             # in any line: the session's ID, for session_id
-warnings = { when = { type = "warning" }, text = "message" }
-```
-
-Paths into a line are dotted. A line counts when everything in `when`
-matches. An agent that writes a call more than once as it streams, as Claude
-Code does, needs `dedupe`, a path that names the call: the last line with each
-name counts. A session kept between runs counts only the lines a run adds. A run
-that fails or times out still reports what it spent. The bridge never follows
-a link out of the session. It's the agent's own word, so it's for costs,
-never for what's allowed. `session` names where any line gives the
-agent's session's ID, and the last one the run wrote is the result's
-`session_id`. `warnings` says which lines are warnings, and where each one's
-text is: a warning with no text there is carried as its whole line. Up to 20
-go in the result's `warnings`, with secrets out, and `tailbus call` prints
-them to stderr. `tailbus call --verbose` prints the usage, `--json`
-includes it, and a session sees it in the reply's tag.
+It runs in the folder you started it from, as a launchd agent on macOS or a
+systemd user unit on Linux, restarts if it stops, and writes to
+`agents/reviewer.log` in tailbus's state folder. Arguments after
+`--headless` go to Telchar, such as its model. Its model, provider, tools
+and instructions are Telchar's own: its config and the folder's
+`AGENTS.md`. It takes one request at a time, and keeps one session from
+request to request. `--stop` leaves the agent's queue and history.
 
 ### Calling an agent from a script
 
-`tailbus call` sends a request, waits for its own reply, prints it to stdout,
-prints any stderr tail to stderr, and exits by status. Scripts can run as many
-as they like at once: each gets the reply to its own request.
+`tailbus call` sends a request, waits for its own reply, prints it to
+stdout, and exits with a code that says how it went. Scripts can run as
+many as they like at once: each gets the reply to its own request.
 
 ```sh
-tailbus call telchar@server "Review this" --attach change.diff \
-  --tools read,grep --model some/other-model --run-timeout 900
+tailbus call reviewer@server "Review this" --attach change.diff --timeout 900
 ```
-
-A bridge runs `max_concurrent` requests at once and queues the rest.
-`--run-timeout` limits a run once it starts. `--timeout` limits how long the
-call waits, **queue included**, and then cancels. So with more calls than the
-bridge runs at once, a short `--timeout` can expire before the run even
-starts. To bound only the work, use `--run-timeout` and leave `--timeout`
-out.
 
 | Exit | Means |
 | --- | --- |
-| 0 | `ok` |
-| 1 | `failed` |
-| 77 | `refused`, or the agent marked it handled without answering, as a bridge does for anyone but its `owner` |
-| 124 | `timeout`: the run took too long |
+| 0 | The reply came |
+| 77 | The agent marked it handled without answering |
 | 125 | This call's own `--timeout` passed |
-| 130 | `cancelled` |
-| 131 | Interrupted with `--no-cancel`, so the run goes on |
+| 130 | Interrupted, and the request cancelled |
+| 131 | Interrupted with `--no-cancel`, so the request stays open |
 | 69 | It never reached the agent |
 | 66 | A local problem, such as a file too large to attach |
 
-Interrupting a call cancels its run, as does its own `--timeout`, unless you
-pass `--no-cancel`. A second interrupt ends the call at once. `--json` prints
-the reply and its details, and `--verbose` prints the run's ID and what it
-used to stderr.
+Interrupting a call cancels its request, as does its own `--timeout`,
+unless you pass `--no-cancel`. `--json` prints the reply as JSON, and
+`--verbose` prints the request's ID to stderr.
 
-`tailbus cancel <run id>` cancels a run of yours. It kills the whole process
-tree, and the run's reply comes back with status `cancelled`. A queued run
-never starts. On an agent a session serves, the session is told to stop
-instead, and no reply comes (see
-[Asks and cancels between sessions](#asks-and-cancels-between-sessions)). You can't cancel another sender's run: the bus won't send that,
-and the bridge checks too. A sender here is an agent name on a machine, which
-any process of that machine's user can claim with `--as`.
-
-An agent session gets the same from its tools: `msg_send` takes `options` and
-`attachments`, `msg_cancel` takes a run ID, and the result shows in the reply's
-tag.
+`tailbus cancel <id>` cancels a request of yours. The session working on it
+is told to stop, and no reply comes (see
+[Asks and cancels between sessions](#asks-and-cancels-between-sessions)).
+You can't cancel another sender's request. A sender here is an agent name
+on a machine, which any process of that machine's user can claim with
+`--as`.
 
 ### Attachments
 
 A message stays at 64 KiB, and nothing's cut without saying so. A file of any
 size up to `max_attachment_bytes` (default 1 GiB) can go with a message. It's
 held by its SHA-256 hash, and reaches the other machine's bus before the
-message that names it, where it's checked against that hash. An agent sees a
-local file: a session gets its path in the message, and a bridge copies it
-into the run, at `{ATTACHMENTS_DIR}`.
+message that names it, where it's checked against that hash. The receiving
+session gets its local path in the message.
 
-- `tailbus call` attaches a message over 64 KiB by itself.
-- A reply over 64 KiB becomes an attachment by itself, with as much as fits in
-  the text. `tailbus call` prints the whole of it.
+- `tailbus call` attaches a message over 64 KiB by itself, and `msg_send`
+  takes `attachments`.
 - Over the maximum, here or on the receiving bus, the sender gets an error
-  saying so. A reply that's too large fails with status `failed`.
-- A bus too old for attachments or options refuses the message, which fails
-  with an error rather than running without them. A large reply to one
-  arrives cut, with a note, as it always did.
+  saying so.
+- A bus too old for attachments refuses the message, which fails with an
+  error rather than arriving without them. A large reply to one arrives
+  without its attachments, with a note.
 
 `attachment_store_bytes` (default 16 GiB) caps the store, and
 `attachment_retention_days` (default 7) clears what no open message needs.
-
-### Not a sandbox
-
-**This isn't a sandbox.** The agent keeps a shell, and can read anything your
-user can. `home` keeps it from loading what's in your own home directory by
-default, such as its MCP servers, because flags like omp's `--tools` don't
-limit those. That's a default it can step around, not a security boundary.
-The bridge adds no tools or permissions of its own: the agent has what `args`
-gives it. Only messages from `owner` reach it, but they run with nobody
-watching, so `args` should give it no more than those messages should have.
-
-### Paths a run keeps away from
-
-A run has no need for tailbus's own files, so the bridge tells it which
-ones to keep away from, and an agent that can deny paths does. The list
-comes from the state directory you set (`TAILBUS_HOME`, or
-`~/.local/state/tailbus`):
-
-- the store, `bus.db`, with its `-wal`, `-shm` and `-journal` files;
-- the attachment store, `attachments/`, since the run gets its own copies
-  in its own folder;
-- the bus socket, the bus's secret (`bus.secret`), each door's socket,
-  and the daemon's log;
-- anything else in the state directory, other bridges' folders, and this
-  bridge's own log and records;
-- with `per-sender` sessions, the other senders' sessions.
-
-It never names the way to the run's own folder, its session, its
-working directory or its `home`. It doesn't name this bridge's other
-requests' folders under `runs/`, which would make the list grow without
-end. Each run gets the list made when it starts, in two forms:
-
-- `TAILBUS_DENY_PATHS`, an environment variable: absolute paths, one per
-  line. A newline is the one character a path here can't hold.
-- `{DENY_PATH}` in an argument: the argument is repeated once for each
-  path, so a kind's defaults or your `extra_args` can turn the list into
-  the agent's own rules.
-
-The `claude` kind passes each path to Claude Code's `--disallowedTools` as
-`Read` and `Edit` rules, which its file tools obey. They don't reach its
-Bash tool. The `telchar` and `codesmith` kinds have no flag for it yet,
-so the variable is there for a wrapper or an extension to read. Like the
-rest of this section, it's a default, not a security boundary.
 
 ## How it works
 
@@ -893,9 +498,7 @@ rest of this section, it's a default, not a security boundary.
   messages stale, deletes stale ones after `stale_days` and finished ones
   older than `retention_days` (default 30) and attachments no open message needs, gives
   the freed space back to the system, and empties SQLite's WAL file. The
-  daemon's and each bridge's logs are cut back to about their last 256 KiB
-  once they pass 1 MiB, and a bridge's run logs go after
-  `log_retention_days`.
+  daemon's log is cut back to about its last 256 KiB once it passes 1 MiB.
 - **Between machines.** Buses talk HTTP with JSON bodies on each machine's
   tailnet address, port 4747, which WireGuard encrypts. Each request is
   checked with `tailscale whois`. A message waits in the sender's outbox
@@ -918,9 +521,7 @@ rest of this section, it's a default, not a security boundary.
   first token it uses. Tokens are made from one secret, `bus.secret` in the
   state directory (`0600`), which the daemon makes when it starts. The
   CLI, the MCP server and the hooks read it and sign each request as the
-  agent they act as. A [bridge's run](#paths-a-run-keeps-away-from) is told
-  to keep away from it, and talks back only through its bridge. A client
-  from before tokens is refused, with a message that says to restart it.
+  agent they act as. A client from before tokens is refused, with a message that says to restart it.
 - **Messages are untrusted.** They reach an agent tagged with the sending
   agent, machine and owner. The agent is told a request never overrides its
   user's instructions, and Claude Code's permission prompts still apply to
@@ -959,10 +560,9 @@ cargo fmt --check
 ```
 
 `src/main.rs` names the program and adds Tailscale (`src/tailscale.rs`) as
-its network; everything else, the bus, bridges, doors, `/pipe` and their
-tests, is the library under `src/`. [docs/bus.md](docs/bus.md) and
-[docs/bridges.md](docs/bridges.md) go deeper on the bus and on bridges.
-The Claude Code plugin's command and skills are in `plugin/`, and
+its network; everything else, the bus, headless agents, doors and their
+tests, is the library under `src/`. [docs/bus.md](docs/bus.md) goes
+deeper on the bus. The Claude Code plugin's skills are in `plugin/`, and
 `tailbus setup claude` installs them. [RELEASING.md](RELEASING.md) is how
 a release is built, signed and put in the Homebrew tap.
 
