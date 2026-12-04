@@ -7,10 +7,15 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(name: &str) {
+    run_with(name, &[]);
+}
+
+fn run_with(name: &str, env: &[(&str, &Path)]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native");
     let out = match Command::new("node")
         .arg("--no-warnings")
         .arg(dir.join(format!("{name}.mjs")))
+        .envs(env.iter().copied())
         .output()
     {
         Ok(out) => out,
@@ -55,6 +60,21 @@ fn m4_failed_send_is_retried() {
 #[test]
 fn m5_helper_errors_and_restarts() {
     run("M5");
+}
+
+/// pi and omp: tool calls into tailbus's own folders are refused by the
+/// real `tailbus hook keep-out`, and a call it can't check is refused too.
+#[test]
+fn k1_pi_omp_keep_out_of_tailbus_folders() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("attachments")).unwrap();
+    run_with(
+        "K1",
+        &[
+            ("TAILBUS_BIN", Path::new(env!("CARGO_BIN_EXE_tailbus"))),
+            ("TAILBUS_HOME", home.path()),
+        ],
+    );
 }
 
 /// pi and omp: an old helper's exit doesn't orphan the new one.

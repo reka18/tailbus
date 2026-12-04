@@ -28,6 +28,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::config::{APP_NAME, Paths, app};
+use crate::keepout::KeepOut;
 use crate::launch::AppKind;
 use crate::util;
 
@@ -107,8 +108,11 @@ pub fn prepare(app_kind: AppKind, name: Option<String>, args: &[OsString]) -> Re
                 &plugin.join("package.json"),
                 &serde_json::to_string_pretty(&opencode_package())?,
             )?;
-            let config =
-                opencode_config(&plan, env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref())?;
+            let config = opencode_config(
+                &plan,
+                env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+                &KeepOut::find()?,
+            )?;
             let cli = opencode_cli_config(
                 &plugin,
                 env::var("OPENCODE_CLI_CONFIG_CONTENT").ok().as_deref(),
@@ -217,9 +221,11 @@ fn opencode_server(plan: &Plan) -> Value {
 }
 
 /// `OPENCODE_CONFIG_CONTENT`: the user's own, if they set one, with
-/// tailbus's MCP server added.
-fn opencode_config(plan: &Plan, user: Option<&str>) -> Result<Value> {
-    let mut config = parse_object(user, "OPENCODE_CONFIG_CONTENT")?;
+/// tailbus's MCP server added, and the permission rules that keep the
+/// session out of tailbus's own folders after the user's, so they decide.
+/// opencode enforces them itself, in every mode, `--auto` too.
+fn opencode_config(plan: &Plan, user: Option<&str>, keep: &KeepOut) -> Result<Value> {
+    let mut config = crate::keepout::add_rules(user, "OPENCODE_CONFIG_CONTENT", keep.rules())?;
     let mcp = object_at(&mut config, "mcp");
     let servers = object_at(mcp, "servers");
     servers[APP_NAME.to_string()] = opencode_server(plan);
@@ -374,9 +380,36 @@ mod tests {
         }
     }
 
+    fn keep() -> KeepOut {
+        let paths = Paths {
+            state: PathBuf::from("/s/tailbus"),
+            config: PathBuf::from("/c/tailbus/config.toml"),
+        };
+        KeepOut::new(&paths, None, None)
+    }
+
+    #[test]
+    fn opencode_gets_rules_keeping_it_out_of_tailbus_folders_after_the_users() {
+        let user = r#"{"permissions":[{"action":"read","resource":"*","effect":"allow"}]}"#;
+        let c = opencode_config(&plan(), Some(user), &keep()).unwrap();
+        let rules = c["permissions"].as_array().unwrap();
+        assert_eq!(rules[0]["resource"], "*", "the user's own first");
+        let has = |action: &str, resource: &str, effect: &str| {
+            rules.iter().any(|r| {
+                r["action"] == action && r["resource"] == resource && r["effect"] == effect
+            })
+        };
+        assert!(has("read", "/s/tailbus/*", "deny"));
+        assert!(has("*", "/c/tailbus/*", "deny"));
+        assert!(has("shell", "*/s/tailbus*", "deny"));
+        assert!(has("read", "/s/tailbus/attachments/*", "allow"));
+        let bad = r#"{"permissions":{"read":"deny"}}"#;
+        assert!(opencode_config(&plan(), Some(bad), &keep()).is_err());
+    }
+
     #[test]
     fn opencode_gets_the_mcp_server_with_the_sessions_variables() {
-        let c = opencode_config(&plan(), None).unwrap();
+        let c = opencode_config(&plan(), None, &keep()).unwrap();
         let s = &c["mcp"]["servers"][APP_NAME.to_string()];
         assert_eq!(s["type"], "local");
         assert_eq!(s["command"][0], "/opt/tb/bin/tailbus");
@@ -389,12 +422,12 @@ mod tests {
     #[test]
     fn opencode_keeps_the_users_own_config_content() {
         let user = r#"{"model":"x/y","mcp":{"servers":{"mine":{"type":"remote"}}}}"#;
-        let c = opencode_config(&plan(), Some(user)).unwrap();
+        let c = opencode_config(&plan(), Some(user), &keep()).unwrap();
         assert_eq!(c["model"], "x/y");
         assert_eq!(c["mcp"]["servers"]["mine"]["type"], "remote");
         assert!(c["mcp"]["servers"][APP_NAME.to_string()].is_object());
-        assert!(opencode_config(&plan(), Some("[1]")).is_err());
-        assert!(opencode_config(&plan(), Some("{oops")).is_err());
+        assert!(opencode_config(&plan(), Some("[1]"), &keep()).is_err());
+        assert!(opencode_config(&plan(), Some("{oops"), &keep()).is_err());
     }
 
     #[test]

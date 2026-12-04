@@ -25,6 +25,46 @@ function serverEnv(): Record<string, string> {
   return env;
 }
 
+// Keeps the session out of tailbus's own state and secrets, which no task
+// needs: `tailbus hook keep-out` decides each tool call before it runs, and
+// a call it can't check is refused.
+type Refusal = { block: true; reason: string };
+function keepOut(toolName: string, input: unknown, cwd: string): Promise<Refusal | undefined> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r: Refusal | undefined) => {
+      if (!settled) {
+        settled = true;
+        resolve(r);
+      }
+    };
+    const refuse = (why: string) =>
+      finish({ block: true, reason: `tailbus couldn't check this call (${why}), so it's refused` });
+    let child: ChildProcess;
+    try {
+      child = spawn(BIN, ["hook", "keep-out", "pi"], { stdio: ["pipe", "pipe", "ignore"], env: process.env });
+    } catch (err) {
+      refuse(String(err));
+      return;
+    }
+    let out = "";
+    child.stdout?.on("data", (d: any) => (out += String(d)));
+    child.on("error", (err: any) => refuse(String(err)));
+    child.on("close", (code: number | null) => {
+      if (code !== 0) return refuse(`it exited with ${code}`);
+      if (!out.trim()) return finish(undefined);
+      try {
+        const answer = JSON.parse(out);
+        finish(answer?.block ? { block: true, reason: String(answer.reason) } : undefined);
+      } catch {
+        refuse("its answer couldn't be read");
+      }
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(JSON.stringify({ tool_name: toolName, tool_input: input, cwd }));
+  });
+}
+
 function modelName(model: any): string | undefined {
   if (!model) return undefined;
   if (typeof model === "string") return model;
@@ -156,6 +196,9 @@ export default function (pi: any) {
     }
   };
 
+  pi.on("tool_call", async (event: any, c: any) =>
+    keepOut(event?.toolName ?? "", event?.input ?? {}, c?.cwd ?? process.cwd()),
+  );
   pi.on("session_start", async (_event: any, c: any) => {
     ctx = c;
     wanted = true;
