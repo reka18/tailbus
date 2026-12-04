@@ -676,8 +676,14 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             })?;
         }
         Request::Approvals => conn.write(&bus.approvals()?)?,
-        Request::ApprovalAnswer { id, allow } => {
-            conn.write(&bus.answer_from_cli(&id, allow)?)?;
+        Request::ApprovalAnswer { id, allow, code } => {
+            conn.write(&bus.answer_from_cli(&id, allow, &code)?)?;
+        }
+        Request::AgentThread { agent, id } => {
+            check_name(&agent)?;
+            conn.write(&Thread {
+                entries: bus.thread_of(&agent, &id)?,
+            })?;
         }
         Request::TeamApprove {
             agent,

@@ -378,6 +378,10 @@ pub struct Approval {
     /// What the session would do.
     pub action: String,
     pub created_at: i64,
+    /// The short code a person types to answer it at the CLI, shown only
+    /// on the owner's own surfaces.
+    #[serde(default)]
+    pub code: String,
 }
 
 /// `POST /v1/approvals/answer`: the owner's answer, from one of their
@@ -386,6 +390,9 @@ pub struct Approval {
 pub struct ApprovalAnswer {
     pub id: String,
     pub allow: bool,
+    /// The approval's code, as the person typed it.
+    #[serde(default)]
+    pub code: String,
 }
 
 /// `POST /v1/approvals/close`: an approval was answered; stop showing it.

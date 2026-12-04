@@ -280,6 +280,7 @@ mod tests {
             Request::ApprovalAnswer {
                 id: new_id(),
                 allow: true,
+                code: String::new(),
             },
         ] {
             let err = allowed(&agent, &req).unwrap_err();

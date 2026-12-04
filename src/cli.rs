@@ -561,14 +561,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let list: Vec<crate::proto::Approval> = local::call(&socket, &Request::Approvals)?;
             print!("{}", format::approvals(&list));
         }
-        Cmd::Approve { id } => {
-            let said: String = local::call(&socket, &Request::ApprovalAnswer { id, allow: true })?;
-            println!("{said}");
-        }
-        Cmd::Reject { id } => {
-            let said: String = local::call(&socket, &Request::ApprovalAnswer { id, allow: false })?;
-            println!("{said}");
-        }
+        Cmd::Approve { id } => println!("{}", answer_approval(&socket, id, true)?),
+        Cmd::Reject { id } => println!("{}", answer_approval(&socket, id, false)?),
         Cmd::Status => {
             let s: Status = local::call(&socket, &Request::Status)?;
             println!(
@@ -641,4 +635,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `tailbus approve` and `reject`: a person's answer, typed at a terminal.
+/// It shows the approval and asks for its code, which only the owner's own
+/// surfaces show, so a process with no terminal can't answer through it.
+fn answer_approval(socket: &std::path::Path, id: String, allow: bool) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        anyhow::bail!(
+            "approvals are answered by a person: run `{APP_NAME} {} {id}` yourself, in a \
+             terminal",
+            if allow { "approve" } else { "reject" }
+        );
+    }
+    let list: Vec<crate::proto::Approval> = local::call(socket, &Request::Approvals)?;
+    let Some(a) = list.iter().find(|a| a.id == id) else {
+        anyhow::bail!("there's no pending approval {id}; `{APP_NAME} approvals` lists them");
+    };
+    println!("{}\n", crate::bus::describe_approval(a));
+    print!(
+        "Type the code {} to {}: ",
+        a.code,
+        if allow { "allow it" } else { "reject it" }
+    );
+    std::io::stdout().flush()?;
+    let mut typed = String::new();
+    std::io::stdin().lock().read_line(&mut typed)?;
+    local::call(
+        socket,
+        &Request::ApprovalAnswer {
+            id,
+            allow,
+            code: typed.trim().to_string(),
+        },
+    )
 }

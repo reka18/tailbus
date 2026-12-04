@@ -35,10 +35,7 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
         ),
     };
     let mut out = format!("{APP_NAME}: {count} from other agents.\n");
-    if items
-        .iter()
-        .any(|i| i.msg.team().is_some() && i.msg.kind() == "request")
-    {
+    if items.iter().any(|i| i.msg.team().is_some()) {
         let _ = writeln!(out, "\n{}", crate::team::WRAPPER);
     }
     if items.iter().any(|i| i.msg.kind() == "request") {
@@ -438,13 +435,14 @@ pub fn approvals(list: &[crate::proto::Approval]) -> String {
     for a in list {
         let _ = writeln!(
             out,
-            "{}  {}@{}, for {}\n  asked: {}\n  would: {}\n  {APP_NAME} approve {}  or  {APP_NAME} reject {}\n",
+            "{}  {}@{}, for {}\n  asked: {}\n  would: {}\n  code {}: {APP_NAME} approve {}  or  {APP_NAME} reject {}\n",
             a.id,
             a.agent,
             a.machine,
             a.teammate,
             first_line(&a.asked),
             first_line(&a.action),
+            a.code,
             a.id,
             a.id
         );
@@ -557,7 +555,7 @@ mod tests {
     #[test]
     fn a_teammates_request_is_marked_and_says_what_the_session_may_do() {
         let plain = messages_for_agent(&[item("hello")], Tools::Mcp);
-        assert!(!plain.contains("team request") && !plain.contains(" team="));
+        assert!(!plain.contains("team message") && !plain.contains(" team="));
         let mut team = item("what does api do?");
         team.msg.ext = Some(Box::new(crate::proto::Extras {
             team: Some("bob@example.com".into()),
@@ -565,7 +563,8 @@ mod tests {
         }));
         let text = messages_for_agent(&[team], Tools::Mcp);
         assert!(text.contains("team=\"bob@example.com\""), "{text}");
-        assert!(text.contains("A team request"), "{text}");
+        assert!(text.contains("A team message"), "{text}");
+        assert!(text.contains("held to reading until it ends"), "{text}");
         assert!(text.contains("refuses everything else"), "{text}");
     }
 
@@ -819,11 +818,14 @@ mod tests {
             asked: "please fix parse.rs\nthanks".into(),
             action: "edit parse.rs".into(),
             created_at: 1,
+            code: "K7QH2M".into(),
         };
         let text = approvals(&[a]);
         assert!(text.contains("api@mac, for bob@example.com"), "{text}");
         assert!(text.contains("would: edit parse.rs"), "{text}");
-        assert!(text.contains(&format!("{APP_NAME} approve 01M8Y00000000000000000000A")));
+        assert!(text.contains(&format!(
+            "code K7QH2M: {APP_NAME} approve 01M8Y00000000000000000000A"
+        )));
         assert!(text.contains(&format!("{APP_NAME} reject 01M8Y00000000000000000000A")));
     }
 
