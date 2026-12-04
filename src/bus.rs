@@ -399,7 +399,7 @@ impl Bus {
             });
         if !team_session && !answers_ours {
             return Some(format!(
-                "there's no agent {to} a teammate can reach here. peer_list shows the agents                  you can reach."
+                "there's no agent {to} a teammate can reach here. peer_list shows the agents you can reach."
             ));
         }
         let rate = self.cfg.team_rate;
@@ -457,7 +457,7 @@ impl Bus {
         }
         if asking || !reply_to.is_some_and(|r| serving.iter().any(|s| s == r)) {
             bail!(
-                "you're serving a teammate's request ({}): until you answer it, you can only                  reply to it",
+                "you're serving a teammate's request ({}): until you answer it, you can only reply to it",
                 serving.join(", ")
             );
         }
