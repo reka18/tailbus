@@ -172,7 +172,8 @@ Each decision has a short why, so it survives later simplification.
 14. **Teammates get a tier of their own, for information only** (team mode,
     [#61](https://github.com/reka18/tailbus/issues/61)). Besides the owner's
     own machines and `allow`, which get everything, `team` names Tailscale
-    logins that get much less:
+    logins that get much less. It's built only with the `team` Cargo
+    feature, off by default for now:
     - They see only live sessions started with `tailbus @name claude
       --team`, with the app and model but not the billing. Every other
       agent here is invisible to them, and anything they send it is

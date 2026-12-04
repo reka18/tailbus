@@ -168,6 +168,10 @@ allow = ["someone@example.com", "build-box"]
 
 ### Team mode
 
+Team mode is off in release builds for now. It's built only with the
+`team` feature (`cargo build --release --features team`); without it,
+`team` is ignored and `--team` is refused.
+
 `allow` gives another login everything your own machines get. To let
 teammates on the same tailnet ask your sessions for information, and
 nothing more, name their Tailscale logins in `team` instead, and start the

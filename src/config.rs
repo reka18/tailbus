@@ -302,6 +302,11 @@ fn default_ask_after() -> u64 {
 /// Grayboard server, or the bridges and `/pipe`'s workers and subagent cap
 /// that 1.0 removed: one left in config.toml is ignored, so an update never
 /// stops a daemon over it. `setup refresh` says to take `[bridges.*]` out.
+/// Whether this build has team mode: the `team` Cargo feature, off by
+/// default for now. Without it, `team` in the config is ignored and
+/// `--team` is refused.
+pub const TEAM_MODE: bool = cfg!(feature = "team");
+
 pub const RETIRED: [&str; 4] = ["grayboard", "bridges", "clients", "max_subagents"];
 
 impl Config {
@@ -312,10 +317,18 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
         cfg.check_settings(app())
             .with_context(|| format!("in {}", path.display()))?;
+        if !TEAM_MODE && !cfg.team.is_empty() {
+            eprintln!(
+                "Warning: {}: `team` is ignored: team mode is off in this build of {}",
+                path.display(),
+                app().name
+            );
+            cfg.team.clear();
+        }
         Ok(cfg)
     }
 
@@ -446,5 +459,15 @@ mod tests {
         // A misspelled key parses, and loading the config refuses it.
         let typo: Config = toml::from_str("prot = 1").unwrap();
         assert!(typo.check_settings(&LOCAL).is_err());
+    }
+    #[test]
+    fn team_is_only_read_in_a_build_with_team_mode() {
+        let dir = std::env::temp_dir().join(format!("tb-team-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "team = [\"alice@example.com\"]\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.team.is_empty(), !TEAM_MODE);
+        fs::remove_dir_all(&dir).ok();
     }
 }
