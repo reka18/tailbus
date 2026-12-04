@@ -248,7 +248,7 @@ impl Message {
         })
     }
 
-    /// A run's ask to the human behind a request.
+    /// An agent's ask to the human behind a request.
     pub fn ask(&self) -> Option<&RunAsk> {
         self.ext.as_ref().and_then(|e| e.ask.as_deref())
     }

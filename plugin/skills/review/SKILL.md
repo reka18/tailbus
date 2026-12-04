@@ -38,7 +38,10 @@ Gather all of this with commands, not with a model.
 Start each fresh, so it holds only what you send it:
 
 - **Opus on medium:** a subagent, with the Agent tool's `model` set to Opus and medium effort, and only read-only tools.
-- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless -m <glm model>`, run from a checkout of the head (make the copy step 3 describes now, and use it), and asked with `tailbus call <name>@<machine>`. A headless agent takes one request at a time and keeps its session between them, so start a new one for each fresh call, and stop it with `tailbus @<name> --stop` when its call is done.
+- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless --agent review -m <provider>/<glm model>` (Telchar takes the model as provider/model, such as `openrouter/z-ai/glm-5.2`; `telchar models` lists them), asked with `tailbus call <name>@<machine>`.
+  - **Its own copy:** start it from a copy of the head made for it alone, `git worktree add --detach <copies>/<review id>-reviewer <head>`, never from your user's checkout or the checkers' copy in step 3, so nothing it does can touch the tests' evidence. Remove the copy when its call is done.
+  - **Read-only:** Telchar's built-in `review` agent is enforced read-only by its runtime: no edit or write, only read-only git commands in the shell, no secret files, no subagents. The separate copy still protects the evidence.
+  - **Fresh:** a headless agent keeps its session between requests and continues its folder's last session when it starts. Give each fresh call a new name and a new copy, and stop it with `tailbus @<name> --stop` when its call is done.
 
 Use the bindings your user names instead, when they name them. If either can't be reached, ask your user whether to go on with one, and say so in the report. Don't give either reviewer your reasoning or this conversation.
 
@@ -47,7 +50,7 @@ Give both the same brief, with the parts they share first, in this order: the ro
 - **Role:** "You are the reviewer for this change. Find what is wrong."
 - **The checks below,** plus the repository's own.
 - **The lenses:** each one's id, what's wrong in it (`criteria`) and what blocks (`blocker`).
-- **Reading:** a few read-only tool calls, only to confirm or rule out a specific suspicion. The pack and the diff are the review's main input. Nothing enforces a number, so the report gives the calls each made.
+- **Reading:** a few read-only tool calls, only to confirm or rule out a specific suspicion. Don't edit, write or run anything that changes files. The pack and the diff are the review's main input. Nothing enforces a number, so the report gives the calls each made.
 - **Answer every lens and every check,** with findings, or with what you checked and found sound.
 - **A defect that depends on state counts** when you give the sequence of events that triggers it.
 - **The answer:** a list of findings. Each has the lens and the check it falls under, or "other"; blocker or non-blocker; `file:line`; the evidence; and whether it's a fact or a judgment call. No findings is a valid answer.
@@ -76,7 +79,7 @@ Evidence settles whether a finding is a defect, not a reading of it, and not you
 - **Sort each finding:**
   - **behavior:** a claim about what the code does, which a test can show;
   - **advice:** a claim about wording, naming, structure, scope or design that no test can show. Advice is never a defect: it never blocks and never sets a lens waiting. It goes to your user as advice, to take or leave.
-- **Send each behavior finding to a fresh checker** from the family that didn't raise it: GLM's findings to Opus, Opus's to GLM. A finding both raised goes to Opus. That's one call per family, fresh and in parallel, each working in the copy with tools to read, write and run: a subagent for Opus, and a new headless agent started from the copy for GLM. Give it the context pack, the diff and its findings. With no behavior findings, skip this step.
+- **Send each behavior finding to a fresh checker** from the family that didn't raise it: GLM's findings to Opus, Opus's to GLM. A finding both raised goes to Opus. That's one call per family, fresh and in parallel, each working in the copy with tools to read, write and run: a subagent for Opus, and a new headless agent, under a new name, started from the copy for GLM. Give it the context pack, the diff and its findings. With no behavior findings, skip this step.
 - **For each finding, the checker writes the smallest test that fails at the head if the finding is right:** a unit or integration test in the repository's own framework, a probe script, or a benchmark for a hot-path cost. It runs only that test, not the whole suite, and gives each command and its output. Each finding's test goes in a file of its own, named for the finding, so it can be kept or dropped alone. Then:
   - **at the head:** does it fail the way the finding says?
   - **after the smallest fix:** the checker makes the smallest change that should fix it, runs the test again, and reverts the change. A test that still fails isn't testing this defect.
@@ -125,7 +128,7 @@ Give your user:
 - what your user chose for each (fix now, ticket, leave, another try), and which tests were kept;
 - each lens's outcome (waiting, confirmed, or not checked, and why), and the labels set;
 - for a review after fixes, which earlier defects still stand;
-- the model and effort each reviewer and checker actually ran on, and the tokens, tool calls and test runs each used;
+- the model and effort each reviewer and checker actually ran on, and the tokens, tool calls and test runs each used, where known: a subagent's come with its result, and a headless Telchar agent's tokens and tool calls aren't reported through tailbus, so say they're unavailable for it;
 - what wasn't checked.
 
 Label reviewers and checkers as AI agents, for example "Reviewer (AI agent), GLM".
