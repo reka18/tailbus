@@ -14,7 +14,16 @@
 //! any token, so it's the file to keep from agents' tools.
 //! Each connection is one client: the first token it uses is the only one
 //! it can use.
+//!
+//! So the owner's token alone doesn't make a client the owner. The daemon
+//! asks the kernel which process opened the connection, and walks up its
+//! parents: a process inside a live agent session (the session's app, or
+//! anything it started) gets only that agent's authority, whichever token
+//! it signs with. A person's terminal, outside every session, keeps the
+//! owner's. That covers an agent's own commands, not a process of the
+//! same user outside every session's process tree.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -207,14 +216,31 @@ pub fn no_token() -> String {
     )
 }
 
+/// Where a client runs, which says whose authority it may have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Around {
+    /// Outside every agent's session, as a person's terminal is.
+    Nobody,
+    /// Inside this agent's session: its app's process, or one it started.
+    Session(String),
+    /// The kernel didn't say which process it is.
+    Unknown,
+}
+
 /// Lets in `req`, signed with `token`, on a connection already tied to
 /// `bound`: returns who's asking, or None for what needs no token. The
 /// first token a connection uses ties it to that client.
+///
+/// The owner's token counts as the owner's only from outside every agent's
+/// session (`around`, asked only then). From inside one it counts as that
+/// agent's, so a command an agent's session runs as the user has only that
+/// agent's authority, whatever it read to sign with.
 pub fn admit(
     secret: &Secret,
     token: Option<&str>,
     req: &Request,
     bound: &mut Option<Scope>,
+    around: impl FnOnce() -> Around,
 ) -> Result<Option<Scope>> {
     if needs_no_token(req) {
         return Ok(None);
@@ -222,18 +248,84 @@ pub fn admit(
     let Some(token) = token else {
         bail!("{}", no_token());
     };
-    let Some(scope) = secret.scope_of(token) else {
+    let Some(mut scope) = secret.scope_of(token) else {
         bail!(
             "this client's token isn't this bus's: it was made with another secret. Restart \
              the client"
         );
     };
+    let mut inside = None;
+    if scope == Scope::Owner {
+        match around() {
+            Around::Nobody => {}
+            Around::Session(agent) => {
+                scope = Scope::Agent(agent.clone());
+                inside = Some(agent);
+            }
+            Around::Unknown => bail!(
+                "the {APP_NAME} daemon can't tell which process this client is, so it can't \
+                 act as the bus's owner"
+            ),
+        }
+    }
     if let Some(was) = bound.as_ref().filter(|b| **b != scope) {
         bail!("this connection is {was}'s: {scope} needs one of its own");
     }
-    allowed(&scope, req)?;
+    allowed(&scope, req).map_err(|e| match &inside {
+        Some(agent) => anyhow!(
+            "{e}. This command runs inside {agent}'s session, so it has only {agent}'s \
+             authority. Run it in a terminal of your own"
+        ),
+        None => e,
+    })?;
     *bound = Some(scope.clone());
     Ok(Some(scope))
+}
+
+/// Which agent's session, if any, process `pid` runs in: the agent whose
+/// app process (a key of `sessions`) is `pid` or one of its ancestors.
+pub fn session_around(pid: Option<u32>, sessions: &HashMap<u32, String>) -> Around {
+    let Some(mut pid) = pid else {
+        return Around::Unknown;
+    };
+    // A chain this long is a loop, or something else gone wrong.
+    for _ in 0..256 {
+        if let Some(agent) = sessions.get(&pid) {
+            return Around::Session(agent.clone());
+        }
+        match parent_pid(pid) {
+            Some(parent) if parent > 1 && parent != pid => pid = parent,
+            _ => return Around::Nobody,
+        }
+    }
+    Around::Unknown
+}
+
+/// The parent of process `pid`, if it's still there.
+#[cfg(target_os = "macos")]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (got == size).then_some(info.pbi_ppid)
+}
+
+/// The parent of process `pid`, if it's still there.
+#[cfg(not(target_os = "macos"))]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the command's name, which can hold anything, in parentheses:
+    // the state, then the parent.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Whether `scope` may make `req`. An agent acts only as itself, sees only
@@ -329,6 +421,78 @@ mod tests {
         for d in [dir, other] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn a_process_is_inside_the_session_of_its_nearest_agent_ancestor() {
+        let me = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        assert_eq!(parent_pid(me), Some(parent));
+        // A child of this process, two steps below this process's parent.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let kid = child.id();
+        let sessions = |pairs: &[(u32, &str)]| -> HashMap<u32, String> {
+            pairs.iter().map(|(p, a)| (*p, a.to_string())).collect()
+        };
+        let around = |map: &HashMap<u32, String>| session_around(Some(kid), map);
+        assert_eq!(around(&sessions(&[])), Around::Nobody);
+        assert_eq!(
+            around(&sessions(&[(parent, "api")])),
+            Around::Session("api".into())
+        );
+        // The nearest one wins.
+        assert_eq!(
+            around(&sessions(&[(parent, "api"), (me, "web")])),
+            Around::Session("web".into())
+        );
+        assert_eq!(
+            around(&sessions(&[(kid, "sim"), (me, "web")])),
+            Around::Session("sim".into())
+        );
+        // Process 1 is everyone's ancestor, so it's never taken as one.
+        assert_eq!(around(&sessions(&[(1, "api")])), Around::Nobody);
+        assert_eq!(session_around(None, &sessions(&[])), Around::Unknown);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn the_owners_token_counts_as_the_owners_only_outside_every_session() {
+        let dir = dir();
+        let s = Secret::load_or_make(&dir).unwrap();
+        let owner = s.token(&Scope::Owner);
+        let rm = Request::AgentRemove { name: "web".into() };
+        let as_owner = |req: &Request, around: Around| {
+            let mut bound = None;
+            admit(&s, Some(&owner), req, &mut bound, || around).map(|_| bound)
+        };
+        assert_eq!(as_owner(&rm, Around::Nobody).unwrap(), Some(Scope::Owner));
+        let e = as_owner(&rm, Around::Session("api".into())).unwrap_err();
+        assert!(e.to_string().contains("inside api's session"), "{e}");
+        assert!(as_owner(&rm, Around::Unknown).is_err());
+        // Inside a session, it acts as that agent and no other.
+        let inbox = |agent: &str| Request::Inbox {
+            agent: agent.into(),
+        };
+        assert_eq!(
+            as_owner(&inbox("api"), Around::Session("api".into())).unwrap(),
+            Some(Scope::Agent("api".into()))
+        );
+        assert!(as_owner(&inbox("web"), Around::Session("api".into())).is_err());
+        // An agent's own token is never asked about, nor widened.
+        let mut bound = None;
+        let api = s.token(&Scope::Agent("api".into()));
+        let asked = std::cell::Cell::new(false);
+        let got = admit(&s, Some(&api), &inbox("api"), &mut bound, || {
+            asked.set(true);
+            Around::Nobody
+        });
+        assert_eq!(got.unwrap(), Some(Scope::Agent("api".into())));
+        assert!(!asked.get());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -173,6 +173,50 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(uid)
 }
 
+/// The process that opened `stream`, if the kernel says.
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+/// The process that opened `stream`, if the kernel says.
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && pid > 0).then_some(pid as u32)
+}
+
+/// Elsewhere the kernel isn't asked, and nothing is let in as the owner.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn peer_pid(_stream: &UnixStream) -> Option<u32> {
+    None
+}
+
 struct Conn {
     reader: BufReader<UnixStream>,
     out: UnixStream,
@@ -339,6 +383,9 @@ fn parse(line: &str) -> Result<(Request, Option<String>)> {
 }
 
 fn serve_conn_as(bus: &Bus, stream: UnixStream, gate: Gate) -> Result<()> {
+    // The process on the other end, as the kernel says: what tells a
+    // person's command from one an agent's session ran.
+    let peer = peer_pid(&stream);
     let mut conn = Conn {
         reader: BufReader::new(stream.try_clone()?),
         out: stream,
@@ -354,17 +401,20 @@ fn serve_conn_as(bus: &Bus, stream: UnixStream, gate: Gate) -> Result<()> {
             }
         };
         let served = match gate {
-            Gate::Socket(secret) => auth::admit(secret, token.as_deref(), &req, &mut bound)
-                .and_then(|scope| crate::door::check_main(bus, &req).map(|()| scope))
-                .and_then(|scope| match (scope, req) {
-                    // An agent sees only its own part of a thread.
-                    (Some(Scope::Agent(agent)), Request::Thread { id, .. }) => {
-                        Ok(conn.write(&Thread {
-                            entries: bus.thread_of(&agent, &id)?,
-                        })?)
-                    }
-                    (_, req) => serve_one(bus, &mut conn, req),
-                }),
+            Gate::Socket(secret) => {
+                let inside = || auth::session_around(peer, &bus.session_pids());
+                auth::admit(secret, token.as_deref(), &req, &mut bound, inside)
+                    .and_then(|scope| crate::door::check_main(bus, &req).map(|()| scope))
+                    .and_then(|scope| match (scope, req) {
+                        // An agent sees only its own part of a thread.
+                        (Some(Scope::Agent(agent)), Request::Thread { id, .. }) => {
+                            Ok(conn.write(&Thread {
+                                entries: bus.thread_of(&agent, &id)?,
+                            })?)
+                        }
+                        (_, req) => serve_one(bus, &mut conn, req),
+                    })
+            }
             Gate::Door(door) => crate::door::check(bus, door, req).and_then(|req| match req {
                 Request::Thread { id, .. } => Ok(conn.write(&Thread {
                     entries: bus.thread_of(door, &id)?,
@@ -1199,6 +1249,94 @@ mod tests {
         assert!(client(&Request::Agents).is_ok());
         let e = client(&Request::AgentRemove { name: "web".into() }).unwrap_err();
         assert!(e.to_string().contains("only the bus's owner"), "{e}");
+    }
+
+    /// The test's process runs inside `agent`'s session while the result
+    /// lives: its parent is taken as the session's app.
+    fn inside_a_session(r: &Rig, agent: &str) -> u64 {
+        let claim = crate::bus::Claim {
+            session: "s-inside",
+            client_pid: std::os::unix::process::parent_id(),
+            ..Default::default()
+        };
+        r.bus.hold(agent, &claim).unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_owners_token_from_inside_an_agents_session_is_only_that_agents() {
+        let r = rig();
+        r.bus.db().add_agent("web", 1).unwrap();
+        r.bus.db().add_agent("other", 1).unwrap();
+        let id = r.ask("web", "api");
+        let side = r.ask("web", "other");
+        let owner = r.owner();
+        let held = inside_a_session(&r, "api");
+        // No owner-only action: not changing agents, not the events.
+        for req in [
+            json!({ "op": "agent_add", "name": "new" }),
+            json!({ "op": "agent_remove", "name": "web" }),
+            json!({ "op": "agent_move", "from": "web", "to": "www" }),
+            json!({ "op": "tail", "after": 0 }),
+        ] {
+            refused(&r.call(req, Some(&owner)), "inside api's session");
+        }
+        // Not acting as another agent, nor reading another's messages.
+        refused(
+            &r.call(json!({ "op": "inbox", "agent": "web" }), Some(&owner)),
+            "it can't act as web",
+        );
+        // A whole thread is cut to api's part, and one it isn't in is gone.
+        let got = ok(&r.call(json!({ "op": "thread", "id": id }), Some(&owner))).clone();
+        assert_eq!(got["entries"].as_array().unwrap().len(), 1);
+        refused(
+            &r.call(json!({ "op": "thread", "id": side }), Some(&owner)),
+            "api has no message",
+        );
+        // What api may do itself still works.
+        ok(&r.call(json!({ "op": "agents" }), Some(&owner)));
+        ok(&r.call(json!({ "op": "inbox", "agent": "api" }), Some(&owner)));
+        let names: Vec<String> = r
+            .bus
+            .db()
+            .agents()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert!(names.contains(&"web".to_string()), "{names:?}");
+        // Once that session ends, the same command is a person's again.
+        r.bus.release("api", held);
+        ok(&r.call(json!({ "op": "agent_add", "name": "new" }), Some(&owner)));
+        let whole = ok(&r.call(json!({ "op": "thread", "id": side }), Some(&owner))).clone();
+        assert_eq!(whole["entries"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_person_outside_every_session_keeps_the_owners_authority() {
+        let r = rig();
+        r.bus.db().add_agent("web", 1).unwrap();
+        // Sessions here, none of them around this process.
+        for (agent, pid) in [("api", 1), ("web", u32::MAX - 7)] {
+            let claim = crate::bus::Claim {
+                session: agent,
+                client_pid: pid,
+                ..Default::default()
+            };
+            r.bus.hold(agent, &claim).unwrap().unwrap();
+        }
+        let owner = r.owner();
+        ok(&r.call(json!({ "op": "agent_add", "name": "new" }), Some(&owner)));
+        ok(&r.call(
+            json!({ "op": "agent_move", "from": "new", "to": "newer" }),
+            Some(&owner),
+        ));
+        ok(&r.call(
+            json!({ "op": "agent_remove", "name": "newer" }),
+            Some(&owner),
+        ));
+        ok(&r.call(json!({ "op": "inbox", "agent": "web" }), Some(&owner)));
+        let id = r.ask("web", "api");
+        ok(&r.call(json!({ "op": "thread", "id": id }), Some(&owner)));
     }
 
     #[test]

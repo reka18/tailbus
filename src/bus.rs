@@ -743,6 +743,20 @@ impl Bus {
         }
     }
 
+    /// The app process of each live session here, with the agent it is:
+    /// what holds the agent's name, and what waits for its messages.
+    /// Process 1, everyone's ancestor, is never one.
+    pub fn session_pids(&self) -> HashMap<u32, String> {
+        let live = lock(&self.live);
+        let holders = live.holders.iter().map(|(a, h)| (h.client_pid, a));
+        let waiters = live.waiters.iter().map(|(a, w)| (w.client_pid, a));
+        holders
+            .chain(waiters)
+            .filter(|(pid, _)| *pid > 1)
+            .map(|(pid, a)| (pid, a.clone()))
+            .collect()
+    }
+
     pub fn release(&self, agent: &str, token: u64) {
         let mut live = lock(&self.live);
         if live.holders.get(agent).is_some_and(|h| h.token == token) {
