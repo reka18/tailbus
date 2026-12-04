@@ -38,7 +38,7 @@ Gather all of this with commands, not with a model.
 Start each fresh, so it holds only what you send it:
 
 - **Opus on medium:** a subagent, with the Agent tool's `model` set to Opus and medium effort, and only read-only tools.
-- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless --model <glm model>`, run from a checkout of the head (make the copy step 3 describes now, and use it), and asked with `tailbus call <name>@<machine>`. A headless agent takes one request at a time and keeps its session between them, so start a new one for each fresh call, and stop it with `tailbus @<name> --stop` when its call is done.
+- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless -m <glm model>`, run from a checkout of the head (make the copy step 3 describes now, and use it), and asked with `tailbus call <name>@<machine>`. A headless agent takes one request at a time and keeps its session between them, so start a new one for each fresh call, and stop it with `tailbus @<name> --stop` when its call is done.
 
 Use the bindings your user names instead, when they name them. If either can't be reached, ask your user whether to go on with one, and say so in the report. Don't give either reviewer your reasoning or this conversation.
 

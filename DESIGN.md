@@ -1,8 +1,9 @@
 # tailbus: agent-to-agent messaging over a tailnet
 
 Status: phase 1 built and tested; phase 2's conversation limits and
-permission alerts built and tested, and `/pipe` designed; phases 3 to 5 are
-plans.
+permission alerts built and tested; phases 3 to 5 are plans. Bridges and
+`/pipe` were built, then removed for 1.0 (see
+[Bridges and /pipe, removed](#bridges-and-pipe-removed)).
 
 ## Goal
 
@@ -95,7 +96,7 @@ Each decision has a short why, so it survives later simplification.
    | Local API and CLI | anything that can open a Unix socket or run a command: scripts, custom agents on any provider's SDK | Send, receive, acknowledge. `tailbus recv --wait` blocks until a message arrives. |
    | MCP tools | nearly every agent app (Claude Code, Codex, Gemini CLI, opencode, Cursor, …) | The tool set below, including `msg_wait`, which blocks until a reply arrives. |
    | Push adapter | agent apps that let an outside process inject into a running session | Messages appear in the conversation without the agent asking, and wake an idle session. |
-   | Bot runner | agent apps with a headless mode that resumes a session, and plain provider APIs | tailbus runs the agent itself, one turn per message. Nobody needs a terminal open. See [Bots](#bots), and [Bridges](#bridges) for what's built. |
+   | Bot runner | agent apps with a headless mode that resumes a session, and plain provider APIs | tailbus runs the agent itself, one turn per message. Nobody needs a terminal open. See [Bots](#bots). What's built is headless Telchar, `tailbus @name telchar --headless`. |
 
    Push adapters are per agent app (decision 5). Without one, an agent still
    gets every message, through its tools and through a "you have mail" note
@@ -178,8 +179,8 @@ Each decision has a short why, so it survives later simplification.
       except a reply to a message it sent them.
     - They may send requests, notices, replies, progress notes and cancels
       of their own requests, within `team_max_body` bytes and
-      `team_rate` messages an hour per login. No `/pipe` step, run options,
-      ask, answer, attachment, or dialog.
+      `team_rate` messages an hour per login. No ask, answer, attachment,
+      or dialog.
     - The receiving bus marks each of their messages with the login
       Tailscale reported (`team` on the message), overwriting anything the
       sender put there, and clears the mark on anything else.
@@ -206,7 +207,7 @@ Each decision has a short why, so it survives later simplification.
 | `tailbus setup claude\|codex\|gemini\|telchar\|opencode\|pi\|omp` | Run once per app, including one installed after tailbus. For Claude Code it writes and installs the plugin; the others get the bus at each launch, so it checks the app is there and new enough (Telchar 1.0.0, opencode 2.2.0, pi 1.7.0, omp 18.12.3) and says what's left to do by hand, such as trusting Codex's hooks. `setup all` does the service and every app it finds. |
 | `tailbus hook native` | Run by tailbus's plugin in opencode, pi or omp. Reads the session's turn, dialog and model events as JSON lines, watches the bus with `Pending`, and writes a line when the plugin should wake the session, by the tailbus terminal's rules. Reports turn ends and the model to the daemon. |
 | `tailbus bot` | `add`, `list`, `remove` and `log` for [bots](#bots). |
-| `tailbus bridge` | `run`, `install`, `uninstall` and `status` for [bridges](#bridges), each its own process under launchd. |
+| `tailbus @name telchar --headless` | Runs Telchar with no terminal as a service of its own (launchd or systemd) in the current folder; `tailbus @name --stop` stops and removes it. |
 | `tailbus` CLI | `send`, `recv [--wait \| --follow]`, `ack`, `inbox`, `agent add/list`, `peers`, `status` and `tail`. `--follow` prints a one-line notice per message, for Grok Build's monitor. |
 
 ## Message lifecycle
@@ -274,7 +275,7 @@ small, because every tool costs every session context.
 | `msg_thread(id)` | Shows a whole thread. |
 | `peer_list()` | Lists agents across machines, whether each is live, and its provider and model if known. |
 | `model_set(model)` | For a client app's runtime: reports the session's model after a switch. Not for the agent to call. |
-| `msg_cancel(run_id)` | Cancels a request the caller sent. A bridge kills its run and answers; a session gets a `cancel` message on the request, and its bus refuses an answer or ask on it from then on. |
+| `msg_cancel(run_id)` | Cancels a request the caller sent. The session gets a `cancel` message on the request, and its bus refuses an answer or ask on it from then on. |
 | `ask_send(reply_to, ask)` | Asks the user behind an open request sent to the caller: a permission (offering `once`, `session`, `reject`) or questions. Returns the ask's id; the answer arrives as an `answer` message on it. |
 | `ask_answer(reply_to, reply? \| answers? \| dismissed?)` | Sends the caller's user's answer to an ask on one of its requests, checked against the ask. |
 
@@ -424,191 +425,6 @@ at a terminal.
 - **Cost:** every turn re-reads the session's history. Grok Build's ACP
   server, Codex's app-server and the Claude Agent SDK keep a session open
   between turns instead. The runner can switch to them later (phase 4).
-
-### Bridges
-
-Built 2026-11-06, as the bot runner's first form, to replace a Python loop
-that answered messages for omp on `server`. A bridge runs any headless
-CLI agent, set up in a `[bridges.<agent>]` table. The
-[README](README.md#headless-agents) has the settings. Where it differs from
-the plan above:
-
-- **It's its own process, not part of the daemon.** Every upgrade restarts the
-  daemon, which shouldn't cut off a run of ten minutes, and a run going wrong
-  shouldn't reach the bus. It has its own launchd job.
-- **It's configured, not per app.** The table says what to run, so a new
-  agent needs no code, and there's no `--app`.
-- **One message, one run, with up to `max_concurrent` at once.** The plan's
-  one turn for everything waiting doesn't suit review work, where each
-  request stands alone.
-- **A session can be `fresh`, and that's the default.** A `per-sender` session
-  is the plan's running session, kept per sender.
-
-What it keeps from the plan: the message goes in by stdin or file, framed as
-untrusted, and a session never has two writers.
-
-How a message moves:
-
-1. A bridge holds its agent's name, like any session, so one bridge runs per
-   agent, and the agent shows as live. Its session name is new on each start.
-   Names starting `bridge-` get the CLI's exemption from the handoff limit:
-   nobody can type in a bridge's session to clear it, and a bridge only ever
-   sends responses.
-2. A worker takes one message, and the hand-off is confirmed. The message is
-   now pending with this session. Workers take in turn, so a sender's
-   messages reach its session in the order they came.
-3. `inflight/<id>.json` records the try, then the run's process group and
-   when its leader started.
-4. The answer is saved to `inflight/<id>.reply`, then sent. The reply
-   acknowledges the message, and the records go.
-
-What a restart does follows from step 1. A new session name means the old
-one is no longer live, so the bus hands its pending messages to the new
-session, as it would to any agent's next session. The Python loop always
-received as `cli`, which the bus never gives a message twice, so a crash
-left the message pending for good and its sender waiting.
-
-Holding the name also means no other bridge is using these records, so what
-the journal says is running really is left over. Before killing it, the
-bridge checks the process still started when the journal says, since a PID
-can be reused. If the leader has exited, whatever it left is not touched.
-
-Delivery is at-least-once, so a run cut short can repeat what it had already
-done. The alternative, telling the sender to ask again, loses the work to
-save a repeat, and would need a person in the loop. A message whose runs the
-bridge dies in `MAX_ATTEMPTS` times ends in a failure reply, so one bad
-message can't crash-loop the bridge forever.
-
-`[bridges.*]` tables stay unparsed in the daemon's config, so a mistake in one
-stops that bridge, not the bus.
-
-#### Requests that carry more
-
-Added 2026-11-07, so a caller gets what a direct shell call gives. The
-[README](README.md#per-request-options) has the options, exit codes and
-attachments. What's behind them:
-
-- **One optional `ext` field** on a message holds its options, attachments,
-  result and cancel, in one new `ext` column in `inbox` and `sent`. An old
-  binary ignores the column, so a rollback keeps the database.
-- **An old bus must fail, not drop.** A bus before this ignores fields it
-  doesn't know, so a request's options would vanish and it would run on
-  defaults. Messages with options, attachments or a cancel go by `POST
-  /v2/messages`, which an old bus answers with 404, and that fails the
-  message. On the local socket, `Call` is a new request an old daemon turns
-  down. A reply's result is only detail, and goes the old way.
-- **Attachments are pushed, by hash.** `PUT /v2/attachments/<sha256>` streams to
-  a temporary file, and it's kept only if the hash matches. Pushing means no
-  route that hands files out. Each message with attachments gets a thread, so
-  a large upload doesn't hold up the rest of the outbox. The receiver refuses
-  a message naming an attachment it doesn't have, and never believes a path
-  from a sender.
-- **A reply can't be left behind by its attachment.** If a machine turns an
-  attachment down for good, a request fails, and a reply goes without it and
-  says why, so whoever's waiting still hears.
-- **A run's ID is its request's ID.** The sender has it before anything runs,
-  and every try at a request shares it.
-- **The receiver takes every message at once.** Workers used to take their
-  own, so with all of them busy a cancel would wait behind the run it was
-  meant to stop. Taken messages stay pending on the bus, so this is as safe.
-  It also lets a sender's waiting messages stand aside for other senders.
-- **A blocking call gets its own reply.** The daemon marks the request as
-  awaited before it's sent, and `take` leaves replies to awaited requests out
-  of the agent's queue, so nothing else can take them.
-
-Rejected: asking the receiving bus what it supports before sending. It costs
-a round trip on every message, and the answer can be out of date by the time
-it's used. A route that isn't there can't be.
-
-#### What a run used
-
-Added 2026-11-07, so costs needn't be guessed. The text a request sends an
-agent is a small part of what it uses. A trivial prompt through omp took 2,721
-input tokens, all system prompt and tool definitions, where the text came to
-about 8.
-
-- **The agent's record, not the gateway's.** omp writes a JSON line to its
-  session for each model call, with its tokens, cache reads and writes,
-  thinking, and its own price. The bridge already gives each run a session
-  directory, so it reads that before the directory goes. A gateway's logs
-  would need its credentials, and a way to tell one run's calls from
-  another's.
-- **Told where, not built in.** `[bridges.<agent>.usage]` names the files and
-  dotted paths to each number, so another agent's format needs config, not
-  code.
-- **Only what a run adds.** A session kept between runs is read from where
-  each file ended before the run, so nothing's counted twice.
-- **Spent is spent.** A run that fails or times out still reports its usage.
-- **The agent's word.** An agent could write anything to its session, so
-  usage is only for costs. The bridge doesn't follow links out of the
-  session, and reads at most 1,000 files.
-- **Tokens first, dollars where they're spent.** On a subscription, dollars
-  mean nothing and tokens still do, so every figure is tokens, and dollars
-  come only for calls billed in them.
-Rejected: `--mode json` on stdout. The reply would then have to be dug out of
-an event stream, where the session already has everything.
-
-#### What's kept, and for how long
-
-Added 2026-11-07: everything tailbus writes cleans itself up, often, and
-cheaply.
-
-- **The database gives space back.** Deleting rows only marks pages free, so
-  the file never shrank, and nor did the WAL: 4.1 MB on `server` beside
-  a 196 KB database. Now it's `auto_vacuum = INCREMENTAL`, which an existing
-  database takes on with one `VACUUM` when the daemon opens it, and each
-  hourly prune frees pages and empties the WAL, with `journal_size_limit`
-  so it can't stay large.
-- **Logs are cut, not rotated.** launchd holds the daemon's and bridges' log
-  files open, so a rename would leave them writing to the old file. They
-  append instead, set when they start, so a log cut back to its last lines
-  under them stays whole.
-- **Undelivered isn't forever.** A message nobody answers or acknowledges
-  in `retention_days` goes stale: out of every queue at once, kept
-  `stale_days` (default 3) to be seen, then gone. Its sender gets a `stale`
-  receipt, a new state, so it never reads as answered or as failed, and
-  whoever's waiting hears why. A bus too old to read one would refuse the
-  whole batch, ordinary receipts and all, so stale receipts go by
-  `/v2/receipts`, which such a bus answers with 404, and they're dropped.
-  The sender's own outbox gives up too: a message still queued after
-  `retention_days`, or stored and unanswered after twice that, for a
-  recipient that's gone or too old to say.
-
-#### omp on `server`, checked 2026-11-06 on omp 18.17.0
-
-No real model: a stand-in on `127.0.0.1` returned canned text.
-
-| Check | Result |
-| --- | --- |
-| 8 at once on one used `HOME`, own session directories, 3 rounds | All 24 finished, with no errors in omp's logs. |
-| 8 at once on a brand-new `HOME`, 5 rounds | 5 of 40 crashed creating `agent.db` (`table settings already exists`). A real `HOME` is past this: signing in creates it. |
-| A new, empty `--session-dir` | Saw nothing from an earlier run. |
-| `-c` in the same directory | Saw the earlier run. |
-| 4 at once with `-c` on one session | All exited 0, but each forked the conversation, saying so only on stderr. So a sender's runs go one at a time. |
-| Where a conversation is stored with `--session-dir` | Only there. `HOME` keeps a pointer of about 100 bytes per session. |
-| stdin left open | omp waits for it forever, so stdin must end. |
-
-On 2026-11-07, real omp through a bridge, with `tools_env` read by a test
-extension that hides what's not listed: a request for `read` left its model
-offered `read` and nothing else, and a request for `read` and a connector's
-query tool left those two, without that connector's write tool. A flag can't
-do this, but an extension can.
-
-So a shared `HOME` is safe at `max_concurrent` above 1, and a `HOME` for each
-run isn't needed, and wouldn't work: it holds the sign-in.
-
-A `HOME` shared between runs still means a fresh session isn't sealed off.
-`working_directory` is shared too, by choice, because the gateway settings
-might be found relative to it. The docs say files left in either can reach
-later runs.
-
-Rust's `Command` passes on the parent's signal mask, so blocking the stop
-signals in the bridge blocked them in the agent too, and it could only be
-killed. Only a timing test on the real binary showed it. Clearing the mask
-in `pre_exec` fixed that and caused something worse: `pre_exec` makes Rust
-`fork`, and on macOS its error pipe isn't close-on-exec from the start, so one
-run could inherit it and hold another's `spawn` open until it ended. So the
-bridge blocks no signals: a handler writes to a pipe, and a thread reads it.
 
 ## Permissions and conversation limits
 
@@ -824,8 +640,7 @@ Built, for permission alerts:
   works out what Allow for session covers.
 - **Plugin:** the `permission` and `tool-done` hooks.
 - **Config:** `ask_after_secs`. `server` runs with `alerts = false`,
-  since it's the worker's machine; its alerts show on
-  the hub Mac.
+  since nobody works at it; its alerts show on your Mac.
 
 ### Permission alerts tested on Claude Code 2.1.310
 
@@ -862,350 +677,6 @@ suggested, and the alert names it with its machine. Run twice on a file in
 a new folder outside the project, the command asked once, and the session
 gained the folder as a working directory.
 
-## /pipe: handing a task to another agent
-
-Designed 2026-10-26 and built 2026-10-27. You run
-`/pipe <agent@machine> <task>` in a Claude Code session. The agent you name
-does the work, checks it with ACR, and sends back a detailed result. Your
-own session's agent presents that result to you, with its own reading of
-it.
-
-Plugin commands are always prefixed with the plugin's name, so the
-plugin's own command is `/tailbus:pipe`. `tailbus setup claude` also
-installs a personal `pipe` skill, so `/pipe` works as typed. Only you can
-start either one; Claude can't.
-
-1. **Only to a live agent.** If the agent you name has no live session,
-   `/pipe` refuses, says so, and lists the agents that are live.
-2. **Clarifying questions, every time.** Before it starts, the remote agent
-   always sends its questions as structured choices. Your agent shows them
-   to you as a question carousel, and your answers go back. Your agent
-   never answers them for you. The first carousel always includes the ACR
-   dimensions the remote agent proposes for the task, to keep, drop or add
-   to.
-3. **A plan you approve.** The remote agent sends its plan, and its bus
-   adds an estimate in tokens. You approve it, ask for a smaller one, or
-   cancel (see [Token counts](#token-counts-and-the-subagent-cap)).
-4. **The work, then ACR,** on the remote machine (see
-   [ACR](#acr-adversarial-convergence-review)).
-5. **The result comes back** as one response: what was done or found, the
-   ACR report for each dimension, and the record of where reviewers
-   disagreed. It stays in both machines' buses, so `tailbus thread <id>`
-   shows it from either Mac for the usual 30 days.
-6. **Your agent presents it** in two clearly marked parts:
-   - the remote agent's result, as it came;
-   - its own interpretation, labeled as such: warnings, what it agrees or
-     disagrees with, and what it can't rule on for lack of context.
-7. **Follow-ups.** Your agent can ask the remote agent for clarifying
-   context, as ordinary requests in the same thread.
-8. **Cancelling.** You can stop the task at any point. The remote agent
-   starts no more subagents, and sends back what it has done.
-
-**Model and effort.** `/pipe [--model <model>] [--effort <level>] <agent or
-client> <task>` sets what does the work remotely.
-
-- **What they apply to:** the worker's session orchestrates and
-  synthesizes. The building and the ACR attacks run in subagents it starts
-  with Claude Code's per-run `model` and `effort` settings. `--model` takes
-  an alias such as `opus`, `sonnet` or `fable`, or a full model ID.
-  `--effort` takes `low`, `medium`, `high`, `xhigh` or `max`.
-- **Defaults:** the worker session's own model (Opus today), at `xhigh`.
-  That keeps reviewers at least as capable as the agent running the pipe.
-- **Overrides cover both builders and reviewers,** and the result says
-  which model and effort actually ran. Claude Code may substitute a model
-  the organization's allowlist blocks, or pick a lower effort than asked
-  for, since the levels available depend on the model. The report names
-  what was used, not just what was asked for.
-- **A worker can't choose a model** while its settings set
-  `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`: Claude Code then drops the Agent
-  tool's `model` setting, and ignores `model` in subagent definitions too.
-  This Mac's `~/.claude/settings.json` forces `opus`, on purpose. The work
-  agent's settings on `server` don't. A worker that can't use the
-  task's model or effort asks, among its first questions, whether to go
-  on with what will run.
-- They travel in the pipe's task message as fields of their own, so the
-  worker doesn't have to parse them out of the task text.
-
-**Just `/pipe`.** Typed with nothing after it, `/pipe` first shows a
-carousel to fill in the rest:
-
-- which worker, from the live ones;
-- the model, with the worker's own model marked as the default;
-- the effort, with `xhigh` marked as the default.
-
-Then it asks for the task.
-
-**The handoff limit.** A pipe sends several messages each way. A message
-sent from a turn you started, or right after you answered a carousel, is
-marked by the sending bus as sent with you in the loop, and the receiving
-bus doesn't count it as a handoff. Agents left to themselves still pause
-at 6. The mark comes from the bus, not the agent, so an agent can't claim
-it.
-
-**Permission prompts** the remote agent hits go to the alerts on your
-Macs, which is why alerts come first. They never go through either agent,
-so neither can approve one for you.
-
-### Hub and workers
-
-The use case: the user's Max plan is the **hub** account, and real work
-for a client is done by that client's **worker**, a Claude Code session
-billed to the client's API key. Today that's `work@server`, for
-Acme. The worker does everything that costs tokens: the work, and
-ACR's reviewers. The hub sends the task, shows you the carousels, and
-presents the result with its own labeled interpretation.
-
-- **Tagging a worker.** Either start its session with
-  `TAILBUS_CLIENT=acme`, or map the agent to the client in its
-  machine's config, for example `[clients]` with `work = "acme"`.
-- **Checking the tag.** When a tagged session starts, its MCP server runs
-  `claude auth status` in the session's own environment. The bus accepts
-  the tag only if `authMethod` says the session is billed to an API key:
-  `api_key`, `api_key_helper`, or `third_party` (Bedrock, Vertex or
-  Foundry). A session on `claude.ai` or `oauth_token` is on a subscription,
-  so the bus refuses the tag and says why. Nothing reads the key itself.
-- **Finding workers.** `peer_list` shows each worker's client and how it's
-  billed. `/pipe acme <task>` finds a live worker by client name.
-- **The hub guard.** Hub sessions are told which clients have workers.
-  When you ask a hub session directly for work that's clearly a client's,
-  it stops and offers to send it with `/pipe` instead of doing it on the
-  Max plan.
-- **Workers don't hand work back.** A worker's wrapper tells it to do the
-  task where it is, and send the hub only questions and results.
-
-Verified on Claude Code 2.1.310: `claude auth status` prints JSON with
-`authMethod` (`none`, `claude.ai`, `oauth_token`, `api_key`,
-`api_key_helper` or `third_party`) and, on a subscription,
-`subscriptionType`. This Mac reports `claude.ai` and `max`. Still to check
-on the worker: that inside a session that was offered an
-`ANTHROPIC_API_KEY` and declined it, the command reports the subscription.
-
-### Token counts and the subagent cap
-
-Designed 2026-10-28. A long run across machines can use hundreds of
-millions of tokens before anyone has agreed to it. So you agree to
-an estimate before a worker starts, and the worker keeps to it.
-
-- **Counts, not prices.** Estimates, approvals and reports are all token
-  counts. tailbus shows no prices.
-- **Measured by tailbus, not the agent.** The worker's bus reads Claude
-  Code's transcripts: the worker session's own, and each subagent's under
-  `<session>/subagents/`. It counts each API response once, by message ID,
-  from when the task was sent. It adds up input, output, cache writes and
-  cache reads, by model. Every result's "What ran" carries those totals,
-  and `tailbus usage` prints them for any session.
-- **The plan and the estimate.** After your answers, the worker sends a
-  plan with a new tool, `pipe_plan`: how many subagents research and
-  build, the ACR dimensions, the round cap, the model and the effort. Its
-  bus turns the plan into an estimate, from what subagents with the same
-  model, effort and role used on earlier tasks:
-  - **low:** every dimension confirmed in its first round;
-  - **expected:** as many rounds as earlier tasks took;
-  - **worst:** every dimension through all 3 rounds and a verify-only
-    round.
-
-  The estimate says how many earlier tasks it's based on. The first run
-  gives one so far: about 12.5 million tokens per subagent on Opus at
-  `xhigh`, and 11.8 million for the worker's own session.
-- **Agreeing to it.** Your session shows the plan and the estimate as a
-  carousel: approve up to the worst case, ask for a smaller plan, or
-  cancel. Your answer goes back like any other.
-- **Keeping to it.** In a worker's session during a pipe task, a
-  `PreToolUse` hook on the `Agent` tool refuses to start a subagent:
-  - before the plan is approved;
-  - once the task's measured total reaches the approved count. The worker
-    then sends a plan for what's left with `pipe_plan`, which you approve
-    the same way, or stops and sends what's done;
-  - while the task already has as many subagents running as its cap
-    allows.
-
-  The refusal says why, so the worker knows what to do next. Subagents
-  used 95% of the first run's tokens, so the hook covers nearly all of
-  it. The worker's own session isn't stopped.
-- **The subagent cap.** At most 5 subagents run at once on any one task,
-  as `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=5` does on this Mac. A worker's
-  own settings may not set that. So the cap rides in the task, like the
-  model and effort, from the hub's config (`max_subagents`, default 5). A
-  subagent counts as running until its `.meta.json` says `finished`.
-- **Decided 2026-10-28:** the cap counts subagents running at once, not
-  the total, which the approved count limits instead. Reaching the
-  approved count stops new subagents and asks you; it doesn't just warn.
-  Every task waits for your approval, however small its estimate.
-
-Build order:
-
-1. **Measuring:** `tailbus usage`, and the totals in every result. Built
-   2026-10-28. `pipe_result` counts from the time in the task's ID, which
-   is when the hub sent it. Checked on the first run's transcripts: tailbus
-   counted 237,942,187 tokens for its 19 subagents, exactly what the work
-   agent had added up itself.
-2. **The subagent cap:** the hook, the `max_subagents` setting, and the
-   cap in the task. Built 2026-10-28:
-   - The hub's bus sets the cap on each task it sends, whatever the agent
-     asked for. The worker's bus keeps to the smaller of that and its own
-     `max_subagents`.
-   - A task is open from when it's sent until its worker sends the result,
-     for at most 7 days.
-   - Running means a `.meta.json` without `finished`, written since the
-     task was sent, whose subagent has written in the last hour. "Since"
-     allows a minute's slack: the task's time is the hub's clock, and
-     Linux keeps file times a few milliseconds behind its clock. A
-     subagent the hook let start counts too, by its tool call's ID, until
-     its `.meta.json` appears, so parallel calls can't all slip past.
-   - With the daemon down, the hook says nothing, and there's no cap.
-   - Tested on Claude Code 2.1.312, with a test bus capped at 1. Asked to
-     start two background subagents at once, a session got the first.
-     Claude Code refused the second with the hook's reason: "this /pipe
-     task already has 1 subagent running, and its cap is 1 at once. Start
-     this one after one of them finishes."
-3. **The plan, the estimate and the approval,** then the hook's two
-   checks against the approved count. Built 2026-10-30, with a way to
-   cancel a task added:
-   - Three new stages, each a tool: `pipe_plan` from the worker,
-     `pipe_approve` from the hub (approve, a smaller plan, or cancel), and
-     `pipe_cancel` from the hub at any time. Each carries the task's ID,
-     which the sending bus sets.
-   - The worker's bus adds the estimate to the plan, and the plan's text
-     to its body. The estimate goes by the worker's earlier results whose
-     first plan had the same model and effort. Each result now carries the
-     tokens it used, split into the session's and the subagents'. With no
-     such result, it uses the first run's figures and 2 reviews per
-     dimension, and says so.
-   - Approving allows the worst case plus what the task had used when the
-     plan was made. The hub's bus refuses an approval unless its session's
-     user is in the loop: they typed the prompt, or just answered a
-     carousel. It also sets the approved count from the plan, whatever the
-     agent passed.
-   - The worker's hook takes the approved count from its own sent plan,
-     not from the approval, so a hub can't raise it. Only the task's own
-     hub agent can approve or cancel it.
-   - A cancel stops new subagents at once, and asks the worker for a
-     result with what's done. The result also acknowledges the cancel.
-   - The hook's checks, in order: cancelled, not yet approved, approved
-     tokens used up, then the cap.
-
-### /pipe build plan
-
-Built on 2026-10-27, in this order. Where the build differs from the
-plan, the step says so.
-
-1. **Messages** gain two optional fields, each stored in a new column on
-   `inbox` and `sent`, added to older databases like `wakes`:
-   - `pipe`: the stage (`task`, `questions`, `answers` or `result`), plus
-     a task's `model` and `effort`.
-   - `attended`: set by the sending bus, never by the agent. A receiving
-     bus believes it only from its owner's own machines.
-   New columns go at the end of the `INCOMING` and `OUTGOING` column
-   lists, so the existing row indexes hold.
-2. **Attended turns.** Each agent's turn state also records whether its
-   user is in the loop:
-   - true from a typed prompt;
-   - false from a wake;
-   - true again when `tool-done` reports `AskUserQuestion`, meaning the
-     user answered a carousel;
-   - false at turn end.
-   `send` copies it onto the message. `deliver` doesn't count a batch
-   that's entirely attended.
-3. **Worker tags.** At start, the MCP server reads `TAILBUS_CLIENT` and
-   runs `claude auth status`, and `Hold` carries both. The bus also checks
-   `[clients]` in its config. It keeps a tag only for `api_key`,
-   `api_key_helper` or `third_party`. `AgentInfo` gains the client, how the
-   session is billed, and why a tag was refused, and `peer_list` shows
-   them. `TAILBUS_TEST_AUTH_METHOD` stands in for `claude auth status` in
-   tests, so tests never use a client's key.
-4. **Finding the target.** A pipe task's `to` may be an address or a
-   client name. The bus resolves a client name to that client's live
-   worker, here or on a peer. It refuses if nothing that matches is live,
-   and lists what is.
-5. **Tools:**
-   - `pipe_send(to, task, model?, effort?)`, for the hub;
-   - `pipe_questions(reply_to, questions)`, for the worker. It takes
-     AskUserQuestion's shape: 1 to 4 questions, each with 2 to 4 options,
-     and the bus checks it.
-   - `pipe_answers(reply_to, answers)`, for the hub;
-   - `pipe_result(reply_to, result)`, for the worker. As built, the ACR
-     report, the disagreements, and the model and effort that actually
-     ran are fields of their own, beside the result.
-   Follow-ups use `msg_send`, in the same thread.
-6. **Wrappers per stage:**
-   - **A task,** to the worker: you're the worker; ask questions first,
-     every time, proposing the ACR dimensions; build in subagents with the
-     given model and effort; run ACR with the `acr` skill; send
-     `pipe_result`; don't hand work back.
-   - **Questions,** to the hub: show them with AskUserQuestion exactly as
-     given, every time, never answering them yourself, then send
-     `pipe_answers`.
-   - **Answers,** to the worker: go on.
-   - **A result,** to the hub: present it in two labeled parts, the
-     worker's result as it came and your own interpretation.
-7. **Plugin files,** kept in the repo and built into the binary with
-   `include_str!`:
-   - `commands/pipe.md`, the `/pipe` command, including the bare-`/pipe`
-     carousel;
-   - `skills/acr/SKILL.md`, the ACR method below.
-   The hub guard goes in the MCP server's instructions for every session
-   that isn't a worker. Added in the build: a personal `pipe` skill in
-   `~/.claude/skills/pipe/`, so `/pipe` works without the plugin's prefix.
-   Setup replaces it only if tailbus wrote it.
-8. **Tests:**
-   - unit tests;
-   - then a hub session and a tagged test worker, both on this Mac, both
-     on test buses and on the Skeptic Dog account, never a client's;
-   - a small task with a cheap model and effort, and a single ACR
-     dimension;
-   - then the whole thing across machines.
-   All of them ran (below).
-
-### /pipe tested on Claude Code 2.1.310
-
-Real sessions on this Mac, on 2026-10-27, against a test bus whose dialogs
-answered Allow. Both were on the Skeptic Dog account: a hub on its Max
-plan, and a worker tagged `testclient`, with `TAILBUS_TEST_AUTH_METHOD`
-standing in for an API key.
-
-| Step | Result |
-|---|---|
-| The hub runs `/tailbus:pipe --model sonnet --effort low testclient <task>` | The bus found the worker by its client name. The task carried the model and effort. |
-| The worker's questions | Four, with the ACR dimensions it proposed among them. The hub showed them as one carousel, exactly as given, and sent the answers back. |
-| The work and ACR | Built in a subagent. A reviewer (AI agent) for accuracy attacked it in a fresh one: no blockers, six non-blockers, each marked as a fact or a judgment call. Confirmed in one round. |
-| What ran | A hook of the user's blocks subagents below medium effort, so `low` ran at `medium`. The worker's result said so, and so did the hub's interpretation. |
-| The result | One response. The hub presented the worker's result as it came, then "My interpretation (mine, not the worker's)": warnings, and what no review covered. |
-
-Found and fixed:
-
-- **Prompts withdrawn while still open.** A background subagent's
-  permission prompt was withdrawn when its session's turn ended, or when
-  another call to the same tool finished. It then waited at the worker's
-  terminal until it was answered there. Now only that exact call
-  finishing, or your next typed prompt, settles a prompt.
-- **Carousels sent as alerts.** Showing a carousel raised a permission
-  alert, and Deny would have cancelled the questions. Carousels and plan
-  approvals now stay at the terminal.
-- **`/pipe` was an unknown command,** since the plugin's command is
-  `/tailbus:pipe`. Setup now also installs the personal `pipe` skill.
-
-A second run, on 2026-10-27 on Claude Code 2.1.311, the same way:
-
-- **`/pipe` with nothing after it,** typed as `/pipe`, found the personal
-  skill and showed one carousel: worker, model, effort. It then asked for
-  the task. Found and fixed: the hub offered itself as a worker.
-- **The task** went to the worker with `sonnet` and `medium`. Its
-  questions came back as one carousel (tone, file contents, and the ACR
-  dimensions as a multiSelect), and the result arrived as before.
-- **A background subagent's prompts:** three Write prompts went out as
-  alerts and were answered, and none was withdrawn.
-- **`--model` didn't take effect.** This Mac's settings force every
-  subagent onto `opus`, so the worker had no way to choose Sonnet. It said
-  so in its result. The hub's interpretation flagged that the run probably
-  cost more than asked for. Now a worker asks about that before it starts.
-- **A follow-up:** the user asked the hub to find out why. The hub sent the
-  worker a request, the worker answered once, correcting part of its own
-  result, and the hub passed the answer on with its own take.
-- **`/reload-plugins` doesn't restart the tailbus server.** It reported
-  reloading the plugin's servers, but the hub's `tailbus mcp` kept the same
-  process. After updating tailbus, restart sessions.
-
-
 ### The ACR framework, removed
 
 Added 2026-11-07 as `tailbus acr`, a pipeline that ran ACR's roles through
@@ -1216,6 +687,18 @@ commands, `setup acr` and its bridge, the review-only bridge options
 review extension and the Grayboard link that carried a review's questions.
 The `acr`, `review` and `review-score` skills stay in the plugin, run by a
 session itself. A `[grayboard]` left in a config is ignored.
+
+### Bridges and /pipe, removed
+
+Bridges (`tailbus bridge`, kinds `claude`, `telchar` and `codesmith`) ran a
+headless CLI agent once per message, with per-request options, per-sender
+sessions, a separate `HOME` and `PATH`, and per-run logs and prices.
+`/pipe` handed a whole task to a client's worker session, with clarifying
+questions, a token estimate to approve, a subagent cap and an ACR-checked
+result. Both were removed for 1.0 (DECISIONLOG.md, 2026-12-03): there's one
+way in, `tailbus @name <app>`, and headless Telchar replaces bridges. A
+`[bridges.*]`, `[clients]` or `max_subagents` left in a config is ignored,
+and `tailbus setup refresh` names each bridge table.
 
 ### ACR: adversarial convergence review
 
@@ -1239,18 +722,19 @@ user runs on their repos, which follows the essay.
 - **The verb is "find what is wrong",** never "check this", which invites
   ratification.
 - **Dimensions.** One reviewer per dimension, each with its own role and
-  criteria. The remote agent proposes the dimensions and you confirm them.
+  criteria. The agent running the review proposes the dimensions and you
+  confirm them.
 - **Synthesize, then attack again.** The builder folds the hits into a
   stronger version, and a fresh clean reviewer attacks that. A dimension is
   confirmed when its latest round has zero blockers.
 - **Up to 3 rounds.** If a dimension still has blockers after 3 rounds,
-  the remote agent sends you a carousel: one verify-only round, where only
+  the agent running it asks you in a carousel: one verify-only round, where only
   earlier findings can block; waive that dimension; or stop.
 - **Disagreement is output, not noise.** When reviewers split, or a
   finding is arguable rather than obvious, it's a values call for you. The
   result records the finding, the split, and that it's yours to decide.
 - **Reviewers:** at most 5 running at once, each on a model at least as
-  capable as the agent running the pipe (Opus today), at xhigh effort. Any
+  capable as the agent running the review (Opus today), at xhigh effort. Any
   report others may read labels reviewers as AI agents in roles.
 - **Don't overclaim.** The report says only what each review actually
   covered.
@@ -1268,16 +752,13 @@ user runs on their repos, which follows the essay.
 - **What a message can do:** become text in the recipient's conversation,
   nothing more. Agent apps keep their own permission prompts in force.
   A message to a bot also starts a turn with nobody watching, which is why
-  bots get read-only access unless given more. A bridge has exactly what its
-  `args` give it, and answers only its `owner`. Its `home` keeps an agent
-  from loading tools by default, but isn't a sandbox: the agent keeps a shell.
+  bots get read-only access unless given more.
 - **Permission answers** (phase 2) come only from a click on an alert on
   one of your own Macs, never from the local socket or another owner's
   machine.
 - **Not defended:** a compromised machine on your own tailnet. It already
   has your Tailscale identity. Nor a process of your own user's that reads
-  the bus's secret: it can make any token. Runs are told to keep away from
-  it, which an agent with a shell can step around. Doors, in accounts of
+  the bus's secret: it can make any token. Doors, in accounts of
   their own, are the boundary the OS enforces.
 
 ## Phases
@@ -1294,8 +775,7 @@ user runs on their repos, which follows the essay.
    an alert on any of your Macs, the request and response wrappers, and the
    handoff limit (see
    [Permissions and conversation limits](#permissions-and-conversation-limits)).
-   Then `/pipe`, which hands a whole task to an agent on another machine
-   (see [/pipe](#pipe-handing-a-task-to-another-agent)).
+   `/pipe`, built in this phase too, was removed for 1.0.
 3. **Codex and Grok:**
    - `tailbus setup codex` and `tailbus setup grok`, with push through
      `codex queue`, and through Grok Build's monitor and Stop hook.
