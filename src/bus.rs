@@ -69,7 +69,7 @@ pub struct Bus {
     /// Dialogs out to the user's Macs, and shown here for theirs.
     pub asks: Asks,
     pub attachments: Attachments,
-    /// Messages going out with attachments or options, each on a thread of
+    /// Messages going out with attachments or other extras, each on a thread of
     /// its own, so a large file doesn't hold up the rest of the outbox.
     uploading: Mutex<HashSet<String>>,
 }
@@ -602,10 +602,7 @@ impl Bus {
         self.event(format!(
             "{from}: moved to {to}, with {waiting} waiting message(s)"
         ));
-        Ok(Moved {
-            waiting,
-            notes: Vec::new(),
-        })
+        Ok(Moved { waiting })
     }
 
     /// Claims `agent` for a session, unless another live session holds it.
@@ -1365,7 +1362,7 @@ impl Bus {
                 bail!("attachment {} isn't on this bus", missing.name);
             }
             if let Some(run) = ext.cancel.as_ref().filter(|r| !is_id(r)) {
-                bail!("{run:?} isn't a run ID");
+                bail!("{run:?} isn't a request ID");
             }
         }
         if !valid_name(from) {
@@ -1637,7 +1634,7 @@ impl Bus {
             .db()
             .outgoing(run)?
             .filter(|o| name_part(&o.msg.from) == agent)
-            .with_context(|| format!("{agent} has no run {run}"))?;
+            .with_context(|| format!("{agent} sent no request {run}"))?;
         let asks: Vec<String> = self
             .db()
             .open_incoming(agent)?
@@ -2522,7 +2519,6 @@ pub(crate) mod tests {
             .unwrap();
         let moved = bus.move_agent("old", "new").unwrap();
         assert_eq!(moved.waiting, 1);
-        assert!(moved.notes.is_empty());
         assert!(!bus.db().has_agent("old").unwrap());
         let names: Vec<String> = bus
             .agent_list()
@@ -3183,7 +3179,7 @@ pub(crate) mod tests {
         // Only the request's own sender can cancel it.
         bus.db().add_agent("mallory", 1).unwrap();
         let err = bus.cancel_run("mallory", &request.id).unwrap_err();
-        assert!(format!("{err:#}").contains("no run"), "{err:#}");
+        assert!(format!("{err:#}").contains("sent no request"), "{err:#}");
         let forged = Draft {
             reply_to: Some(request.id.clone()),
             ext: Some(Box::new(Extras {

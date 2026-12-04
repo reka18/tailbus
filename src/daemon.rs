@@ -1207,7 +1207,7 @@ mod tests {
                 json!({ "op": "cancel", "agent": "api", "run_id": id }),
                 Some(&api),
             ),
-            "api has no run",
+            "api sent no request",
         );
         // web can wait on its own.
         let got = ok(&r.call(
