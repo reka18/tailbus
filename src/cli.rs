@@ -190,6 +190,12 @@ enum HookCmd {
     Wait,
     Permission,
     ToolDone,
+    /// For sessions started before the upgrade to 1.0: they keep the 0.3
+    /// plugin's hooks, which run `hook subagent` before each Agent/Task call,
+    /// and an unknown subcommand exits 2, which Claude Code reads as "block
+    /// this call". A no-op; it can go after 1.0.
+    #[command(hide = true)]
+    Subagent,
     /// Before each tool call of a `--team` session.
     Team,
     ModelSwitch,
@@ -306,6 +312,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         crate::native::watch::run()?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Cmd::Hook {
+        command: HookCmd::Subagent,
+    } = &cli.command
+    {
+        // Drained so the app never sees a broken pipe; nothing to check.
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = Paths::find()?;
     paths.check_socket()?;
     let socket = paths.socket();
@@ -336,7 +350,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Team => hook::team(&socket, explicit),
                 HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
-                HookCmd::Wrap { .. } | HookCmd::Native => unreachable!("handled above"),
+                HookCmd::Wrap { .. } | HookCmd::Native | HookCmd::Subagent => {
+                    unreachable!("handled above")
+                }
             };
         }
         Cmd::Setup { app } => match app {
