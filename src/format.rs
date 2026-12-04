@@ -429,6 +429,29 @@ pub fn peers(p: &Peers) -> String {
     out
 }
 
+/// `tailbus approvals`.
+pub fn approvals(list: &[crate::proto::Approval]) -> String {
+    if list.is_empty() {
+        return "No pending approvals.\n".into();
+    }
+    let mut out = String::new();
+    for a in list {
+        let _ = writeln!(
+            out,
+            "{}  {}@{}, for {}\n  asked: {}\n  would: {}\n  {APP_NAME} approve {}  or  {APP_NAME} reject {}\n",
+            a.id,
+            a.agent,
+            a.machine,
+            a.teammate,
+            first_line(&a.asked),
+            first_line(&a.action),
+            a.id,
+            a.id
+        );
+    }
+    out
+}
+
 /// `peers --json`: one entry for each agent, then one for each machine
 /// that's online without a bus or offline, whose `name` is null.
 pub fn peers_json(p: &Peers) -> serde_json::Value {
@@ -782,6 +805,26 @@ mod tests {
         assert_eq!(json[0]["team"], true);
         assert_eq!(json[1]["team"], false);
         assert_eq!(json[2]["team"], "alice@example.com");
+    }
+
+    #[test]
+    fn lists_approvals_with_how_to_answer() {
+        assert_eq!(approvals(&[]), "No pending approvals.\n");
+        let a = crate::proto::Approval {
+            id: "01M8Y00000000000000000000A".into(),
+            machine: "mac".into(),
+            agent: "api".into(),
+            request: "01M8Y00000000000000000000B".into(),
+            teammate: "bob@example.com".into(),
+            asked: "please fix parse.rs\nthanks".into(),
+            action: "edit parse.rs".into(),
+            created_at: 1,
+        };
+        let text = approvals(&[a]);
+        assert!(text.contains("api@mac, for bob@example.com"), "{text}");
+        assert!(text.contains("would: edit parse.rs"), "{text}");
+        assert!(text.contains(&format!("{APP_NAME} approve 01M8Y00000000000000000000A")));
+        assert!(text.contains(&format!("{APP_NAME} reject 01M8Y00000000000000000000A")));
     }
 
     #[test]

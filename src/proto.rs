@@ -360,6 +360,40 @@ pub struct Receipt {
     pub at: i64,
 }
 
+/// A teammate's request a session asks its owner to let it act on, held
+/// by the owner's bus on the session's machine until the owner answers. It
+/// travels to the owner's other machines, to be listed and shown there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    /// The machine whose bus holds it: the session's.
+    pub machine: String,
+    pub agent: String,
+    /// The teammate's request.
+    pub request: String,
+    /// The teammate's login.
+    pub teammate: String,
+    /// The teammate's request, cut short.
+    pub asked: String,
+    /// What the session would do.
+    pub action: String,
+    pub created_at: i64,
+}
+
+/// `POST /v1/approvals/answer`: the owner's answer, from one of their
+/// machines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalAnswer {
+    pub id: String,
+    pub allow: bool,
+}
+
+/// `POST /v1/approvals/close`: an approval was answered; stop showing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalClose {
+    pub id: String,
+}
+
 /// `POST /v1/messages`.
 #[derive(Serialize, Deserialize)]
 pub struct MessageBatch {

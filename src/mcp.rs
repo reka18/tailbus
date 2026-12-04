@@ -503,26 +503,19 @@ impl Server {
                     },
                 )?;
                 Ok(match state {
-                    crate::local::TeamApproval::Approved => {
-                        "Approved: your user allowed it. Do the work with your usual tools, \
-                         then answer the teammate."
-                    }
-                    crate::local::TeamApproval::Rejected => {
-                        "Rejected: your user declined, and the teammate has been told. Don't \
-                         act on the request."
-                    }
-                    crate::local::TeamApproval::Waiting => {
-                        "Waiting: the dialog is still up on your user's Macs. Call team_approve \
-                         again to keep waiting, or answer the teammate with what you can do \
-                         without acting."
-                    }
-                    crate::local::TeamApproval::NoDialog => {
-                        "None of your user's Macs could show the dialog, so you can't act on \
-                         this request now. Answer the teammate with what you can tell them, \
-                         and say your user has to be asked another way."
-                    }
-                }
-                .to_string())
+                    crate::local::TeamApproval::Approved => "Approved: your owner allowed it. \
+                         Do the work with your usual tools, then answer the teammate."
+                        .to_string(),
+                    crate::local::TeamApproval::Rejected => "Rejected: your owner declined, and \
+                         the teammate has been told. Don't act on the request."
+                        .to_string(),
+                    crate::local::TeamApproval::Waiting { id } => format!(
+                        "Waiting: approval {id} is on your owner's surfaces (`{APP_NAME} \
+                         approve {id}` on any of their machines, a dialog on their Macs, an ask \
+                         in their sessions). Call team_approve again to keep waiting, or \
+                         answer the teammate with what you can do without acting."
+                    ),
+                })
             }
             "msg_ack" => {
                 let _: Value = local::call(
@@ -842,7 +835,7 @@ fn tools() -> Value {
 fn team_approve_tool() -> Value {
     json!({
         "name": "team_approve",
-        "description": "Ask your user to let you act on a teammate's request (team=\"...\"), which you can otherwise only answer by reading: Allow or Reject on their Macs. Say exactly what you'd do. Waits up to wait seconds (default 300, at most 600) for the click. Approved: do it, with your usual tools. Rejected: the teammate has been told; don't act on it. Waiting: call it again to keep waiting.",
+        "description": "Ask your user to let you act on a teammate's request (team=\"...\"), which you can otherwise only answer by reading. Your user gets Allow or Reject on every surface they have (the tailbus approve command on any of their machines, a dialog on their Macs, an ask in their sessions), and the first answer counts. Say exactly what you'd do. Waits up to wait seconds (default 300, at most 600) for the click. Approved: do it, with your usual tools. Rejected: the teammate has been told; don't act on it. Waiting: call it again to keep waiting.",
         "inputSchema": {"type": "object", "properties": {
             "reply_to": {"type": "string", "description": "The teammate's request's id"},
             "action": {"type": "string", "description": "What you'd do, for your user to judge: the files you'd change or the commands you'd run"},
