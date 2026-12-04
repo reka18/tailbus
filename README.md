@@ -200,11 +200,21 @@ tailbus @api claude --team
   tailbus refuses it for other apps. Run `tailbus setup refresh` once after
   updating, so the plugin has the hook.
 - When a teammate asks it to act, such as to change files or run commands,
-  the session asks you first with `team_approve`: a dialog on your Macs says
-  who asked, what they asked, and what the session would do, with **Allow**
-  and **Reject**. Allow lets it do that request's work with your usual
-  permissions. Reject tells the teammate you declined. With no Mac to show
-  the dialog, the session stays read-only.
+  the session asks you first with `team_approve`. That makes one approval,
+  kept by the bus on the session's machine, which every surface you have
+  shows, Linux or Mac. The first answer counts and the rest close:
+  - `tailbus approvals` lists what's waiting, on any of your machines, and
+    `tailbus approve <id>` or `tailbus reject <id>` answers it from there;
+  - a dialog on each of your Macs, with **Allow** and **Reject**;
+  - an ask in each of your live Claude Code sessions, shown as a question;
+    only your own answer counts there, not the session's;
+  - on Linux, a desktop notification pointing at `tailbus approve`, when
+    `notify-send` is installed.
+
+  Allow lets it do that request's work with your usual permissions. Reject
+  tells the teammate you declined. Until you answer, it stays read-only.
+  Only your own machines can answer: not a teammate's, and not one `allow`
+  names.
 - `peers` names the teammate who owns each of their sessions, such as
   `web@laptop (…, team: alice@example.com)`, and marks yours that are open to
   teammates.

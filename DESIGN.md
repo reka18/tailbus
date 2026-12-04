@@ -191,19 +191,28 @@ Each decision has a short why, so it survives later simplification.
       reply to that request, and no ask of the teammate. A turn its user
       typed or answered a question in keeps every tool. With the daemon
       down, the hook refuses the call.
-    - **Approve to act:** to do what a teammate asks, the session calls
-      `team_approve` with what it would do. Its user gets Allow / Reject on
-      their Macs through the same dialogs as permission alerts. Allow lifts
-      reading-only for that request alone, until it's answered; Reject
-      answers the teammate that the user declined. With no Mac to ask, it
-      stays read-only.
+    - **Approve to act, one mechanism on every platform:** to do what a
+      teammate asks, the session calls `team_approve` with what it would
+      do. That makes one approval record, in the store of the bus on the
+      session's machine (so a restart keeps it). Every surface the owner
+      has shows it, and the first answer counts; the rest close:
+      `tailbus approvals` / `approve <id>` / `reject <id>` on any of the
+      owner's machines, reaching the one holding it (`/v1/approvals`); the
+      Mac dialog, through the existing asks; an ask in each of the owner's
+      live Claude Code sessions, answered with `ask_answer` and counted only
+      in a turn the user is in; and `notify-send` on Linux. Answers count
+      only from the owner's own machines (the same Tailscale owner), and an
+      agent's token can't list or answer approvals. Allow lifts
+      reading-only for that request alone; Reject answers the teammate that
+      the owner declined; unanswered, it stays read-only.
     - `peers` names the teammate who owns a machine on each of its agents,
       and marks this machine's sessions open to teammates.
     - Only Claude Code can be held to that, so the launcher refuses `--team`
       for every other app, and the bus ignores the flag from one.
     - *Why:* to "allow agent fleets across users to coordinate development
       ... without letting one user's agents drive another's without that
-      user's oversight" (Ray, on #68). The request text is untrusted, so a
+      user's oversight", and "We need a unified way of doing this across
+      platforms" (Ray, on #68). The request text is untrusted, so a
       teammate's reach is limited by what the session can do, and acting
       needs the owner's click. Both sides list each other in `team`; it's
       per session so nothing is exposed by accident.
