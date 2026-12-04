@@ -161,13 +161,17 @@ pub fn run(app_kind: App, name: Option<String>, args: Vec<OsString>) -> Result<i
             let (ran, told) = codex_marks(&paths);
             let bin_text = bin.to_string_lossy().into_owned();
             idle_when_quiet = fs::read_to_string(&ran).is_ok_and(|b| b == bin_text);
-            if !idle_when_quiet && fs::read_to_string(&told).map_or(true, |b| b != bin_text) {
+            // Told again once the keep-out hook came, which needs trust too.
+            let told_text = format!("{bin_text}\nkeep-out");
+            if fs::read_to_string(&told).map_or(true, |b| b != told_text) {
                 eprintln!(
                     "{APP_NAME}: Codex asks you to review {APP_NAME}'s hooks the first time. Choose \
                      \"Trust all and continue\" (or trust them in /hooks): they tell {APP_NAME} \
-                     when the session is idle, so it can type in a prompt when a message arrives."
+                     when the session is idle, so it can type in a prompt when a message arrives, \
+                     and keep the session out of {APP_NAME}'s own state and secrets. Codex runs \
+                     no hook it doesn't trust."
                 );
-                let _ = fs::write(&told, &bin_text);
+                let _ = fs::write(&told, &told_text);
             }
         }
         App::Gemini => {

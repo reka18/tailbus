@@ -96,7 +96,20 @@ pub fn codex_args(plan: &Plan) -> Vec<String> {
             toml_str(&hook_command(&plan.bin, App::Codex, event)),
         ));
     }
+    // Before every tool call: refuses the ones that reach tailbus's own
+    // state and secrets.
+    args.push("-c".into());
+    args.push(format!(
+        "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={},timeout=10}}]}}]",
+        toml_str(&keep_out_command(&plan.bin, App::Codex)),
+    ));
     args
+}
+
+/// The hook command that keeps the session out of tailbus's own folders.
+/// Like the others, it names nothing that changes between launches.
+pub fn keep_out_command(bin: &Path, app: App) -> String {
+    format!("{} hook keep-out {}", shell_quote(bin), app.word())
 }
 
 /// Gemini's system defaults for this launch: `base`, the real ones if
@@ -129,6 +142,25 @@ pub fn gemini_settings(plan: &Plan, base: Option<Value>) -> Value {
         *hooks = json!({});
     }
     let wrap_var = format!("{}_WRAP", crate::config::app().env[0]);
+    // Before every tool call: refuses the ones that reach tailbus's own
+    // state and secrets.
+    let keep_out = json!({
+        "hooks": [{
+            "type": "command",
+            "name": "tailbus-keep-out",
+            "command": keep_out_command(&plan.bin, App::Gemini),
+            "timeout": 10_000,
+        }]
+    });
+    let before = hooks
+        .as_object_mut()
+        .expect("an object")
+        .entry("BeforeTool")
+        .or_insert_with(|| json!([]));
+    match before.as_array_mut() {
+        Some(list) => list.push(keep_out),
+        None => *before = json!([keep_out]),
+    }
     for event in GEMINI_EVENTS {
         let group = json!({
             "hooks": [{
@@ -220,7 +252,14 @@ mod tests {
     #[test]
     fn codex_gets_the_server_and_hooks_as_overrides() {
         let args = codex_args(&plan());
-        assert_eq!(args.len(), 2 * (1 + CODEX_EVENTS.len()));
+        assert_eq!(args.len(), 2 * (2 + CODEX_EVENTS.len()));
+        let (key, keep) = parse_override(args.last().unwrap());
+        assert_eq!(key, "hooks.PreToolUse");
+        assert_eq!(
+            keep[0]["hooks"][0]["command"].as_str(),
+            Some("'/Users/me/.local/bin/tailbus' hook keep-out codex")
+        );
+        assert!(keep[0].get("matcher").is_none(), "every tool");
         assert!(args.iter().step_by(2).all(|a| a == "-c"));
         let (key, server) = parse_override(&args[1]);
         assert_eq!(key, "mcp_servers.tailbus");
@@ -298,6 +337,17 @@ mod tests {
         }
         let fresh = gemini_settings(&plan(), None);
         assert!(fresh["hooks"]["BeforeModel"].is_array());
+        let keep = &fresh["hooks"]["BeforeTool"][0];
+        assert!(keep.get("matcher").is_none(), "every tool");
+        assert_eq!(
+            keep["hooks"][0]["command"],
+            "'/Users/me/.local/bin/tailbus' hook keep-out gemini"
+        );
+        let mine = json!({"hooks": {"BeforeTool": [{"hooks": [{"command": "mine"}]}]}});
+        let both = gemini_settings(&plan(), Some(mine));
+        let before = both["hooks"]["BeforeTool"].as_array().unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0]["hooks"][0]["command"], "mine");
     }
 
     #[test]
