@@ -230,7 +230,12 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
             Request::Inbox { agent }
         }
         // Answered with only its own part of the thread.
-        Request::Thread { id } => Request::Thread { id },
+        Request::Thread { id, agent } => {
+            if let Some(agent) = &agent {
+                mine(agent)?;
+            }
+            Request::Thread { id, agent }
+        }
         Request::Send {
             agent,
             to,
@@ -684,6 +689,19 @@ mod tests {
             r.call(serde_json::json!({ "op": "thread", "id": elsewhere })),
             "has no message",
         );
+        // Naming its own agent gets the same part; naming another, nothing.
+        let t: local::Thread = serde_json::from_value(
+            r.call(serde_json::json!({ "op": "thread", "id": id, "agent": "oss" }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t.entries.len(), 1);
+        for agent in ["api", "other"] {
+            refused(
+                r.call(serde_json::json!({ "op": "thread", "id": side, "agent": agent })),
+                "it can't act as",
+            );
+        }
     }
 
     #[test]

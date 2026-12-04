@@ -192,8 +192,14 @@ pub enum Request {
     Inbox {
         agent: String,
     },
+    /// The thread `id` belongs to. With `agent`, only that agent's part of
+    /// it: the messages it sent or received. Without, the whole thread,
+    /// which only the owner sees; an agent's client gets its own part
+    /// either way.
     Thread {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     AgentAdd {
         name: String,
@@ -240,9 +246,9 @@ impl Request {
             | Request::Progress { agent, .. }
             | Request::Ack { agent, .. }
             | Request::Inbox { agent } => Some(agent),
+            Request::Thread { agent, .. } => agent.as_deref(),
             Request::Hello
             | Request::Confirm
-            | Request::Thread { .. }
             | Request::AgentAdd { .. }
             | Request::AgentRemove { .. }
             | Request::AgentMove { .. }
@@ -530,10 +536,13 @@ impl From<Outgoing> for Item {
 /// A connection to the daemon. Each request goes signed as the agent it
 /// acts as, or as the owner, with the bus's secret from beside the socket.
 /// Without the secret it goes unsigned, which only an older daemon takes.
+/// A client of one agent's session (`acting_as`) signs what's no one
+/// agent's as that agent too, never as the owner.
 pub struct Client {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
     secret: Option<Secret>,
+    acting_as: Option<String>,
 }
 
 impl Client {
@@ -552,7 +561,16 @@ impl Client {
                 .parent()
                 .filter(|d| !d.as_os_str().is_empty())
                 .and_then(Secret::read),
+            acting_as: None,
         })
+    }
+
+    /// A connection for `agent`'s session, which signs everything as
+    /// `agent`.
+    pub fn connect_as(socket: &Path, agent: &str) -> Result<Client> {
+        let mut client = Client::connect(socket)?;
+        client.acting_as = Some(agent.to_string());
+        Ok(client)
     }
 
     /// The underlying socket, for shutting the connection down from
@@ -567,7 +585,12 @@ impl Client {
             .secret
             .as_ref()
             .zip(crate::auth::scope_for(req))
-            .map(|(secret, scope)| secret.token(&scope));
+            .map(|(secret, scope)| match (scope, &self.acting_as) {
+                (crate::auth::Scope::Owner, Some(agent)) => {
+                    secret.token(&crate::auth::Scope::Agent(agent.clone()))
+                }
+                (scope, _) => secret.token(&scope),
+            });
         if let (Some(token), Some(fields)) = (token, value.as_object_mut()) {
             fields.insert("token".into(), token.into());
         }
@@ -614,6 +637,11 @@ impl Client {
 /// One request on a fresh connection.
 pub fn call<T: DeserializeOwned>(socket: &Path, req: &Request) -> Result<T> {
     Client::connect(socket)?.call(req)
+}
+
+/// One request on a fresh connection for `agent`'s session.
+pub fn call_as<T: DeserializeOwned>(socket: &Path, agent: &str, req: &Request) -> Result<T> {
+    Client::connect_as(socket, agent)?.call(req)
 }
 
 /// `Recv` or `Turn`, confirming the hand-off of whatever arrives.

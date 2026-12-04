@@ -512,11 +512,18 @@ impl Server {
                 Ok(format::inbox(&self.agent, &inbox))
             }
             "msg_thread" => {
-                let thread: Thread = local::call(socket, &Request::Thread { id: need("id")? })?;
+                // Only this agent's own part of the thread.
+                let thread: Thread = local::call(
+                    socket,
+                    &Request::Thread {
+                        id: need("id")?,
+                        agent: Some(self.agent.clone()),
+                    },
+                )?;
                 Ok(format::thread(&thread.entries))
             }
             "peer_list" => {
-                let peers: Peers = local::call(socket, &Request::Peers)?;
+                let peers: Peers = local::call_as(socket, &self.agent, &Request::Peers)?;
                 Ok(format::peers(&peers))
             }
             "model_set" => {
@@ -1208,6 +1215,37 @@ mod tests {
                 m["kind"].as_str().unwrap().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn msg_thread_shows_only_the_sessions_own_part() {
+        let (bus, socket) = daemon();
+        bus.db().add_agent("other", 1).unwrap();
+        let api = session("api", &socket, "claude-code");
+        // sim asked other something, then asks api about it, in reply.
+        let side = bus
+            .send("sim", "other", "between us".into(), None, None)
+            .unwrap()
+            .id;
+        let id = bus
+            .send("sim", "api", "q".into(), Some(side.clone()), Some(true))
+            .unwrap()
+            .id;
+        assert_eq!(bus.thread(&id).unwrap().len(), 2);
+        let (text, _) = api
+            .call_tool("msg_thread", &json!({"id": side}), "1")
+            .unwrap();
+        assert!(text.contains(&id), "{text}");
+        assert!(!text.contains("between us"), "{text}");
+        // A thread it has no part in isn't there for it.
+        let elsewhere = bus
+            .send("sim", "other", "unrelated".into(), None, None)
+            .unwrap()
+            .id;
+        let e = api
+            .call_tool("msg_thread", &json!({"id": elsewhere}), "2")
+            .unwrap_err();
+        assert!(e.to_string().contains("api has no message"), "{e}");
     }
 
     #[test]

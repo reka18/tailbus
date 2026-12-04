@@ -358,7 +358,7 @@ fn serve_conn_as(bus: &Bus, stream: UnixStream, gate: Gate) -> Result<()> {
                 .and_then(|scope| crate::door::check_main(bus, &req).map(|()| scope))
                 .and_then(|scope| match (scope, req) {
                     // An agent sees only its own part of a thread.
-                    (Some(Scope::Agent(agent)), Request::Thread { id }) => {
+                    (Some(Scope::Agent(agent)), Request::Thread { id, .. }) => {
                         Ok(conn.write(&Thread {
                             entries: bus.thread_of(&agent, &id)?,
                         })?)
@@ -366,7 +366,7 @@ fn serve_conn_as(bus: &Bus, stream: UnixStream, gate: Gate) -> Result<()> {
                     (_, req) => serve_one(bus, &mut conn, req),
                 }),
             Gate::Door(door) => crate::door::check(bus, door, req).and_then(|req| match req {
-                Request::Thread { id } => Ok(conn.write(&Thread {
+                Request::Thread { id, .. } => Ok(conn.write(&Thread {
                     entries: bus.thread_of(door, &id)?,
                 })?),
                 req => serve_one(bus, &mut conn, req),
@@ -723,10 +723,15 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             check_name(&agent)?;
             conn.write(&bus.inbox(&agent)?)?;
         }
-        Request::Thread { id } => {
-            conn.write(&Thread {
-                entries: bus.thread(&id)?,
-            })?;
+        // Only the owner gets here for another agent's part, or with no
+        // agent for the whole thread: an agent's own client is answered
+        // before this, with its own part.
+        Request::Thread { id, agent } => {
+            let entries = match agent {
+                Some(agent) => bus.thread_of(&agent, &id)?,
+                None => bus.thread(&id)?,
+            };
+            conn.write(&Thread { entries })?;
         }
         Request::AgentAdd { name } => {
             check_name(&name)?;
@@ -1135,6 +1140,65 @@ mod tests {
             assert_eq!(got["entries"].as_array().unwrap().len(), 1, "{got}");
         }
         ok(&r.call(thread, Some(&r.owner())));
+    }
+
+    /// Thread reads made for an agent, on every way a client asks: each
+    /// returns only that agent's part.
+    #[test]
+    fn a_thread_read_made_for_an_agent_returns_only_its_part() {
+        let r = rig();
+        r.bus.db().add_agent("other", 1).unwrap();
+        // web asked other something, then asks api about it, in reply.
+        let side = r
+            .bus
+            .send("web", "other", "between us".into(), None, None)
+            .unwrap()
+            .id;
+        let id = r
+            .bus
+            .send("web", "api", "q".into(), Some(side.clone()), Some(true))
+            .unwrap()
+            .id;
+        let ids = |got: &Value| -> Vec<String> {
+            got["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let api = r.token("api");
+        // The MCP server's and `tailbus thread --as api`'s request.
+        let mine = json!({ "op": "thread", "id": side, "agent": "api" });
+        assert_eq!(ids(ok(&r.call(mine.clone(), Some(&api)))), [id.as_str()]);
+        // An old client's, with no agent named: the token says whose.
+        let old = json!({ "op": "thread", "id": side });
+        assert_eq!(ids(ok(&r.call(old.clone(), Some(&api)))), [id.as_str()]);
+        // Naming another agent with api's token: refused.
+        refused(
+            &r.call(
+                json!({ "op": "thread", "id": side, "agent": "other" }),
+                Some(&api),
+            ),
+            "it can't act as other",
+        );
+        // The owner asking for api's part gets only that; for the whole
+        // thread, all of it.
+        assert_eq!(ids(ok(&r.call(mine, Some(&r.owner())))), [id.as_str()]);
+        assert_eq!(ids(ok(&r.call(old, Some(&r.owner())))).len(), 2);
+        // The MCP server's client signs as its agent, never as the owner.
+        let client = |req: &Request| -> Result<Value> {
+            local::Client::connect_as(&r.socket, "api")?.call(req)
+        };
+        let got = client(&Request::Thread {
+            id: side.clone(),
+            agent: None,
+        })
+        .unwrap();
+        assert_eq!(ids(&got), [id.as_str()]);
+        assert!(client(&Request::Agents).is_ok());
+        let e = client(&Request::AgentRemove { name: "web".into() }).unwrap_err();
+        assert!(e.to_string().contains("only the bus's owner"), "{e}");
     }
 
     #[test]

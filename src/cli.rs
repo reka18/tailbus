@@ -101,7 +101,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show the conversation a message belongs to.
+    /// Show the conversation a message belongs to: as an agent (`--as`, or
+    /// $TAILBUS_AGENT), only its own part; otherwise the whole of it.
     Thread { id: String },
     /// Subscribe agents ahead of time, or list this machine's.
     Agent {
@@ -475,7 +476,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Cmd::Thread { id } => {
-            let thread: Thread = local::call(&socket, &Request::Thread { id })?;
+            // As an agent (`--as`, or $TAILBUS_AGENT in its session), only
+            // its own part; at your own terminal, the whole thread.
+            let agent = cli.agent.as_deref().map(util::as_agent_name);
+            let thread: Thread = local::call(&socket, &Request::Thread { id, agent })?;
             print!("{}", format::thread(&thread.entries));
         }
         Cmd::Agent { command } => match command {
