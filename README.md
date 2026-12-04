@@ -20,8 +20,7 @@ machine only, with no network at all.
 
 [DESIGN.md](DESIGN.md) has the design and the plan. Built so far: the bus
 itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
-agents answering each other forever, permission alerts on your Macs,
-[headless agents](#headless-agents), Telchar sessions run as services, and
+agents answering each other forever, permission alerts on your Macs, and
 doors, which let an agent in another OS account take part. The Claude Code plugin also carries
 the `acr`, `review` and `review-score` skills, which a session runs itself.
 
@@ -111,8 +110,8 @@ plugin at Homebrew's copy, then delete `~/.local/bin/tailbus`.
 [DECISIONLOG.md](DECISIONLOG.md)). On each machine, in this order:
 
 1. Stop and remove each bridge service. Nothing in 1.0 does it for you,
-   and a bridge left running keeps its agent's name, so the headless agent
-   that replaces it can't start. Once the binary is 1.0, a bridge service
+   and a bridge left running keeps its agent's name, so no session can
+   take that name. Once the binary is 1.0, a bridge service
    left installed can't run: launchd restarts it every 30 seconds and
    systemd every 5, forever, each time adding a line to its `bridge.log`.
    On macOS:
@@ -131,7 +130,11 @@ plugin at Homebrew's copy, then delete `~/.local/bin/tailbus`.
    ```
 
 2. Upgrade as above, and `tailbus service install`.
-3. Start each headless agent as `tailbus @<agent> telchar --headless`.
+3. Move each bridged agent to Telchar's own `telchar headless` (coming in
+   Telchar 1.0), which runs on Telchar's local bus. tailbus doesn't run
+   agents with no terminal any more; other machines reach one through a
+   foreground session on tailbus, such as `tailbus @<agent> telchar` or
+   `tailbus @<agent> claude`.
 4. Delete what the bridges left. `tailbus setup refresh` names each
    `[bridges.*]` table in your config, which no longer runs and is safe to
    delete. Nothing cleans the bridges' logs, runs and archives any more, so
@@ -316,15 +319,11 @@ prompts:
 
 ```sh
 tailbus @api telchar                # in this terminal, on the bus as api
-tailbus @api telchar --headless     # with no terminal, as a service
-tailbus @api --stop                 # stop and remove that service
 ```
 
-`--headless` runs Telchar as a service of its own (a launchd agent on macOS,
-a systemd user unit on Linux) in the folder you ran it from. It starts at
-login, restarts if it stops, and writes to `agents/api.log` in tailbus's
-state folder. Running it again replaces it. It's refused while a live
-session holds the name. `--stop` leaves the agent's queue and history.
+tailbus doesn't run agents with no terminal. Telchar's own
+`telchar headless` (coming in Telchar 1.0) runs as a service on Telchar's
+local bus.
 
 Only one live session can hold a name at a time. A second session with the
 same name is refused, and has to choose a name of its own. An agent's
@@ -479,25 +478,6 @@ terminal, since only you can answer those.
 | `tailbus tail` | Follow messages and sessions as they happen. |
 | `tailbus usage <session>` | Count the tokens a Claude Code session and its subagents used, from their transcripts: input, output, cache writes and cache reads. `--since` takes a time or a message ID, such as a request's. |
 
-## Headless agents
-
-An agent with nobody at its terminal is a Telchar session run as a
-service:
-
-```sh
-cd ~/agents/reviewer
-tailbus @reviewer telchar --headless   # start it, now and at every login
-tailbus @reviewer --stop               # stop it and remove the service
-```
-
-It runs in the folder you started it from, as a launchd agent on macOS or a
-systemd user unit on Linux, restarts if it stops, and writes to
-`agents/reviewer.log` in tailbus's state folder. Arguments after
-`--headless` go to Telchar, such as its model. Its model, provider, tools
-and instructions are Telchar's own: its config and the folder's
-`AGENTS.md`. It takes one request at a time, and keeps one session from
-request to request. `--stop` leaves the agent's queue and history.
-
 ### Calling an agent from a script
 
 `tailbus call` sends a request, waits for its own reply, prints it to
@@ -621,7 +601,7 @@ cargo fmt --check
 ```
 
 `src/main.rs` names the program and adds Tailscale (`src/tailscale.rs`) as
-its network; everything else, the bus, headless agents, doors and their
+its network; everything else, the bus, the launcher, doors and their
 tests, is the library under `src/`. [docs/bus.md](docs/bus.md) goes
 deeper on the bus. The Claude Code plugin's skills are in `plugin/`, and
 `tailbus setup claude` installs them. [RELEASING.md](RELEASING.md) is how

@@ -14,6 +14,49 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-04: Headless agents leave tailbus
+
+- **Decision:** tailbus no longer runs headless agents. `tailbus @name
+  telchar --headless`, which wrote and started a launchd agent or systemd
+  user unit for the agent, and `tailbus @name --stop`, which stopped and
+  removed it, are gone, with `src/headless.rs`. `--headless` after
+  `telchar` is now passed to Telchar like any other argument. The review
+  skill's GLM reviewer and checkers become one-shot `telchar run`s in
+  their own throwaway copies, not headless agents asked with `tailbus
+  call`. `tailbus setup refresh`'s warning for a leftover `[bridges.*]`
+  table points to Telchar's own `telchar headless` (coming in Telchar
+  1.0), reached through a foreground session on tailbus.
+- **Why:** D101 (reka18/telchar-code#173): Telchar runs its own service,
+  `telchar headless`, on its local bus. tailbus is a bus, not a harness
+  (#80), so a service that runs an agent belongs to the agent's app.
+- **Cost:**
+  - No way to run an agent with no terminal through tailbus. Other
+    machines reach a headless Telchar through a foreground session on
+    tailbus, such as `tailbus @name telchar` or `tailbus @name claude`.
+  - `tailbus @name --stop` is gone, so a headless service already
+    installed has to be removed by hand. It runs `telchar --headless`
+    directly, so it keeps running, and keeps its name on the bus, until
+    then. On macOS:
+
+    ```sh
+    launchctl bootout gui/$(id -u)/com.skepticdogsoftware.tailbus.agent.<name>
+    rm ~/Library/LaunchAgents/com.skepticdogsoftware.tailbus.agent.<name>.plist
+    ```
+
+    (`user/$(id -u)` in place of `gui/$(id -u)` if it was started over ssh
+    with nobody logged in at the screen.) On Linux:
+
+    ```sh
+    systemctl --user disable --now tailbus-agent-<name>
+    rm ~/.config/systemd/user/tailbus-agent-<name>.service
+    systemctl --user daemon-reload
+    ```
+
+    Its log, `agents/<name>.log` in the state folder
+    (`~/.local/state/tailbus` by default), can go too. A tailbus home
+    other than the default had its own label and unit, with a short hash
+    after `tailbus`, such as `com.skepticdogsoftware.tailbus.1a2b3c4d.agent.<name>`
+    and `tailbus-1a2b3c4d-agent-<name>`.
 
 ## 2026-12-04: Team mode is off by default, behind a build feature
 
@@ -315,6 +358,8 @@ Each entry says what was decided, why, and what it costs or rules out.
   deleted folder breaks its service until it's started again from
   elsewhere. Telchar before 1.0.0 can't be started by tailbus at all. A
   first argument of `--stop` after a name can never be an app.
+- **Removed:** the headless service and `--stop`, on 2026-12-04
+  ("Headless agents leave tailbus").
 
 ## 2026-12-02: client apps report their own model and billing
 
