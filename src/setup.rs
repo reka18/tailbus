@@ -167,6 +167,12 @@ pub fn claude(paths: &Paths, install: bool) -> Result<()> {
     let exe = installed_exe(paths)?;
     let plugin = write_plugin(&exe)?;
     println!("Wrote the Claude Code plugin to {}", plugin.display());
+    if let Some(gone) = remove_old_pipe_skill()? {
+        println!(
+            "Removed the /pipe skill an earlier version wrote, {}",
+            gone.display()
+        );
+    }
     let (root, name) = (plugin_root()?, app().name);
 
     if !install {
@@ -207,6 +213,38 @@ pub fn claude(paths: &Paths, install: bool) -> Result<()> {
     Ok(())
 }
 
+/// The end of the mark setup before 1.0 put on the personal `/pipe` skill
+/// it wrote, `~/.claude/skills/pipe/SKILL.md`, so it can tell its own file
+/// from a person's. For machines upgrading from 0.3; it can go after 1.0.
+const OLD_PIPE_MARK_END: &str = "setup claude`, which rewrites this file. -->";
+
+/// Removes the personal `/pipe` skill setup wrote before 1.0, which names
+/// tools that no longer exist, when it carries setup's mark; a person's own
+/// is left. Returns the file removed, if one was.
+pub(crate) fn remove_old_pipe_skill() -> Result<Option<PathBuf>> {
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(
+            || home().map(|h| h.join(".claude")),
+            |d| Ok(PathBuf::from(d)),
+        )?;
+    remove_old_pipe_skill_at(&config.join("skills/pipe/SKILL.md"))
+}
+
+fn remove_old_pipe_skill_at(path: &Path) -> Result<Option<PathBuf>> {
+    match fs::read_to_string(path) {
+        Ok(text) if text.contains(OLD_PIPE_MARK_END) => {
+            fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+            // Its folder, if nothing else is in it.
+            if let Some(dir) = path.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+            Ok(Some(path.to_path_buf()))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The local marketplace the plugin lives in, which Claude Code loads in
 /// place: `<data>/<app>/claude`.
 pub(crate) fn plugin_root() -> Result<PathBuf> {
@@ -227,9 +265,13 @@ pub(crate) fn plugin_dir() -> Result<PathBuf> {
 /// Writes every file of the plugin, running `exe`: its marketplace entry,
 /// manifest, MCP server, hooks and the skills. Returns its folder.
 pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
+    write_plugin_at(&plugin_root()?, exe)
+}
+
+/// [`write_plugin`] into the marketplace at `root`.
+fn write_plugin_at(root: &Path, exe: &Path) -> Result<PathBuf> {
     let exe = exe.to_string_lossy();
     let name = app().name;
-    let root = plugin_root()?;
     let plugin = root.join(name);
     let description = app().about;
     write(
@@ -902,6 +944,48 @@ mod tests {
         // With none installed, it says so rather than write a path that moves.
         let e = installed_from(&waiting, None, Some(&dir.join("elsewhere"))).unwrap_err();
         assert!(format!("{e:#}").contains("isn't an installed"), "{e:#}");
+    }
+
+    #[test]
+    fn the_plugin_drops_commands_an_earlier_version_wrote() {
+        let root = std::env::temp_dir().join(format!("tb-plugin-{}", crate::util::new_id()));
+        let exe = Path::new("/opt/bin/tailbus");
+        // None there yet isn't an error.
+        let plugin = write_plugin_at(&root, exe).unwrap();
+        assert!(plugin.join("hooks/hooks.json").is_file());
+        let old = plugin.join("commands/pipe.md");
+        write(&old, "the old /pipe").unwrap();
+        write_plugin_at(&root, exe).unwrap();
+        assert!(!plugin.join("commands").exists(), "commands/ is gone");
+        assert!(plugin.join("skills/review/SKILL.md").is_file());
+        let hooks = fs::read_to_string(plugin.join("hooks/hooks.json")).unwrap();
+        assert!(!hooks.contains("subagent"), "{hooks}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_pipe_skill_setup_wrote_is_removed() {
+        let dir = std::env::temp_dir().join(format!("tb-pipe-{}", crate::util::new_id()));
+        let ours = dir.join("ours/pipe/SKILL.md");
+        write(
+            &ours,
+            "---\nname: pipe\n---\n<!-- Installed by `tailbus setup claude`, which rewrites this file. -->\nbody\n",
+        )
+        .unwrap();
+        assert_eq!(remove_old_pipe_skill_at(&ours).unwrap(), Some(ours.clone()));
+        assert!(
+            !ours.parent().unwrap().exists(),
+            "its empty folder goes too"
+        );
+        let theirs = dir.join("theirs/pipe/SKILL.md");
+        write(&theirs, "---\nname: pipe\n---\nmy own /pipe\n").unwrap();
+        assert_eq!(remove_old_pipe_skill_at(&theirs).unwrap(), None);
+        assert!(theirs.is_file(), "a person's own is left");
+        assert_eq!(
+            remove_old_pipe_skill_at(&dir.join("absent/SKILL.md")).unwrap(),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
