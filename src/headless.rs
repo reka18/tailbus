@@ -198,6 +198,7 @@ pub fn install(
     program: &Path,
     tailbus: &Path,
     args: &[OsString],
+    extra_env: &[(String, String)],
 ) -> Result<()> {
     let command = format!("{APP_NAME} @{name} telchar --headless");
     let manager = manager_for(&command)?;
@@ -255,6 +256,8 @@ pub fn install(
     if let Some(tb_home) = env_var("HOME") {
         env.push((setup::home_var(), tb_home));
     }
+    // Such as the config that keeps the session out of tailbus's folders.
+    env.extend(extra_env.iter().cloned());
     paths.make_state_dir()?;
     let log = log_path(paths, name);
     if let Some(dir) = log.parent() {

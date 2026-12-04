@@ -320,10 +320,14 @@ fn write_plugin_at(root: &Path, exe: &Path) -> Result<PathBuf> {
                     {"type": "command", "command": exe, "args": ["hook", "permission"],
                      "timeout": PERMISSION_HOOK_TIMEOUT_SECS}
                 ]}],
-                // Holds a --team session to reading while it serves a
-                // teammate. Any other session returns at once.
+                // `team` holds a --team session to reading while it serves
+                // a teammate; `keep-out` keeps a session tailbus started out
+                // of tailbus's own state and secrets. Each returns at once
+                // in any other session.
                 "PreToolUse": [{"hooks": [
-                    {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
+                    {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10},
+                    {"type": "command", "command": exe, "args": ["hook", "keep-out", "claude"],
+                     "timeout": 10}
                 ]}],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],
@@ -960,6 +964,29 @@ mod tests {
         assert!(plugin.join("skills/review/SKILL.md").is_file());
         let hooks = fs::read_to_string(plugin.join("hooks/hooks.json")).unwrap();
         assert!(!hooks.contains("subagent"), "{hooks}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_plugin_checks_every_tool_call_for_tailbus_own_folders() {
+        let root = std::env::temp_dir().join(format!("tb-keep-{}", crate::util::new_id()));
+        let plugin = write_plugin_at(&root, Path::new("/opt/bin/tailbus")).unwrap();
+        let hooks: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(plugin.join("hooks/hooks.json")).unwrap())
+                .unwrap();
+        let pre = &hooks["hooks"]["PreToolUse"][0];
+        assert!(pre.get("matcher").is_none(), "every tool");
+        let keep = pre["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["args"] == json!(["hook", "keep-out", "claude"]))
+            .expect("the keep-out hook");
+        assert_eq!(keep["command"], "/opt/bin/tailbus");
+        assert!(
+            keep.get("async").is_none(),
+            "it must finish before the call runs"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

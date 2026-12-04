@@ -16,6 +16,7 @@ mod door;
 mod format;
 mod headless;
 mod hook;
+mod keepout;
 mod launch;
 mod local;
 mod mcp;

@@ -405,7 +405,12 @@ pub fn run(action: Action) -> Result<()> {
             if launch.team {
                 env.push((team_var(), OsString::from("1")));
             }
-            match exec(&claude, &launch.args, &env)? {}
+            // The plugin's hook keeps this session out of tailbus's own
+            // folders, and the settings add Claude Code's own deny rules.
+            env.push((crate::keepout::var(), OsString::from("1")));
+            let keep = crate::keepout::KeepOut::find()?;
+            let args = claude_args(&keep, &launch.args);
+            match exec(&claude, &args, &env)? {}
         }
         AppKind::Codex | AppKind::Gemini => {
             let app =
@@ -428,13 +433,25 @@ pub fn run(action: Action) -> Result<()> {
                 None => util::derive_agent_name(&std::env::current_dir()?),
             };
             let tailbus = tailbus_bin()?;
+            let config = telchar_config(
+                &crate::keepout::KeepOut::find()?,
+                std::env::var("TELCHAR_CONFIG_CONTENT").ok().as_deref(),
+            )?;
             if launch.headless {
                 let paths = Paths::find()?;
-                return crate::headless::install(&paths, &name, &telchar, &tailbus, &launch.args);
+                return crate::headless::install(
+                    &paths,
+                    &name,
+                    &telchar,
+                    &tailbus,
+                    &launch.args,
+                    &[(TELCHAR_CONFIG.to_string(), config)],
+                );
             }
             let env = [
                 (agent_var(), OsString::from(name)),
                 (bin_var(), tailbus.into_os_string()),
+                (TELCHAR_CONFIG.to_string(), OsString::from(config)),
             ];
             match exec(&telchar, &launch.args, &env)? {}
         }
@@ -456,6 +473,72 @@ pub fn run(action: Action) -> Result<()> {
             match exec(&program, &args, &env)? {}
         }
     }
+}
+
+/// The variable Telchar reads config from, beside its config files.
+const TELCHAR_CONFIG: &str = "TELCHAR_CONFIG_CONTENT";
+
+/// `TELCHAR_CONFIG_CONTENT` for a launch: the user's own, if they set one,
+/// with the permission rules that keep the session out of tailbus's own
+/// folders after theirs. Telchar enforces them itself, and keeps its
+/// sandboxed shell commands from reading where they deny reading.
+fn telchar_config(keep: &crate::keepout::KeepOut, user: Option<&str>) -> Result<String> {
+    Ok(crate::keepout::add_rules(user, TELCHAR_CONFIG, keep.rules())?.to_string())
+}
+
+/// Claude Code's subcommands, which take no session's settings.
+const CLAUDE_COMMANDS: &[&str] = &[
+    "agents",
+    "attach",
+    "auth",
+    "auto-mode",
+    "doctor",
+    "gateway",
+    "import",
+    "install",
+    "logs",
+    "mcp",
+    "plugin",
+    "plugins",
+    "purge",
+    "respawn",
+    "rm",
+    "setup-token",
+    "stop",
+    "kill",
+    "ultrareview",
+    "update",
+    "upgrade",
+];
+
+/// Claude Code's arguments: `--settings` with the deny rules that keep the
+/// session out of tailbus's folders, then the user's own. Left out for a
+/// subcommand, and when the user gives `--settings` themselves, so theirs
+/// is read as they wrote it: the plugin's hook still keeps the session out.
+fn claude_args(keep: &crate::keepout::KeepOut, args: &[OsString]) -> Vec<OsString> {
+    let own = args.iter().any(|a| {
+        let a = a.to_string_lossy();
+        a == "--settings" || a.starts_with("--settings=")
+    });
+    let command = args
+        .first()
+        .is_some_and(|a| CLAUDE_COMMANDS.contains(&a.to_string_lossy().as_ref()));
+    if own {
+        eprintln!(
+            "{APP_NAME}: with your own --settings, {APP_NAME} leaves out the deny rules it gives \
+             Claude Code for its own folders; its plugin's hook still keeps the session out of \
+             them"
+        );
+    }
+    if own || command {
+        return args.to_vec();
+    }
+    let mut out = vec![
+        OsString::from("--settings"),
+        OsString::from(keep.claude_settings().to_string()),
+    ];
+    out.extend(args.iter().cloned());
+    out
 }
 
 #[cfg(unix)]
@@ -607,6 +690,57 @@ mod tests {
         }
         let err = run(Action::Start(start(&["@api", "codex", "--team"]))).unwrap_err();
         assert!(format!("{err:#}").contains("only Claude Code"), "{err:#}");
+    }
+
+    #[test]
+    fn claude_gets_deny_settings_before_its_args_but_not_for_a_subcommand() {
+        let paths = Paths {
+            state: PathBuf::from("/s/tailbus"),
+            config: PathBuf::from("/c/tailbus/config.toml"),
+        };
+        let keep = crate::keepout::KeepOut::new(&paths, None, None);
+        let out = claude_args(&keep, &args(&["--resume", "abc"]));
+        assert_eq!(out[0], "--settings");
+        let settings: serde_json::Value = serde_json::from_str(&out[1].to_string_lossy()).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|r| r == "Edit(//s/tailbus/**)"), "{deny:?}");
+        assert!(deny.iter().any(|r| r == "Read(//c/tailbus/**)"), "{deny:?}");
+        assert_eq!(out[2..], args(&["--resume", "abc"]));
+        assert_eq!(
+            claude_args(&keep, &args(&["mcp", "list"])),
+            args(&["mcp", "list"])
+        );
+        let own = args(&["--settings", "{}", "-c"]);
+        assert_eq!(claude_args(&keep, &own), own);
+        let own = args(&["--settings={}"]);
+        assert_eq!(claude_args(&keep, &own), own);
+    }
+
+    #[test]
+    fn telchar_gets_rules_keeping_it_out_after_the_users_own() {
+        let paths = Paths {
+            state: PathBuf::from("/s/tailbus"),
+            config: PathBuf::from("/c/tailbus/config.toml"),
+        };
+        let keep = crate::keepout::KeepOut::new(&paths, None, None);
+        let user =
+            r#"{"model":"x/y","permissions":[{"action":"*","resource":"*","effect":"allow"}]}"#;
+        let text = telchar_config(&keep, Some(user)).unwrap();
+        assert!(!text.contains('\n'), "one line, for a service file");
+        let c: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(c["model"], "x/y");
+        let rules = c["permissions"].as_array().unwrap();
+        assert_eq!(rules[0]["effect"], "allow");
+        assert!(rules.iter().any(|r| r["action"] == "read"
+            && r["resource"] == "/s/tailbus"
+            && r["effect"] == "deny"));
+        let fresh: serde_json::Value =
+            serde_json::from_str(&telchar_config(&keep, None).unwrap()).unwrap();
+        assert_eq!(
+            fresh["permissions"].as_array().unwrap().len(),
+            keep.rules().len()
+        );
+        assert!(telchar_config(&keep, Some("[]")).is_err());
     }
 
     #[test]

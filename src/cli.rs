@@ -185,6 +185,12 @@ enum HookCmd {
     },
     /// Beside tailbus's plugin in opencode, pi or omp: wakes the session.
     Native,
+    /// Before each tool call of an app tailbus started: refuses calls that
+    /// reach tailbus's own state and secrets.
+    KeepOut {
+        /// `claude`, `codex`, `gemini`, `pi` or `omp`.
+        app: String,
+    },
     SessionStart,
     Prompt,
     Wait,
@@ -306,6 +312,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return Ok(crate::wrap::hook::run(app, event));
     }
     if let Cmd::Hook {
+        command: HookCmd::KeepOut { app },
+    } = &cli.command
+    {
+        return Ok(crate::keepout::hook(app));
+    }
+    if let Cmd::Hook {
         command: HookCmd::Native,
     } = &cli.command
     {
@@ -350,7 +362,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Team => hook::team(&socket, explicit),
                 HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
-                HookCmd::Wrap { .. } | HookCmd::Native | HookCmd::Subagent => {
+                HookCmd::Wrap { .. }
+                | HookCmd::Native
+                | HookCmd::Subagent
+                | HookCmd::KeepOut { .. } => {
                     unreachable!("handled above")
                 }
             };
