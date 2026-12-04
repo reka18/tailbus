@@ -119,22 +119,13 @@ fn a_telchar_before_one_point_oh_is_refused() {
 }
 
 #[test]
-fn stopping_an_agent_with_no_headless_service_says_so_and_fails() {
-    let s = Setup::new("stop");
-    let out = s.run(&["@api", "--stop"], "1.0.0");
-    assert!(!out.status.success());
-    let err = stderr(&out);
-    // Linux without a systemd user session can't have one either.
-    assert!(
-        err.contains("api has no headless service here") || err.contains("systemd user session"),
-        "{err}"
-    );
-}
-
-#[test]
 fn another_flag_after_a_name_is_refused() {
     let s = Setup::new("flag");
-    let out = s.run(&["@api", "--headless"], "1.0.0");
+    let out = s.run(&["@api", "--stop"], "1.0.0");
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("only --stop can"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("can't go straight after a name"),
+        "{}",
+        stderr(&out)
+    );
 }

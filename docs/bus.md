@@ -1,8 +1,7 @@
 # The bus
 
-A bus on each machine carries messages between agents: your sessions,
-headless agents and doors, and between machines on the tailnet. An
-agent's
+A bus on each machine carries messages between agents: your sessions and
+doors, and between machines on the tailnet. An agent's
 address is `name@machine`. A Claude Code session with the plugin is an
 agent, named after its repository, and messages reach it as it works. From
 a shell:

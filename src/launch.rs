@@ -1,8 +1,6 @@
 //! `tailbus @name <app> [args…]`: start an agent app on the bus under a
 //! name. `tailbus <app> [args…]` starts it under its default name, the
-//! folder's, as running the app plainly does. `tailbus @name telchar
-//! --headless` runs a Telchar session as a service instead, and
-//! `tailbus @name --stop` stops it.
+//! folder's, as running the app plainly does.
 //!
 //! A name is always marked with `@`, because the shell drops quotes, and a
 //! bare first word is always one of tailbus's own commands. So
@@ -19,7 +17,7 @@ use crate::config::{APP_NAME, Paths, app};
 use crate::util;
 
 /// The first Telchar that adds tailbus's MCP server itself when it's
-/// started under a name, and can run headless.
+/// started under a name.
 const TELCHAR_FLOOR: Version = Version::release(1, 0, 0);
 /// The first opencode with the plugin API, typed events and `--standalone`
 /// that tailbus's plugin uses.
@@ -42,8 +40,7 @@ pub enum AppKind {
     Codex,
     Gemini,
     /// Telchar, from 1.0.0: started under a name, it joins the bus itself
-    /// and takes requests in its own loop. It can also run headless, as a
-    /// service.
+    /// and takes requests in its own loop.
     Telchar,
     /// Apps that load a plugin or extension tailbus writes for the launch,
     /// which wakes the session for a message from inside the app
@@ -104,14 +101,6 @@ impl AppKind {
     }
 }
 
-/// What the command line asks for.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Action {
-    Start(Launch),
-    /// `@name --stop`: stop and remove the agent's headless service.
-    Stop(String),
-}
-
 /// A launch the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Launch {
@@ -119,32 +108,28 @@ pub struct Launch {
     pub name: Option<String>,
     pub app: AppKind,
     /// Everything after the app's name, passed to it untouched, but
-    /// Telchar's `--headless`.
+    /// tailbus's own `--team`.
     pub args: Vec<OsString>,
-    /// Telchar with `--headless`: run as a service, not in this terminal.
-    pub headless: bool,
     /// `--team`: teammates may see the session and send it information
-    /// requests. Taken out of the app's args, like `--headless`.
+    /// requests. Taken out of the app's args.
     pub team: bool,
 }
 
 impl Launch {
     fn new(name: Option<String>, app: AppKind, args: &[OsString]) -> Self {
-        let headless = app == AppKind::Telchar && args.iter().any(|a| a == "--headless");
         // Only tailbus's own flag, right after the app: `--team` anywhere
         // else is the app's, such as a prompt's text.
         let team = args.first().is_some_and(|a| a == "--team");
         let args = args
             .iter()
             .enumerate()
-            .filter(|(i, a)| !(headless && *a == "--headless") && !(team && *i == 0))
+            .filter(|(i, _)| !(team && *i == 0))
             .map(|(_, a)| a.clone())
             .collect();
         Launch {
             name,
             app,
             args,
-            headless,
             team,
         }
     }
@@ -164,7 +149,7 @@ fn team_refused(app: AppKind) -> Option<String> {
 /// Reads the arguments after the program's name. `None` means they're not
 /// a launch, and go to tailbus's own commands; `Some(Err)` is a launch
 /// written wrong.
-pub fn parse(args: &[OsString]) -> Option<Result<Action>> {
+pub fn parse(args: &[OsString]) -> Option<Result<Launch>> {
     let first = args.first()?.to_str()?;
     let second = args.get(1).and_then(|a| a.to_str());
 
@@ -172,7 +157,7 @@ pub fn parse(args: &[OsString]) -> Option<Result<Action>> {
         return Some(named(raw, second, &args[1..]));
     }
     if let Some(app) = AppKind::from_word(first) {
-        return Some(Ok(Action::Start(Launch::new(None, app, &args[1..]))));
+        return Some(Ok(Launch::new(None, app, &args[1..])));
     }
     // A bare word before an app's name: a name left unmarked, or one of
     // tailbus's commands followed by an app. Neither is run as written,
@@ -192,7 +177,7 @@ pub fn parse(args: &[OsString]) -> Option<Result<Action>> {
     None
 }
 
-fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Action> {
+fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Launch> {
     if raw.is_empty() {
         bail!("say the name after @: {APP_NAME} @api claude");
     }
@@ -205,26 +190,16 @@ fn named(raw: &str, second: Option<&str>, rest: &[OsString]) -> Result<Action> {
     let Some(word) = second else {
         bail!("say which app to start as {raw}: {APP_NAME} @{raw} claude");
     };
-    if word == "--stop" {
-        if rest.len() > 1 {
-            bail!("`{APP_NAME} @{raw} --stop` takes nothing after it");
-        }
-        return Ok(Action::Stop(raw.to_string()));
-    }
     if word.starts_with('-') {
         bail!(
             "say which app to start as {raw}, such as {APP_NAME} @{raw} claude. `{word}` \
-             can't go straight after a name: only --stop can, which stops its headless service"
+             can't go straight after a name"
         );
     }
     let Some(app) = AppKind::from_word(word) else {
         bail!("{APP_NAME} can start {}, not `{word}`", app_list());
     };
-    Ok(Action::Start(Launch::new(
-        Some(raw.to_string()),
-        app,
-        &rest[1..],
-    )))
+    Ok(Launch::new(Some(raw.to_string()), app, &rest[1..]))
 }
 
 /// An app's version, as `major.minor.patch`, and whether it's a release
@@ -384,14 +359,7 @@ fn valid_name(raw: &str) -> String {
 /// Does what the command line asks. Starting an app in this terminal
 /// replaces this process, so the app has the terminal and its signals to
 /// itself, and returns only if it couldn't start.
-pub fn run(action: Action) -> Result<()> {
-    let launch = match action {
-        Action::Start(launch) => launch,
-        Action::Stop(raw) => {
-            let name = valid_name(&raw);
-            return crate::headless::stop(&Paths::find()?, &name);
-        }
-    };
+pub fn run(launch: Launch) -> Result<()> {
     if launch.team {
         if !crate::config::TEAM_MODE {
             anyhow::bail!(
@@ -453,10 +421,6 @@ pub fn run(action: Action) -> Result<()> {
                 None => util::derive_agent_name(&std::env::current_dir()?),
             };
             let tailbus = tailbus_bin()?;
-            if launch.headless {
-                let paths = Paths::find()?;
-                return crate::headless::install(&paths, &name, &telchar, &tailbus, &launch.args);
-            }
             let env = [
                 (agent_var(), OsString::from(name)),
                 (bin_var(), tailbus.into_os_string()),
@@ -565,15 +529,12 @@ mod tests {
         words.iter().map(OsString::from).collect()
     }
 
-    fn launch(words: &[&str]) -> Option<Result<Action>> {
+    fn launch(words: &[&str]) -> Option<Result<Launch>> {
         parse(&args(words))
     }
 
     fn start(words: &[&str]) -> Launch {
-        match launch(words).unwrap().unwrap() {
-            Action::Start(l) => l,
-            other => panic!("not a start: {other:?}"),
-        }
+        launch(words).unwrap().unwrap()
     }
 
     fn refused(words: &[&str]) -> String {
@@ -588,7 +549,6 @@ mod tests {
                 name: Some("api".into()),
                 app: AppKind::Claude,
                 args: args(&["--resume", "abc"]),
-                headless: false,
                 team: false,
             }
         );
@@ -607,7 +567,6 @@ mod tests {
         let l = start(&["@api", "telchar", "-m", "x"]);
         assert_eq!(l.app, AppKind::Telchar);
         assert_eq!(l.args, args(&["-m", "x"]));
-        assert!(!l.headless);
         assert!(launch(&["api", "telchar"]).unwrap().is_err());
     }
 
@@ -634,7 +593,7 @@ mod tests {
             assert!(why.contains("only Claude Code"), "{why}");
             assert!(why.contains(app.word()), "{why}");
         }
-        let err = run(Action::Start(start(&["@api", "codex", "--team"]))).unwrap_err();
+        let err = run(start(&["@api", "codex", "--team"])).unwrap_err();
         let want = if crate::config::TEAM_MODE {
             "only Claude Code"
         } else {
@@ -644,41 +603,17 @@ mod tests {
     }
 
     #[test]
-    fn telchar_headless_is_taken_out_of_its_args() {
+    fn headless_is_passed_to_telchar_like_any_arg() {
         let l = start(&["@api", "telchar", "--headless", "-m", "x"]);
-        assert!(l.headless);
         assert_eq!(l.name.as_deref(), Some("api"));
-        assert_eq!(l.args, args(&["-m", "x"]));
-        let later = start(&["@api", "telchar", "-m", "x", "--headless"]);
-        assert!(later.headless);
-        assert_eq!(later.args, args(&["-m", "x"]));
-        let unnamed = start(&["telchar", "--headless"]);
-        assert!(unnamed.headless);
-        assert_eq!(unnamed.name, None);
-    }
-
-    #[test]
-    fn headless_is_only_telchars() {
-        let l = start(&["@api", "claude", "--headless"]);
-        assert!(!l.headless);
-        assert_eq!(l.args, args(&["--headless"]));
-    }
-
-    #[test]
-    fn a_marked_name_and_stop_stops_its_service() {
-        assert_eq!(
-            launch(&["@api", "--stop"]).unwrap().unwrap(),
-            Action::Stop("api".into())
-        );
-        let extra = refused(&["@api", "--stop", "now"]);
-        assert!(extra.contains("nothing after"), "{extra}");
+        assert_eq!(l.args, args(&["--headless", "-m", "x"]));
     }
 
     #[test]
     fn another_flag_after_a_name_is_refused() {
-        let err = refused(&["@api", "--headless"]);
+        let err = refused(&["@api", "--stop"]);
         assert!(err.contains("which app"), "{err}");
-        assert!(err.contains("--stop"), "{err}");
+        assert!(err.contains("`--stop`"), "{err}");
         let err = refused(&["@api", "-c"]);
         assert!(err.contains("`-c`"), "{err}");
     }

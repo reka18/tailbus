@@ -38,14 +38,23 @@ Gather all of this with commands, not with a model.
 Start each fresh, so it holds only what you send it:
 
 - **Opus on medium:** a subagent, with the Agent tool's `model` set to Opus and medium effort, and only read-only tools.
-- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless --read-only --agent review -m <provider>/<glm model>` (Telchar takes the model as provider/model, such as `openrouter/z-ai/glm-5.2`; `telchar models` lists them), asked with `tailbus call <name>@<machine>`.
-  - **Its own copy:** start it from a copy of the head made for it alone, `git worktree add --detach <copies>/<review id>-reviewer <head>`, never from your user's checkout or the checkers' copy in step 3, so nothing it does can touch the tests' evidence. Remove the copy when its call is done.
+- **GLM on high:** a one-shot Telchar run on GLM, started for this review in its own copy:
+
+  ```sh
+  git worktree add --detach <copies>/<review id>-reviewer <head>
+  cd <copies>/<review id>-reviewer
+  telchar run --read-only --agent review -m <provider>/<glm model> -f <brief file> --output final "Review the change described in the attached brief."
+  ```
+
+  Telchar takes the model as provider/model, such as `openrouter/z-ai/glm-5.2`; `telchar models` lists them. `--output final` prints only its final answer.
+  - **Its own copy:** never your user's checkout or the checkers' copy in step 3, so nothing it does can touch the tests' evidence. Remove the copy when the run is done.
   - **Read-only:** `--read-only` (Telchar 1.0) is enforced by Telchar's runtime for every model and provider: only reading, searching and read-only git in the shell, no secret files, no edits, subagents or bus sends, and nothing (config, approvals, `--auto`, answers) can loosen it. `--agent review` gives it the reviewer's instructions. The separate copy still protects the evidence.
-  - **Fresh:** a headless agent keeps its session between requests and continues its folder's last session when it starts. Give each fresh call a new name and a new copy, and stop it with `tailbus @<name> --stop` when its call is done.
+  - **Fresh:** each run is a new session. Optionally add `--archived`, and set `TELCHAR_DB=<temp path>` to give it a throwaway database of its own, deleted with the copy.
+  - **Exit codes:** 0, the turn finished: read the answer, which may say it was refused something or hit its step limit; 1, an error (before sending, from the provider, or stopped); 2, a bad flag; 130, a second interrupt. On anything but 0 there's no review from it.
 
 Use the bindings your user names instead, when they name them. If either can't be reached, ask your user whether to go on with one, and say so in the report. Don't give either reviewer your reasoning or this conversation.
 
-Give both the same brief, with the parts they share first, in this order: the role, the checks and lenses, the context pack, the diff, then the PR's claims. A brief over 64 KB goes to a bus agent as an attachment by itself, so pass it in one file.
+Give both the same brief, with the parts they share first, in this order: the role, the checks and lenses, the context pack, the diff, then the PR's claims. Write it to one file, which GLM gets with `-f`.
 
 - **Role:** "You are the reviewer for this change. Find what is wrong."
 - **The checks below,** plus the repository's own.
@@ -79,14 +88,14 @@ Evidence settles whether a finding is a defect, not a reading of it, and not you
 - **Sort each finding:**
   - **behavior:** a claim about what the code does, which a test can show;
   - **advice:** a claim about wording, naming, structure, scope or design that no test can show. Advice is never a defect: it never blocks and never sets a lens waiting. It goes to your user as advice, to take or leave.
-- **Send each behavior finding to a fresh checker** from the family that didn't raise it: GLM's findings to Opus, Opus's to GLM. A finding both raised goes to Opus. That's one call per family, fresh and in parallel, each working in the copy with tools to read, write and run: a subagent for Opus, and a new headless agent, under a new name, started from the copy for GLM. Give it the context pack, the diff and its findings. With no behavior findings, skip this step.
+- **Send each behavior finding to a fresh checker** from the family that didn't raise it: GLM's findings to Opus, Opus's to GLM. A finding both raised goes to Opus. That's one call per family, fresh and in parallel, each working in the copy with tools to read, write and run: a subagent for Opus, and for GLM a one-shot `telchar run -m <provider>/<glm model> -f <checker brief file> --output final "<the task>"` started from the copy, without `--read-only` or the reviewer's `--agent review`, since it has to write and run tests. The same optional `--archived` and `TELCHAR_DB=<temp path>`, and the same exit codes, apply. Give it the context pack, the diff and its findings. With no behavior findings, skip this step.
 - **For each finding, the checker writes the smallest test that fails at the head if the finding is right:** a unit or integration test in the repository's own framework, a probe script, or a benchmark for a hot-path cost. It runs only that test, not the whole suite, and gives each command and its output. Each finding's test goes in a file of its own, named for the finding, so it can be kept or dropped alone. Then:
   - **at the head:** does it fail the way the finding says?
   - **after the smallest fix:** the checker makes the smallest change that should fix it, runs the test again, and reverts the change. A test that still fails isn't testing this defect.
   - **at the base** (`git -C <copy> checkout <base>`, then back to the head): a test that fails there too shows a defect the change didn't introduce.
 
   A test that fails for another reason, such as a build error, missing setup or a wrong assumption about the code, is no evidence: the checker fixes the test or says it couldn't write one.
-- **The family that raised each finding reads the test written for it,** with one fresh call per family again. It says whether the test checks the claim it made, and if not, what the test misses. A checker can write a test that passes for the wrong reason, and only the finding's author is sure to object. On an objection, the checker gets one more try with it.
+- **The family that raised each finding reads the test written for it,** with one fresh call per family again: for GLM, a one-shot `telchar run --read-only` like the reviewer's, started from the checkers' copy. It says whether the test checks the claim it made, and if not, what the test misses. A checker can write a test that passes for the wrong reason, and only the finding's author is sure to object. On an objection, the checker gets one more try with it.
 - **Each behavior finding's verdict comes from that evidence:**
   - **proven:** the test fails at the head the way the finding says and passes after the smallest fix, and the finding's author agrees it checks the claim. It's **introduced** if the test passes at the base, and **pre-existing** if it fails there too.
   - **refuted:** the test passes at the head, and the finding's author agrees it checks the claim.
@@ -128,7 +137,7 @@ Give your user:
 - what your user chose for each (fix now, ticket, leave, another try), and which tests were kept;
 - each lens's outcome (waiting, confirmed, or not checked, and why), and the labels set;
 - for a review after fixes, which earlier defects still stand;
-- the model and effort each reviewer and checker actually ran on, and the tokens, tool calls and test runs each used, where known: a subagent's come with its result, and a headless Telchar agent's tokens and tool calls aren't reported through tailbus, so say they're unavailable for it;
+- the model and effort each reviewer and checker actually ran on, and the tokens, tool calls and test runs each used, where known: a subagent's come with its result; for a `telchar run`, give what it reports, and say what's unavailable;
 - what wasn't checked.
 
 Label reviewers and checkers as AI agents, for example "Reviewer (AI agent), GLM".

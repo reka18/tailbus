@@ -102,9 +102,10 @@ pub fn bridges(doc: &toml_edit::DocumentMut) -> Vec<String> {
                 .and_then(|k| k.as_str())
                 .map_or(String::new(), |k| format!(" (kind = \"{k}\")"));
             format!(
-                "[bridges.{agent}]{kind} no longer runs: {APP_NAME} 1.0 removed bridges. Start \
-                 the agent as a session instead, such as `{APP_NAME} @{agent} telchar \
-                 --headless`, then delete the table"
+                "[bridges.{agent}]{kind} no longer runs: {APP_NAME} 1.0 removed bridges. Run \
+                 the agent with Telchar's `telchar headless` (coming in Telchar 1.0), reached \
+                 through a foreground session on {APP_NAME} such as `{APP_NAME} @{agent} \
+                 telchar`, then delete the table"
             )
         })
         .collect()

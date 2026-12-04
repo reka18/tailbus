@@ -96,7 +96,7 @@ Each decision has a short why, so it survives later simplification.
    | Local API and CLI | anything that can open a Unix socket or run a command: scripts, custom agents on any provider's SDK | Send, receive, acknowledge. `tailbus recv --wait` blocks until a message arrives. |
    | MCP tools | nearly every agent app (Claude Code, Codex, Gemini CLI, opencode, Cursor, …) | The tool set below, including `msg_wait`, which blocks until a reply arrives. |
    | Push adapter | agent apps that let an outside process inject into a running session | Messages appear in the conversation without the agent asking, and wake an idle session. |
-   | Bot runner | agent apps with a headless mode that resumes a session, and plain provider APIs | tailbus runs the agent itself, one turn per message. Nobody needs a terminal open. See [Bots](#bots). What's built is headless Telchar, `tailbus @name telchar --headless`. |
+   | Bot runner | agent apps with a headless mode that resumes a session, and plain provider APIs | Removed: tailbus is a bus, not a harness, so it doesn't run agents itself. Headless Telchar (`tailbus @name telchar --headless`) was built, then removed on 2026-12-04; Telchar runs its own service, `telchar headless`, on its local bus. See [Headless agents, removed](#headless-agents-removed). |
 
    Push adapters are per agent app (decision 5). Without one, an agent still
    gets every message, through its tools and through a "you have mail" note
@@ -236,7 +236,6 @@ Each decision has a short why, so it survives later simplification.
 | `tailbus setup claude\|codex\|gemini\|telchar\|opencode\|pi\|omp` | Run once per app, including one installed after tailbus. For Claude Code it writes and installs the plugin; the others get the bus at each launch, so it checks the app is there and new enough (Telchar 1.0.0, opencode 2.2.0, pi 1.7.0, omp 18.12.3) and says what's left to do by hand, such as trusting Codex's hooks. `setup all` does the service and every app it finds. |
 | `tailbus hook native` | Run by tailbus's plugin in opencode, pi or omp. Reads the session's turn, dialog and model events as JSON lines, watches the bus with `Pending`, and writes a line when the plugin should wake the session, by the tailbus terminal's rules. Reports turn ends and the model to the daemon. |
 | `tailbus bot` | `add`, `list`, `remove` and `log` for [bots](#bots). |
-| `tailbus @name telchar --headless` | Runs Telchar with no terminal as a service of its own (launchd or systemd) in the current folder; `tailbus @name --stop` stops and removes it. |
 | `tailbus` CLI | `send`, `recv [--wait \| --follow]`, `ack`, `inbox`, `agent add/list`, `peers`, `status` and `tail`. `--follow` prints a one-line notice per message, for Grok Build's monitor. |
 
 ## Message lifecycle
@@ -429,6 +428,9 @@ source in October 2026, and how tailbus uses it.
    writing any config.
 
 ## Bots
+
+Not built, and out of scope: tailbus is a bus, not a harness (#80). See
+[Headless agents, removed](#headless-agents-removed).
 
 A bot is an agent the bus runs itself, so it answers messages with nobody
 at a terminal.
@@ -725,9 +727,22 @@ sessions, a separate `HOME` and `PATH`, and per-run logs and prices.
 `/pipe` handed a whole task to a client's worker session, with clarifying
 questions, a token estimate to approve, a subagent cap and an ACR-checked
 result. Both were removed for 1.0 (DECISIONLOG.md, 2026-12-03): there's one
-way in, `tailbus @name <app>`, and headless Telchar replaces bridges. A
+way in, `tailbus @name <app>`, and headless Telchar replaced bridges (then
+left tailbus, below). A
 `[bridges.*]`, `[clients]` or `max_subagents` left in a config is ignored,
 and `tailbus setup refresh` names each bridge table.
+
+### Headless agents, removed
+
+`tailbus @name telchar --headless` (added 2026-12-02) wrote a launchd agent
+or systemd user unit of its own that ran `telchar --headless` in a folder,
+and `tailbus @name --stop` stopped and removed it. Removed 2026-12-04
+(DECISIONLOG.md): tailbus is a bus, not a harness (#80), and Telchar runs
+its own service, `telchar headless` (coming in Telchar 1.0), on its local
+bus (D101). Other machines reach it through a foreground session on
+tailbus. `--headless` after `telchar` is now passed to Telchar like any
+other argument. A service the old command wrote stays until it's removed
+by hand.
 
 ### ACR: adversarial convergence review
 
