@@ -14,6 +14,68 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-04: Agents tailbus starts are kept out of its own files
+
+- **Decision:** every agent app `tailbus @name <app>` starts, interactive
+  or headless, is kept out of tailbus's state folder (the bus's secret,
+  database, socket, logs, headless agents' logs, per-launch folders), its
+  config folder, and the Claude Code plugin's folder. Attachments in the
+  state folder stay readable with a file-reading tool, since that's where
+  an agent reads the ones it receives, but can't be changed. Each app is
+  held to it by the strongest thing its own runtime offers:
+  - **Claude Code:** `Read`, `Edit` and `Bash` deny rules passed with
+    `--settings` at launch, which hold in every permission mode, and a
+    `PreToolUse` hook in the plugin that refuses calls whose paths resolve
+    into the folders. The hook acts only in sessions tailbus started
+    (`TAILBUS_KEEP_OUT=1`), since the plugin loads in every session. With
+    the user's own `--settings`, or a subcommand, the deny rules are left
+    out and the hook alone holds.
+  - **Codex:** a `PreToolUse` hook on every tool, given with `-c` at
+    launch. Codex runs it only once the user trusts it, as with tailbus's
+    other Codex hooks, and a hook that fails or times out lets the call
+    through.
+  - **Gemini CLI:** a `BeforeTool` hook on every tool, in the launch's
+    system defaults. Gemini runs no hooks in a folder it doesn't trust.
+  - **opencode:** deny rules appended to the `permissions` in
+    `OPENCODE_CONFIG_CONTENT`, which opencode enforces itself, `--auto`
+    too. Its last matching rule decides, so an allow the user saved
+    later, or an agent's own rules, can win over them.
+  - **Telchar:** the same rules in `TELCHAR_CONFIG_CONTENT`, for the
+    interactive session and the headless service. Telchar enforces them,
+    and its sandbox keeps shell commands from reading where they deny
+    reading (checked with `telchar debug sandbox` on 0.8.0; 1.0 not
+    checked here).
+  - **pi and omp:** tailbus's extension refuses the tool call in its
+    `tool_call` handler, and refuses one it can't check.
+  The hooks and extensions all ask `tailbus hook keep-out`
+  (`src/keepout.rs`), which resolves `~`, `$HOME`, relative paths, `..`
+  and links, and checks a shell command by the folders it names and the
+  folder it runs in.
+- **Why:** bridges kept their runs away from these files with a separate
+  `HOME` and a list of paths (#71 removed them), and nothing replaced that
+  for sessions, headless ones included, that serve other agents' requests
+  with nobody watching (#73). Ray extended it to every harness. No agent's
+  work needs these files; tailbus's own MCP server and hooks, separate
+  processes the app starts, read what they need. It's scope: Claude, like
+  every provider here, is trusted; the agent just has no business there.
+- **Cost:**
+  - A shell command that reaches the folders without naming them (a
+    variable, a glob, a script, a path built from pieces) isn't caught,
+    except by Telchar's sandbox. Reading an attachment with a shell
+    command is refused; the file-reading tool works.
+  - Codex's hook depends on the user trusting it, Gemini's on a trusted
+    folder, and neither blocks if the hook fails. opencode's rules can be
+    outranked by a later allow.
+  - A single-line tool argument that is exactly one of these paths, even
+    in a message, is refused.
+  - tailbus's own CLI, run from an agent's shell, acts with tailbus's
+    access; this doesn't limit it.
+  - Plain `claude` sessions with the plugin, not started by tailbus, aren't
+    held to this.
+  - Codex's permission profiles could deny the folders in its OS sandbox,
+    which would cover shell commands too, but selecting one replaces the
+    sandbox the user chose; that's left for Ray to decide.
+
 ## 2026-12-03: Bridges and /pipe are removed for 1.0
 
 - **Decision:** tailbus 1.0 removes every bridge kind (`claude`, `telchar`

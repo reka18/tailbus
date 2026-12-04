@@ -756,6 +756,21 @@ user runs on their repos, which follows the essay.
 - **Permission answers** (phase 2) come only from a click on an alert on
   one of your own Macs, never from the local socket or another owner's
   machine.
+- **Agents and tailbus's own files:** an agent app started with
+  `tailbus @name <app>` is kept out of tailbus's state folder (attachments
+  readable only), its config folder and the Claude Code plugin's folder,
+  by each app's own runtime: Claude Code's deny rules and `PreToolUse`
+  hook, Codex's `PreToolUse` hook, Gemini CLI's `BeforeTool` hook,
+  opencode's and Telchar's permission rules (Telchar's command sandbox
+  follows its read rules), and the pi and omp extensions' `tool_call`
+  handler. The hooks and extensions ask `tailbus hook keep-out`
+  (`src/keepout.rs`), which resolves paths, `~`, `$HOME`, `..` and links.
+  Shell commands are checked by the folders they name and the folder they
+  run in, which a command that builds the path some other way gets past;
+  only Telchar's sandbox catches that. A Codex hook runs only once trusted,
+  and Gemini runs no hooks in an untrusted folder. The point is scope, no
+  task needs those files, not distrust of a provider. See DECISIONLOG.md,
+  2026-12-04.
 - **Not defended:** a compromised machine on your own tailnet. It already
   has your Tailscale identity. Nor a process of your own user's that reads
   the bus's secret: it can make any token. Doors, in accounts of

@@ -517,6 +517,34 @@ session gets its local path in the message.
 `attachment_store_bytes` (default 16 GiB) caps the store, and
 `attachment_retention_days` (default 7) clears what no open message needs.
 
+## What agents can't touch
+
+No agent's work needs tailbus's own files, so an agent app started with
+`tailbus @name <app>` is kept out of them: its state folder (the bus's
+secret, its database, socket and logs, headless agents' logs), its config
+folder, and the Claude Code plugin's folder. The agent may read the
+attachments it receives, with its file-reading tool, but not change them.
+It's a matter of scope, not of trusting one provider less than another.
+tailbus's own MCP server and hooks, which each app starts, still read what
+they need.
+
+Each app is held to it by its own runtime, as far as that app allows:
+
+| App | How |
+| --- | --- |
+| Claude Code | deny rules in `--settings`, and the plugin's `PreToolUse` hook |
+| Codex | a `PreToolUse` hook (trust it when Codex asks) |
+| Gemini CLI | a `BeforeTool` hook |
+| opencode | permission rules in `OPENCODE_CONFIG_CONTENT` |
+| Telchar | permission rules in `TELCHAR_CONFIG_CONTENT`, which its command sandbox follows too |
+| pi, omp | tailbus's extension refuses the tool call |
+
+A shell command can't be fully contained by reading it. One that names
+these folders, or runs inside one, is refused; one that reaches them some
+other way, through a variable, a glob or a script, isn't caught, except by
+Telchar's sandbox. Plain `claude` sessions, not started by tailbus, aren't
+held to this.
+
 ## How it works
 
 - **Storage.** Each bus keeps its agents' queues and its outbox in SQLite,
