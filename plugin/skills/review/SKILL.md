@@ -38,9 +38,9 @@ Gather all of this with commands, not with a model.
 Start each fresh, so it holds only what you send it:
 
 - **Opus on medium:** a subagent, with the Agent tool's `model` set to Opus and medium effort, and only read-only tools.
-- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless --agent review -m <provider>/<glm model>` (Telchar takes the model as provider/model, such as `openrouter/z-ai/glm-5.2`; `telchar models` lists them), asked with `tailbus call <name>@<machine>`.
+- **GLM on high:** a session of its own on GLM, such as a headless Telchar agent started for this review: `tailbus @<name> telchar --headless --read-only --agent review -m <provider>/<glm model>` (Telchar takes the model as provider/model, such as `openrouter/z-ai/glm-5.2`; `telchar models` lists them), asked with `tailbus call <name>@<machine>`.
   - **Its own copy:** start it from a copy of the head made for it alone, `git worktree add --detach <copies>/<review id>-reviewer <head>`, never from your user's checkout or the checkers' copy in step 3, so nothing it does can touch the tests' evidence. Remove the copy when its call is done.
-  - **Read-only:** Telchar's built-in `review` agent is enforced read-only by its runtime: no edit or write, only read-only git commands in the shell, no secret files, no subagents. The separate copy still protects the evidence.
+  - **Read-only:** `--read-only` (Telchar 1.0) is enforced by Telchar's runtime for every model and provider: only reading, searching and read-only git in the shell, no secret files, no edits, subagents or bus sends, and nothing (config, approvals, `--auto`, answers) can loosen it. `--agent review` gives it the reviewer's instructions. The separate copy still protects the evidence.
   - **Fresh:** a headless agent keeps its session between requests and continues its folder's last session when it starts. Give each fresh call a new name and a new copy, and stop it with `tailbus @<name> --stop` when its call is done.
 
 Use the bindings your user names instead, when they name them. If either can't be reached, ask your user whether to go on with one, and say so in the report. Don't give either reviewer your reasoning or this conversation.
