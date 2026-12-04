@@ -14,6 +14,19 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+
+## 2026-12-04: Team mode is off by default, behind a build feature
+
+- **Decision:** team mode is built only with the `team` Cargo feature, off
+  by default, so release builds don't have it. Without it, `team` in
+  config.toml is ignored with a warning, `--team` is refused, and
+  `tailbus approve`, `reject` and `approvals` are hidden from help. The code
+  stays in the repository, and its tests still run.
+- **Why:** Ray: "We want to leave it off for now." It hasn't been tested
+  between two real owners. Someone who builds from source can turn it on.
+- **Cost:** teammates configured on a machine stop reaching its sessions
+  after this upgrade, until it runs a build with the feature.
+
 ## 2026-12-03: Bridges and /pipe are removed for 1.0
 
 - **Decision:** tailbus 1.0 removes every bridge kind (`claude`, `telchar`

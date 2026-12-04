@@ -117,10 +117,13 @@ enum Cmd {
     },
     /// List your pending team approvals, on all your machines: teammates'
     /// requests your sessions are asking to act on.
+    #[cfg_attr(not(feature = "team"), command(hide = true))]
     Approvals,
     /// Allow a session to act on a teammate's request (from `approvals`).
+    #[cfg_attr(not(feature = "team"), command(hide = true))]
     Approve { id: String },
     /// Refuse it: the teammate is told you declined.
+    #[cfg_attr(not(feature = "team"), command(hide = true))]
     Reject { id: String },
     /// Show the daemon's state.
     Status,

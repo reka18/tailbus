@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// These run `--team`, which only a build with the `team` feature takes.
+#![cfg(feature = "team")]
 //! Regression tests from the review of #68, O-N6 and O-N10: `tailbus @name
 //! claude` against a stand-in `claude` on PATH that prints its team
 //! variable and its arguments.

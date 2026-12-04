@@ -393,6 +393,12 @@ pub fn run(action: Action) -> Result<()> {
         }
     };
     if launch.team {
+        if !crate::config::TEAM_MODE {
+            anyhow::bail!(
+                "--team: team mode is off in this build of {APP_NAME}. It's built only with \
+                 the `team` feature (`cargo build --features team`)"
+            );
+        }
         if let Some(why) = team_refused(launch.app) {
             anyhow::bail!(why);
         }
@@ -629,7 +635,12 @@ mod tests {
             assert!(why.contains(app.word()), "{why}");
         }
         let err = run(Action::Start(start(&["@api", "codex", "--team"]))).unwrap_err();
-        assert!(format!("{err:#}").contains("only Claude Code"), "{err:#}");
+        let want = if crate::config::TEAM_MODE {
+            "only Claude Code"
+        } else {
+            "team mode is off"
+        };
+        assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 
     #[test]
