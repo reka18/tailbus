@@ -12,9 +12,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::config::{APP_NAME, Paths, app, env_var};
 use crate::format::Tools;
 use crate::local::{Client, Events, Inbox, Moved, Peers, Request, Sent, Status, Thread};
-use crate::proto::{AgentList, RunOptions};
+use crate::proto::AgentList;
 use crate::util::{derive_agent_name, rfc3339};
-use crate::{bridge, call, daemon, format, hook, local, mcp, setup, usage, util};
+use crate::{call, daemon, format, hook, local, mcp, setup, usage, util};
 
 /// The program's name and what it is come from its `App`, at run time.
 #[derive(Parser)]
@@ -59,48 +59,26 @@ enum Cmd {
         /// The message. Read from stdin when left out or `-`. One over 64
         /// KiB is sent as an attachment.
         body: Option<String>,
-        /// Limit the run to these of the tools the agent's config allows.
-        #[arg(long, value_delimiter = ',', value_name = "NAMES")]
-        tools: Option<Vec<String>>,
-        /// `fresh` or `per-sender`, if the agent's config allows it.
-        #[arg(long, value_name = "MODE")]
-        session: Option<String>,
-        /// How long the run can take, up to the agent's configured maximum.
-        #[arg(long, value_name = "SECS")]
-        run_timeout: Option<u64>,
-        /// Run in this directory, if the agent's config allows it.
-        #[arg(long, value_name = "DIR")]
-        workdir: Option<String>,
-        /// Run on this model, if the agent's config allows it.
-        #[arg(long, value_name = "NAME")]
-        model: Option<String>,
-        /// Think this hard, such as `high`, if the agent's config allows it.
-        #[arg(long, value_name = "LEVEL")]
-        effort: Option<String>,
-        /// Continue an earlier run of yours, by its ID: its agent's session,
-        /// in the same working directory, with this message next.
-        #[arg(long = "continue", value_name = "RUN_ID")]
-        continue_run: Option<String>,
         /// A file to attach. Can be given more than once.
         #[arg(long, value_name = "FILE")]
         attach: Vec<PathBuf>,
-        /// How long this command waits for the reply, and then cancels. It
-        /// counts time spent queued behind the agent's other runs. To limit
-        /// only the run, use --run-timeout and leave this out.
+        /// How long this command waits for the reply, and then cancels the
+        /// request.
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
-        /// Leave the run going if this command is interrupted or times out.
+        /// Leave the request open if this command is interrupted or times
+        /// out.
         #[arg(long)]
         no_cancel: bool,
-        /// Print the reply and its details as JSON.
+        /// Print the reply as JSON.
         #[arg(long)]
         json: bool,
-        /// Also print the run's ID and what it used to stderr.
+        /// Also print the request's ID to stderr.
         #[arg(long)]
         verbose: bool,
     },
-    /// Cancel a run of yours, by its ID.
-    Cancel { run_id: String },
+    /// Cancel a request of yours, by its ID.
+    Cancel { id: String },
     /// Take your next messages.
     Recv {
         /// Wait for one to arrive.
@@ -169,11 +147,6 @@ enum Cmd {
     Service {
         #[command(subcommand)]
         command: ServiceCmd,
-    },
-    /// Answer an agent's messages with a headless CLI agent.
-    Bridge {
-        #[command(subcommand)]
-        command: BridgeCmd,
     },
 }
 
@@ -250,51 +223,16 @@ enum SetupApp {
     /// Everything: the daemon's service, and each agent app that's installed.
     All,
     /// After a new binary is in place: bring what setup wrote up to it.
-    /// Bridges written out in full take its defaults, and the plugin and
-    /// the /pipe skill are this version's. Each file it changes is backed up first, and it
-    /// restarts only the bridges whose tables changed. Safe to run again.
+    /// The plugin and the /pipe skill are this version's, and it warns of
+    /// `[bridges.*]` tables left in the config, which 1.0 removed. Safe to
+    /// run again.
     Refresh,
 }
 
 #[derive(Subcommand)]
-enum BridgeCmd {
-    /// Run a bridge in the foreground.
-    Run { agent: String },
-    /// Start a bridge now and at every login, replacing a running one.
-    Install {
-        agent: String,
-        /// Restart at once, cutting short its runs under way.
-        #[arg(long)]
-        now: bool,
-    },
-    /// Stop a bridge and stop starting it at login.
-    Uninstall { agent: String },
-    /// Show how the bridges in the config are doing.
-    Status { agent: Option<String> },
-    /// List the kinds a bridge's table can name, one a line.
-    Kinds,
-    /// Show what's kept of a run: its record, or its output.
-    Log {
-        agent: String,
-        run_id: String,
-        /// Print its stdout instead.
-        #[arg(long, conflicts_with = "stderr")]
-        stdout: bool,
-        /// Print its stderr instead.
-        #[arg(long)]
-        stderr: bool,
-    },
-}
-
-#[derive(Subcommand)]
 enum ServiceCmd {
-    /// Start the daemon now and at every login, replacing a running one. It
-    /// waits for bridge runs under way to finish first.
-    Install {
-        /// Restart at once, cutting short what's under way.
-        #[arg(long)]
-        now: bool,
-    },
+    /// Start the daemon now and at every login, replacing a running one.
+    Install,
     /// Stop the daemon and stop starting it at login.
     Uninstall,
 }
@@ -355,14 +293,6 @@ fn agent_name(explicit: Option<String>) -> Result<String> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    // Needs nothing set up, so a program setting up a bridge can always ask.
-    if let Cmd::Bridge {
-        command: BridgeCmd::Kinds,
-    } = cli.command
-    {
-        bridge::print_kinds();
-        return Ok(ExitCode::SUCCESS);
-    }
     // Before anything that could fail aloud: it must print nothing the app
     // would read.
     if let Cmd::Hook {
@@ -431,39 +361,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             SetupApp::Refresh => crate::refresh::run(&paths)?,
         },
         Cmd::Service { command } => match command {
-            ServiceCmd::Install { now } => setup::service_install(&paths, now)?,
+            ServiceCmd::Install => setup::service_install(&paths)?,
             ServiceCmd::Uninstall => setup::service_uninstall(&paths)?,
-        },
-        Cmd::Bridge { command } => match command {
-            BridgeCmd::Run { agent } => bridge::run(&paths, &agent)?,
-            BridgeCmd::Install { agent, now } => setup::bridge_install(&paths, &agent, now)?,
-            BridgeCmd::Uninstall { agent } => setup::bridge_uninstall(&paths, &agent)?,
-            BridgeCmd::Status { agent } => bridge::status(&paths, agent.as_deref())?,
-            BridgeCmd::Kinds => bridge::print_kinds(),
-            BridgeCmd::Log {
-                agent,
-                run_id,
-                stdout,
-                stderr,
-            } => {
-                let part = match (stdout, stderr) {
-                    (true, _) => Some("stdout"),
-                    (_, true) => Some("stderr"),
-                    _ => None,
-                };
-                bridge::show_log(&paths, &agent, &run_id, part)?;
-            }
         },
         Cmd::Call {
             to,
             body,
-            tools,
-            session,
-            run_timeout,
-            workdir,
-            model,
-            effort,
-            continue_run,
             attach,
             timeout,
             no_cancel,
@@ -473,17 +376,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let args = call::Args {
                 to,
                 body,
-                options: RunOptions {
-                    tools,
-                    session,
-                    timeout: run_timeout,
-                    workdir,
-                    model,
-                    effort,
-                    log: None,
-                    continue_run,
-                    ..RunOptions::default()
-                },
                 attach,
                 timeout,
                 no_cancel,
@@ -492,7 +384,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             return Ok(call::call(&paths, agent_name(cli.agent)?, args));
         }
-        Cmd::Cancel { run_id } => return Ok(call::cancel(&paths, agent_name(cli.agent)?, &run_id)),
+        Cmd::Cancel { id } => return Ok(call::cancel(&paths, agent_name(cli.agent)?, &id)),
         Cmd::Send {
             to,
             body,

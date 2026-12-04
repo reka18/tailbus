@@ -588,13 +588,6 @@ impl Store {
         Ok(first)
     }
 
-    #[cfg(test)]
-    pub fn sent_ids(&self, agent: &str) -> Result<Vec<String>> {
-        let mut stmt = self.db.prepare("SELECT id FROM sent WHERE agent = ?1")?;
-        let rows = stmt.query_map([agent], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// The answer `agent` got to its message `id`, if it has one. A
     /// progress note or an ask on it isn't one.
     pub fn reply_for(&self, agent: &str, id: &str) -> Result<Option<Incoming>> {
@@ -1267,7 +1260,7 @@ mod tests {
                 .map(|o| o.msg.id)
                 .collect()
         };
-        // While the request is open, so is its cancel: a bridge answers it.
+        // While the request is open, so is its cancel.
         assert_eq!(ids(&s), ["r", "c"]);
         // The recipient's bus marks the request handled when it takes the
         // cancel; the cancel itself is never answered.

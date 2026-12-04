@@ -63,11 +63,6 @@ impl Attachments {
         }
     }
 
-    #[cfg(test)]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Where an attachment with this hash is, or would be.
     pub fn path(&self, sha256: &str) -> PathBuf {
         self.dir.join(sha256)

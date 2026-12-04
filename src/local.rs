@@ -14,11 +14,6 @@ use crate::config::APP_NAME;
 use crate::proto::{AgentList, Message};
 use crate::store::{Incoming, Outgoing};
 
-/// How `tailbus bridge` sessions' names start. Like the CLI's, their
-/// handoffs don't count toward the limit: nobody can type in a bridge's
-/// session to clear it, and a bridge only ever sends responses.
-pub const BRIDGE_SESSION: &str = "bridge-";
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -37,8 +32,9 @@ pub enum Request {
         /// How the session is billed, from `claude auth status`.
         #[serde(default)]
         billing: Option<crate::proto::Billing>,
-        /// The model it runs, when it's known at the start, as a bridge's
-        /// is. Hooks report a Claude Code session's later.
+        /// The model it runs, when it's known at the start, from the app's
+        /// environment or `model_set`. Hooks report a Claude Code session's
+        /// later.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// Started with `--team`: teammates may see it and send it
@@ -58,8 +54,8 @@ pub enum Request {
         /// A `/pipe` step.
         #[serde(default)]
         pipe: Option<crate::proto::Pipe>,
-        /// A bridge's result and attachments. An older daemon drops these,
-        /// which costs the detail and not the reply.
+        /// Attachments, a progress note, an ask or an answer. An older
+        /// daemon drops these.
         #[serde(default)]
         ext: Option<Box<crate::proto::Extras>>,
     },
@@ -86,8 +82,8 @@ pub enum Request {
         id: String,
         wait_secs: u64,
     },
-    /// Asks the bridge running one of this agent's runs to cancel it. The
-    /// reply is a `Sent`.
+    /// Cancels one of this agent's requests: the session working on it is
+    /// told to stop. The reply is a `Sent`.
     Cancel {
         agent: String,
         run_id: String,

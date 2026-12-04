@@ -334,60 +334,13 @@ pub fn tagged_as(item: &Item, inline: bool) -> String {
     if let Some(r) = &m.reply_to {
         let _ = write!(attrs, " reply-to=\"{r}\"");
     }
-    if let Some(r) = m.result() {
-        let _ = write!(
-            attrs,
-            " status=\"{}\" run-id=\"{}\" duration-ms=\"{}\"",
-            r.status.as_str(),
-            attr(&r.run_id),
-            r.duration_ms
-        );
-        if let Some(code) = r.exit_code {
-            let _ = write!(attrs, " exit-code=\"{code}\"");
-        }
-        if let Some(a) = &r.applied {
-            let _ = write!(
-                attrs,
-                " session=\"{}\" timeout=\"{}\" workdir=\"{}\"",
-                attr(&a.session),
-                a.timeout,
-                attr(&a.workdir)
-            );
-            if let Some(model) = &a.model {
-                let _ = write!(attrs, " model=\"{}\"", attr(model));
-            }
-            if let Some(tools) = &a.tools {
-                let _ = write!(attrs, " tools=\"{}\"", attr(&tools.join(",")));
-            }
-        }
-        if let Some(u) = &r.usage {
-            let _ = write!(
-                attrs,
-                " tokens-in=\"{}\" tokens-out=\"{}\"",
-                u.input_tokens + u.cache_read_tokens + u.cache_write_tokens,
-                u.output_tokens
-            );
-            if let Some(usd) = u.usd {
-                let _ = write!(attrs, " usd=\"{usd:.4}\"");
-            }
-        }
-        if let Some(id) = &r.session_id {
-            let _ = write!(attrs, " session-id=\"{}\"", attr(id));
-        }
-    }
     // Tagged as this program's, and a body can't close its tag early.
     let tag = crate::config::app().name;
     let close = |text: &str| text.replace(&format!("</{tag}-"), &format!("<\\/{tag}-"));
     let mut out = format!("<{tag}-message {attrs}>\n{}\n", close(&m.body));
-    if let Some(tail) = m.result().and_then(|r| r.stderr_tail.as_ref()) {
-        let _ = writeln!(out, "<{tag}-stderr>\n{}\n</{tag}-stderr>", close(tail));
-    }
     if let Some(answer) = m.answer() {
         let json = serde_json::to_string(answer).unwrap_or_default();
         let _ = writeln!(out, "<{tag}-answer>{}</{tag}-answer>", close(&json));
-    }
-    for warning in m.result().map_or(&[][..], |r| &r.warnings) {
-        let _ = writeln!(out, "<{tag}-warning>{}</{tag}-warning>", close(warning));
     }
     for a in m.attachments() {
         let text = a.path.as_deref().filter(|_| inline).and_then(inline_text);

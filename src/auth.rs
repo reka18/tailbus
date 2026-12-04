@@ -1,7 +1,7 @@
 //! Which agent a client of the daemon's socket is.
 //!
 //! The socket lets in only the daemon's own user, but every process of that
-//! user's could reach it, a bridge's run among them. So each request also
+//! user's could reach it, any agent's tools among them. So each request also
 //! carries a token, and the daemon serves only what the token allows:
 //!
 //! - an agent's token acts as that agent and no other: its messages, its
@@ -11,9 +11,7 @@
 //!
 //! Tokens are made from one secret, a `0600` file in the state directory
 //! that the daemon makes when it starts. A client that can read it can make
-//! any token, so it's the file that's kept from runs: it's on the list a
-//! bridge gives each run of paths to keep away from. A run's own channel
-//! back is its bridge's ask channel, with a token for that run alone.
+//! any token, so it's the file to keep from agents' tools.
 //! Each connection is one client: the first token it uses is the only one
 //! it can use.
 
@@ -204,8 +202,7 @@ pub fn no_token() -> String {
     format!(
         "this client sent no token, and the {APP_NAME} daemon now needs one, to know which \
          agent it is. Either it's an older {APP_NAME} than the daemon ({}), or it can't read \
-         the bus's secret file. Restart it to load the installed binary: restart the agent's \
-         session, or run `{APP_NAME} setup refresh` for bridges",
+         the bus's secret file. Restart the agent's session to load the installed binary",
         env!("CARGO_PKG_VERSION")
     )
 }

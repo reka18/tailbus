@@ -32,7 +32,7 @@ pub struct Message {
     /// A receiving bus believes it only from its owner's own machines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attended: bool,
-    /// What a bridge request or its reply carries beside the text.
+    /// What a message carries beside its text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<Box<Extras>>,
 }
@@ -40,25 +40,19 @@ pub struct Message {
 /// What travels beside a message's text.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Extras {
-    /// A request's options for its run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<RunOptions>,
     /// Files that go with it, already on the receiving bus when it arrives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
-    /// On a bridge's reply, how the run went.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<RunResult>,
-    /// Cancels the sender's request with this ID: a bridge kills its run,
-    /// and a session is told to stop.
+    /// Cancels the sender's request with this ID: the session working on it
+    /// is told to stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel: Option<String>,
     /// A progress note on a request its sender is still working on: it
     /// shows under the request, and doesn't answer it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub progress: bool,
-    /// A bridge's run asking the human behind its request, on the request:
-    /// like a progress note, it doesn't answer the request.
+    /// An agent working on a request asking the human behind it, on the
+    /// request: like a progress note, it doesn't answer the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Box<RunAsk>>,
     /// The human's answer to an ask, from the agent it was sent to.
@@ -71,9 +65,9 @@ pub struct Extras {
     pub team: Option<String>,
 }
 
-/// What a headless run asks the human behind its request: a permission, or
-/// a set of questions. Its bridge relays it from the run's ask channel to
-/// the request's sender, whose session shows it to its user.
+/// What an agent working on a request asks the human behind it: a
+/// permission, or a set of questions. It goes to the request's sender,
+/// whose session shows it to its user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAsk {
     /// Unix milliseconds. An answer after it is dropped.
@@ -228,44 +222,6 @@ impl RunAnswer {
     }
 }
 
-/// What a request asks of its run. These can only narrow what the agent's
-/// config allows, and the bridge refuses anything else. Values are strings
-/// so that a bad one gets a refusal that names it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// Seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workdir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// How hard the agent thinks, such as `high`, in the agent's own words.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    /// True: also copy a Claude Code agent's transcripts into the run's log.
-    /// A bridge keeps every run's log and folder either way,
-    /// until its daemon's cleanup clears them, so false asks for nothing
-    /// less.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log: Option<bool>,
-    /// The MCP servers the call may use, by name. Left out or empty, a
-    /// bridge whose agent can turn MCP off gives it none of the host's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp: Option<Vec<String>>,
-    /// The ID of an earlier run of the sender's to continue: its agent's
-    /// session, in the same working directory and session mode, with this
-    /// request's message as the next prompt. Only a bridge whose config
-    /// has `resume_args` can.
-    #[serde(default, rename = "continue", skip_serializing_if = "Option::is_none")]
-    pub continue_run: Option<String>,
-}
-
 /// A file held by its hash on each bus it reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
@@ -276,154 +232,6 @@ pub struct Attachment {
     /// travels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RunStatus {
-    Ok,
-    Failed,
-    Timeout,
-    Refused,
-    Cancelled,
-}
-
-impl RunStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RunStatus::Ok => "ok",
-            RunStatus::Failed => "failed",
-            RunStatus::Timeout => "timeout",
-            RunStatus::Refused => "refused",
-            RunStatus::Cancelled => "cancelled",
-        }
-    }
-}
-
-/// How a bridge's run went.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunResult {
-    pub status: RunStatus,
-    /// The ID of the request, which every try at it shares.
-    pub run_id: String,
-    /// Left out when the agent didn't exit by itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    pub duration_ms: u64,
-    /// The end of stderr on a failure, with secrets taken out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stderr_tail: Option<String>,
-    /// What the run really used.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied: Option<Applied>,
-    /// The hash of the attachment holding the whole reply, when it's too
-    /// large for the body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub full_reply: Option<String>,
-    /// What the run's model calls used, as the agent recorded them. Left
-    /// out when its bridge isn't told where to look, or found nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<RunUsage>,
-    /// The ID of the agent's own session for the run, as its record names
-    /// it, such as Telchar's `ses_…`: what a later request continues.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// Warnings the agent recorded, which a run that went well otherwise
-    /// loses with its stderr.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-/// What a run's model calls used, by the agent's own record. It's what the
-/// agent says, so it's for costs, never for what's allowed.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct RunUsage {
-    /// The model calls counted.
-    pub calls: u64,
-    /// Input that wasn't read from a cache.
-    pub input_tokens: u64,
-    /// Output, thinking included.
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub cache_read_tokens: u64,
-    #[serde(default)]
-    pub cache_write_tokens: u64,
-    /// The thinking part of the output, if the agent says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_tokens: Option<u64>,
-    /// What the agent says it cost, in US dollars, when it said so for every
-    /// call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub models: Vec<String>,
-    /// The files the call's agent read, as its tool calls named them, each
-    /// once, in the order first read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub opened: Vec<String>,
-    /// The first model call's own figures: what a run's first turn read
-    /// from a prompt cache, which says whether a warm-up worked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_turn: Option<TurnUsage>,
-    /// Tokens a turn was billed fresh though the turn before it had just
-    /// sent them: what the provider's cache should have served, and didn't.
-    /// Counted within a session, from its second turn on.
-    #[serde(default)]
-    pub cache_shortfall_tokens: u64,
-    /// What the agent says the fresh input and the input read from a cache
-    /// cost, in US dollars, when it splits its cost: what gives the rates
-    /// a shortfall is repriced at.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_cache_read: Option<f64>,
-    /// The tool calls the model calls made: with `calls`, how many each
-    /// turn asked for at once.
-    #[serde(default)]
-    pub tool_calls: u64,
-    /// Its bridge counts tool calls, so `tool_calls` of 0 means none were
-    /// made, not that none were counted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub counts_tools: bool,
-    /// The tools the model calls asked for, by name, and how often: what
-    /// shows a call reaching for a tool it wasn't given, whether or not
-    /// it ran.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub tools: std::collections::BTreeMap<String, u64>,
-}
-
-/// One model call's tokens, by the agent's own record.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnUsage {
-    /// Input that wasn't read from a cache.
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub cache_read_tokens: u64,
-    #[serde(default)]
-    pub cache_write_tokens: u64,
-}
-
-impl TurnUsage {
-    /// The whole prompt: fresh, read from a cache and written to one.
-    pub fn prompt(&self) -> u64 {
-        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
-    }
-}
-
-/// The options a run actually had.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Applied {
-    /// Set when the request narrowed the tools.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
-    pub session: String,
-    pub timeout: u64,
-    pub workdir: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
 }
 
 /// A `/pipe` message: a task handed to a worker, the worker's clarifying
@@ -550,17 +358,11 @@ impl Message {
         self.ext.as_ref().map_or(&[], |e| &e.attachments)
     }
 
-    pub fn result(&self) -> Option<&RunResult> {
-        self.ext.as_ref().and_then(|e| e.result.as_ref())
-    }
-
     /// Whether its meaning would change on a bus that dropped `ext`, so it
-    /// has to go by a route an old bus turns down. A reply's result is
-    /// only extra detail, and goes the old way.
+    /// has to go by a route an old bus turns down.
     pub fn needs_new_bus(&self) -> bool {
         self.ext.as_ref().is_some_and(|e| {
-            e.options.is_some()
-                || e.cancel.is_some()
+            e.cancel.is_some()
                 || !e.attachments.is_empty()
                 || e.progress
                 || e.ask.is_some()

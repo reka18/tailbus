@@ -636,12 +636,6 @@ impl Bus {
                  move that line to {to}"
             ));
         }
-        if self.cfg.bridges.contains_key(from) {
-            notes.push(format!(
-                "config.toml still has [bridges.{from}], which takes the name back \
-                 when that bridge starts; rename the table and reinstall the bridge"
-            ));
-        }
         Ok(Moved { waiting, notes })
     }
 
@@ -1519,7 +1513,7 @@ impl Bus {
         }
         if now_ms() > ask.expires_at {
             bail!(
-                "ask {r} expired at {}, so the run went on without an answer: tell your user it \
+                "ask {r} expired at {}, so the agent went on without an answer: tell your user it \
                  expired",
                 crate::util::rfc3339(ask.expires_at)
             );
@@ -1831,8 +1825,6 @@ impl Bus {
         }
     }
 
-    /// Asks the bridge that has one of `agent`'s runs to cancel it. Only a
-    /// run this agent sent can be named here, and the bridge checks too.
     /// The message `id` that `agent` sent, or why there's none.
     pub fn own_outgoing(&self, agent: &str, id: &str) -> Result<Outgoing> {
         self.db()
@@ -1841,9 +1833,8 @@ impl Bus {
             .with_context(|| format!("{agent} sent no message {id}"))
     }
 
-    /// Cancels request `run` that `agent` sent. A bridge kills its run and
-    /// answers the cancel; an agent served by a session gets the cancel as
-    /// a notice, and its bus refuses an answer or ask on the request from
+    /// Cancels request `run` that `agent` sent. The agent's session gets the
+    /// cancel as a notice, and its bus refuses an answer or ask on the request from
     /// then on. Asks on it still open with `agent` are closed.
     pub fn cancel_run(&self, agent: &str, run: &str) -> Result<Sent> {
         let sent = self
@@ -1879,26 +1870,9 @@ impl Bus {
         Ok(cancel)
     }
 
-    /// Whether a bridge serves `agent`, which answers a cancel itself: its
-    /// config names it, the request went to a bridge's session, or a
-    /// bridge held the name last.
-    fn bridged(&self, agent: &str, request: Option<&Incoming>) -> bool {
-        self.cfg.bridges.contains_key(agent)
-            || request
-                .and_then(|r| r.session.as_deref())
-                .is_some_and(|s| s.starts_with(crate::local::BRIDGE_SESSION))
-            || self.db().agents().is_ok_and(|list| {
-                list.iter().any(|a| {
-                    a.name == agent
-                        && a.app.as_deref() == Some(crate::bridge::bridge_app().as_str())
-                })
-            })
-    }
-
-    /// Readies a cancel arriving for an agent here. A bridge takes it as it
-    /// is. For an agent served by a session, it has to name an open request
-    /// its sender sent the agent, and it reaches the session as a notice
-    /// on that request: returns the request, for [`Bus::cancelled`] to
+    /// Readies a cancel arriving for an agent here. It has to name an open
+    /// request its sender sent the agent, and it reaches the session as a
+    /// notice on that request: returns the request, for [`Bus::cancelled`] to
     /// mark once the cancel is stored. Err says why it's refused.
     fn cancel_arriving(&self, msg: &mut Message) -> Result<Option<String>, String> {
         let Some(r) = msg.cancel().map(str::to_string) else {
@@ -1909,9 +1883,6 @@ impl Bus {
         let request = found.filter(|m| {
             name_part(&m.msg.to) == agent && m.msg.from == msg.from && m.msg.expects_reply
         });
-        if self.bridged(&agent, request.as_ref()) {
-            return Ok(None);
-        }
         let Some(request) = request else {
             return Err(format!("{} has no request {r} from {}", msg.to, msg.from));
         };
@@ -2331,9 +2302,6 @@ impl Bus {
         let mut msg = msg.clone();
         if let Some(ext) = &mut msg.ext {
             ext.attachments.clear();
-            if let Some(result) = &mut ext.result {
-                result.full_reply = None;
-            }
         }
         msg.body = format!("{}\n\n[{machine} couldn't take the rest: {why}]", msg.body);
         self.event(format!(
@@ -3256,15 +3224,16 @@ pub(crate) mod tests {
         assert_eq!(model_of("code").as_deref(), Some("claude-opus-5-5"));
         bus.release("code", token + 1);
         assert_eq!(model_of("code"), None);
-        // A bridge says its model when it claims the name.
-        let bridge = Claim {
-            session: "bridge-x",
-            app: Some("bridge"),
+        // A session that knows its model at the start, from its app's
+        // environment or `model_set`, says it when it claims the name.
+        let known = Claim {
+            session: "s7",
+            app: Some("telchar"),
             client_pid: 7,
             model: Some("claude-sonnet-5-5"),
             ..Claim::default()
         };
-        bus.hold("api", &bridge).unwrap().unwrap();
+        bus.hold("api", &known).unwrap().unwrap();
         assert_eq!(model_of("api").as_deref(), Some("claude-sonnet-5-5"));
     }
 

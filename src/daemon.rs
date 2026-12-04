@@ -20,8 +20,8 @@ use crate::bus::{Bus, Claim, Draft, Handoff, Waited};
 use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::local::{
-    self, AgentStatus, Awaited, BRIDGE_SESSION, Events, Held, Hello, Item, Messages, Request,
-    Status, Thread, Verdict, Waiting, Waits, Woken,
+    self, AgentStatus, Awaited, Events, Held, Hello, Item, Messages, Request, Status, Thread,
+    Verdict, Waiting, Waits, Woken,
 };
 use crate::net;
 use crate::permission;
@@ -81,19 +81,6 @@ pub fn run(paths: &Paths) -> Result<()> {
         thread::spawn(move || {
             for line in crate::refresh::at_start(&paths) {
                 bus.event(line);
-            }
-        });
-    }
-    {
-        // What bridges leave, which they keep to be looked at,
-        // goes here once it's old, and nowhere else.
-        let (bus, paths) = (bus.clone(), paths.clone());
-        thread::spawn(move || {
-            loop {
-                for line in crate::cleanup::sweep(&paths) {
-                    bus.event(line);
-                }
-                thread::sleep(crate::cleanup::EVERY);
             }
         });
     }
@@ -532,12 +519,9 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             check_name(&agent)?;
             bus.db().agent_live(&agent, None, now_ms())?;
             let max = max.clamp(1, 100);
-            // An agent session's handoffs count toward the limit; the CLI's,
-            // a bridge's and a door's don't.
-            let how = if session == "cli"
-                || session.starts_with(BRIDGE_SESSION)
-                || session.starts_with(crate::door::DOOR_SESSION)
-            {
+            // An agent session's handoffs count toward the limit; the CLI's
+            // and a door's don't.
+            let how = if session == "cli" || session.starts_with(crate::door::DOOR_SESSION) {
                 Handoff::Free
             } else {
                 Handoff::Tool

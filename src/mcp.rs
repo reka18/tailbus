@@ -20,9 +20,7 @@ use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::format::{self, Tools};
 use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Seen, Sent, Thread};
-use crate::proto::{
-    Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunAsk, RunOptions, Used,
-};
+use crate::proto::{Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunAsk, Used};
 use crate::{config, usage, util};
 
 /// Revisions this server speaks. Claude Code also offers 2026-07-28, but
@@ -71,7 +69,7 @@ const VERSION_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// session's server, which keeps running the binary it started with.
 fn update_notice(daemon: &str) -> Option<String> {
     let mine = env!("CARGO_PKG_VERSION");
-    crate::compat::later(daemon, mine).then(|| {
+    crate::util::later(daemon, mine).then(|| {
         format!(
             "({APP_NAME} was updated to {daemon}; restart this session to load it. Its \
              {APP_NAME} tools are still {mine}'s.)"
@@ -461,8 +459,7 @@ impl Server {
                     },
                 )?;
                 Ok(format!(
-                    "{} A bridge answers this, and run {run_id}'s own reply comes with status \
-                     cancelled. A session is told to stop, and doesn't answer {run_id}.",
+                    "{} Its session is told to stop, and doesn't answer {run_id}.",
                     format::sent(&sent)
                 ))
             }
@@ -1019,18 +1016,11 @@ fn answer_text(answer: &RunAnswer) -> String {
 
 /// What `msg_send` carries beside its text, if anything.
 fn extras(args: &Value) -> Result<Option<Extras>> {
-    let options = match &args["options"] {
-        Value::Null => None,
-        options => Some(
-            serde_json::from_value::<RunOptions>(options.clone())
-                .map_err(|e| anyhow!("options: {e}"))?,
-        ),
-    };
     let files: Vec<&str> = args["attachments"]
         .as_array()
         .map(|list| list.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if options.is_none() && files.is_empty() {
+    if files.is_empty() {
         return Ok(None);
     }
     let paths = Paths::find()?;
@@ -1045,7 +1035,6 @@ fn extras(args: &Value) -> Result<Option<Extras>> {
         .map(|f| store.add_file(Path::new(f)))
         .collect::<Result<_>>()?;
     Ok(Some(Extras {
-        options,
         attachments,
         ..Extras::default()
     }))
@@ -1109,20 +1098,6 @@ fn tools() -> Value {
                     "reply_to": {"type": "string", "description": "The id of the message this answers"},
                     "progress": {"type": "boolean", "description": "With reply_to: a progress note on a request you're still working on, which shows under it and doesn't answer it. `to` is then ignored."},
                     "expects_reply": {"type": "boolean", "description": "Whether it asks for an answer. Defaults to true for a new message and false for a reply."},
-                    "options": {
-                        "type": "object",
-                        "description": "For a bridge agent: what this run may use. These can only narrow what the agent's config allows, and anything else gets a reply with status refused and no run.",
-                        "properties": {
-                            "tools": {"type": "array", "items": {"type": "string"}, "description": "A subset of the tools the agent's config allows"},
-                            "session": {"type": "string", "enum": ["fresh", "per-sender"]},
-                            "timeout": {"type": "integer", "description": "Seconds, up to the agent's configured maximum"},
-                            "workdir": {"type": "string", "description": "From the agent's allow-list"},
-                            "model": {"type": "string", "description": "From the agent's allow-list"},
-                            "effort": {"type": "string", "description": "How hard it thinks, from the agent's allow-list"},
-                            "continue": {"type": "string", "description": "The run ID of an earlier request of yours to this agent: continues its session, in the same working directory, with this message next. Leave out session."}
-                        },
-                        "additionalProperties": false
-                    },
                     "attachments": {"type": "array", "items": {"type": "string"}, "description": "Paths of files to send with it, checked by hash. The recipient gets each as a local file. Use this for anything over 64 KiB."}
                 },
                 "required": ["to", "body"]
@@ -1131,7 +1106,7 @@ fn tools() -> Value {
         },
         {
             "name": "msg_cancel",
-            "description": "Cancel a request of yours, by the id msg_send gave it. On a bridge agent, it kills the run's whole process tree, and the run's reply comes with status cancelled. On an agent served by a session, the session gets a cancel notice (kind=\"cancel\") and stops; no answer comes, and its bus refuses one. You can't cancel another sender's request.",
+            "description": "Cancel a request of yours, by the id msg_send gave it. The agent's session gets a cancel notice (kind=\"cancel\") and stops; no answer comes, and its bus refuses one. You can't cancel another sender's request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1299,7 +1274,7 @@ fn tools() -> Value {
         },
         {
             "name": "ask_answer",
-            "description": "Send your user's answer to an ask (kind=\"ask\"): an agent working on your request (a headless run or a session) asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as one option per reply it offers, Allow once (reply \"once\"), Allow for the rest of that session (reply \"session\") and Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
+            "description": "Send your user's answer to an ask (kind=\"ask\"): an agent working on your request asking your user something. Show the ask to your user first, exactly as given, with your question UI: a permission as one option per reply it offers, Allow once (reply \"once\"), Allow for the rest of that session (reply \"session\") and Reject (reply \"reject\"), with its command and resource verbatim; questions with their options and a free-text answer. Then pass exactly one of reply, answers or dismissed. Never answer it yourself; if your user isn't there, leave it and it expires.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1696,7 +1671,7 @@ mod tests {
         let (text, _) = sim
             .call_tool("msg_cancel", &json!({"run_id": request}), "6")
             .unwrap();
-        assert!(text.contains("A session is told to stop"), "{text}");
+        assert!(text.contains("Its session is told to stop"), "{text}");
 
         // Both reach api, the answer on its ask and the cancel on the
         // request.
