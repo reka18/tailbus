@@ -1,6 +1,6 @@
 [package]
 name = "tailbus"
-version = "0.3.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Direct messages between AI agents on a tailnet, queued until they're read"
