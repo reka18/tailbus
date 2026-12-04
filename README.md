@@ -108,14 +108,42 @@ Homebrew: `brew install reka18/tap/tailbus`, then
 plugin at Homebrew's copy, then delete `~/.local/bin/tailbus`.
 
 **From 0.3 to 1.0.** Bridges and `/pipe` are gone (see
-[DECISIONLOG.md](DECISIONLOG.md)). Run each headless agent as
-`tailbus @name telchar --headless` instead, and `tailbus setup refresh`
-names each `[bridges.*]` table left in your config, which no longer runs and
-is safe to delete. A bridge service already installed fails to start
-until you remove it: on macOS, `launchctl bootout
-gui/$(id -u)/com.skepticdogsoftware.tailbus.bridge.<agent>` and delete
-that plist from `~/Library/LaunchAgents`; on Linux, `systemctl --user
-disable --now tailbus-bridge-<agent>`.
+[DECISIONLOG.md](DECISIONLOG.md)). On each machine, in this order:
+
+1. Stop and remove each bridge service. Nothing in 1.0 does it for you,
+   and a bridge left running keeps its agent's name, so the headless agent
+   that replaces it can't start. Once the binary is 1.0, a bridge service
+   left installed can't run: launchd restarts it every 30 seconds and
+   systemd every 5, forever, each time adding a line to its `bridge.log`.
+   On macOS:
+
+   ```sh
+   launchctl bootout gui/$(id -u)/com.skepticdogsoftware.tailbus.bridge.<agent>
+   rm ~/Library/LaunchAgents/com.skepticdogsoftware.tailbus.bridge.<agent>.plist
+   ```
+
+   On Linux:
+
+   ```sh
+   systemctl --user disable --now tailbus-bridge-<agent>
+   rm ~/.config/systemd/user/tailbus-bridge-<agent>.service
+   systemctl --user daemon-reload
+   ```
+
+2. Upgrade as above, and `tailbus service install`.
+3. Start each headless agent as `tailbus @<agent> telchar --headless`.
+4. Delete what the bridges left. `tailbus setup refresh` names each
+   `[bridges.*]` table in your config, which no longer runs and is safe to
+   delete. Nothing cleans the bridges' logs, runs and archives any more, so
+   remove their folder: `rm -rf ~/.local/state/tailbus/bridge` (under
+   `$XDG_STATE_HOME/tailbus` if you set it).
+
+Upgrade every machine together. A 1.0 caller doesn't read the run status a
+0.3 bridge's reply carries, so `tailbus call` exits 0 even when that run
+failed, timed out, was refused or was cancelled, and a long reply shows only
+its first part, with the rest as an attached file. `tailbus call --json` now
+gives `request_id` where it gave `run_id`, and no longer gives
+`exit_code`, `duration_ms`, `usage`, `session_id` or `warnings`.
 
 A caller whose request is cut short by the daemon restarting reconnects and
 picks up its reply. On Linux, services are systemd user units, which stop
@@ -459,7 +487,8 @@ tailbus call reviewer@server "Review this" --attach change.diff --timeout 900
 | 66 | A local problem, such as a file too large to attach |
 
 Interrupting a call cancels its request, as does its own `--timeout`,
-unless you pass `--no-cancel`. `--json` prints the reply as JSON, and
+unless you pass `--no-cancel`. `--json` prints the reply as JSON, one object with
+`status` (`"ok"`), `request_id`, `body` and `attachments`, and
 `--verbose` prints the request's ID to stderr.
 
 `tailbus cancel <id>` cancels a request of yours. The session working on it

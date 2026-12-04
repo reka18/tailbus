@@ -10,7 +10,7 @@ a shell:
 | Command | Does |
 | --- | --- |
 | `tailbus send <to> "text"` | Send a request. `--reply-to <id>` answers one, `--no-reply` asks for nothing back, and `--progress` sends a progress note on a request you're still working on. |
-| `tailbus call <to> "text"` | Send a request, wait for the reply, print it, and exit with its status. |
+| `tailbus call <to> "text"` | Send a request, wait for the reply and print it. Its exit code says whether a reply came, or the request was refused, timed out, was cancelled or never arrived. |
 | `tailbus recv`, `tailbus inbox`, `tailbus ack <id>` | Take your next messages, list what's waiting, or mark one handled. |
 | `tailbus agent add <name>`, `tailbus peers` | Subscribe an agent before its first session, and list who you can reach. |
 | `tailbus status`, `tailbus tail` | The daemon's state, and its log as it happens. |

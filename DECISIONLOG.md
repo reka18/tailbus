@@ -18,14 +18,23 @@ Each entry says what was decided, why, and what it costs or rules out.
 
 - **Decision:** tailbus 1.0 removes every bridge kind (`claude`, `telchar`
   and `codesmith`) and the `/pipe` feature, as a hard break with no
-  compatibility shims. The one exception: `tailbus setup refresh`, and the
-  daemon as it starts, warn of each `[bridges.*]` table left in a config,
-  as they did for the removed `pi` and `omp` kinds. Those tables, and
-  `/pipe`'s `[clients]` and `max_subagents`, are ignored, so they never
-  stop the daemon. A headless agent is now `tailbus @name telchar
+  compatibility shims. A headless agent is now `tailbus @name telchar
   --headless`, stopped with `tailbus @name --stop`. Asks (`ask_send`,
   `ask_answer`), cancels, attachments, `tailbus call`, and billing and
-  model reporting in peers stay.
+  model reporting in peers stay. The version goes to 1.0.0, so the daemon
+  and `tailbus setup refresh` rewrite the Claude Code plugin without its
+  subagent hook and `/pipe` command, and they delete the personal `/pipe`
+  skill (`~/.claude/skills/pipe/SKILL.md`) when it carries the mark an
+  earlier `setup claude` put on it. The exceptions to the hard break:
+  - `tailbus setup refresh`, and the daemon as it starts, warn of each
+    `[bridges.*]` table left in a config, as they did for the removed `pi`
+    and `omp` kinds. Those tables, and `/pipe`'s `[clients]` and
+    `max_subagents`, are ignored, so they never stop the daemon.
+  - `tailbus hook subagent` is kept as a hidden no-op that exits 0, for
+    sessions started before the upgrade: they keep the 0.3 plugin's hooks,
+    which run it before every Agent or Task call, and an unknown
+    subcommand exits 2, which Claude Code reads as "block this call". It
+    can go after 1.0.
 - **Why:** one way in, `tailbus @name <app>`. Bridges were a stopgap from
   before agent apps could join the bus as sessions, and Telchar headless
   replaces them (Ray). Of `/pipe`, Ray: "I don't think that feature makes
@@ -34,7 +43,9 @@ Each entry says what was decided, why, and what it costs or rules out.
   - Per-request run options: model, effort, tools, MCP servers, timeout
     and working directory. `tailbus call` loses `--model`, `--effort`,
     `--tools`, `--session`, `--run-timeout`, `--workdir` and `--continue`,
-    and `msg_send` its `options`.
+    and `msg_send` its `options`. `tailbus call --json` gives
+    `request_id` where it gave `run_id`, and drops `exit_code`,
+    `duration_ms`, `usage`, `session_id` and `warnings`.
   - Continuing an earlier run (`continue`).
   - Per-sender folders and sessions, and fresh sessions per request.
   - A bridge run's separate `HOME` and `PATH`, and the list of tailbus
@@ -56,9 +67,14 @@ Each entry says what was decided, why, and what it costs or rules out.
     peer lists).
   - tailbus 1.0 needs Telchar 1.0 for headless agents, and Telchar 1.0
     isn't released yet.
-  - A bridge service already installed fails to start until it's removed
-    by hand, and a `~/.claude/skills/pipe` that an earlier `setup claude`
-    wrote stays until deleted.
+  - A bridge service already installed has to be removed by hand: until
+    then launchd restarts it every 30 seconds, or systemd every 5, and
+    each try adds to its `bridge.log`. Nothing cleans `state/bridge/`
+    (logs, runs and archives) any more; the README gives the commands.
+  - Mixed versions: a 0.3 bridge's reply carries its run's status, which
+    1.0 doesn't read, so `tailbus call` exits 0 on a failed, timed-out,
+    refused or cancelled run, and a long reply shows only its first part
+    with the rest attached. Every machine should upgrade together.
 
 ## 2026-12-03: Team mode, information requests only
 
