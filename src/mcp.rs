@@ -941,7 +941,7 @@ fn tools() -> Value {
         },
         {
             "name": "msg_thread",
-            "description": "Show a whole conversation: the message with this id, what it answers, and the answers to it.",
+            "description": "Show your part of a conversation: the message with this id, what it answers, and the answers to it, as far as you sent or received them.",
             "inputSchema": {"type": "object", "properties": {"id": id}, "required": ["id"]},
             "annotations": reads
         },

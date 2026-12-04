@@ -29,8 +29,16 @@ token allows:
   and see its own part of a thread. It can list agents, machines and the
   bus's status. A request for any other agent is refused.
 - The owner's token does all of that for any agent, and also adds,
-  removes and moves agents and follows `tailbus tail`.
+  removes and moves agents, follows `tailbus tail`, and sees whole
+  threads. It counts as the owner's only outside every agent session (see
+  below).
 - `hello` needs no token.
+
+A `thread` request may name an `agent`; then it's signed with that
+agent's token and answered with only the messages it sent or received.
+The MCP server's `msg_thread`, and `tailbus thread` run as an agent
+(`--as`, or `$TAILBUS_AGENT` in its session), do that. An agent's token
+gets only its own part whether or not the request names it.
 
 A connection is the first client it names: a later request on it with
 another token is refused.
@@ -38,8 +46,26 @@ another token is refused.
 Tokens are made from one secret, `bus.secret` in the state directory. The
 daemon makes it, `0600`, when it starts. `tailbus`, its MCP server and its
 hooks read it and sign each request as the agent it acts as, or as the
-owner for what's no one agent's. Anything that can read the file can make
-any token, so it's for your own user's processes.
+owner for what's no one agent's. The MCP server signs even those as its
+agent. Anything that can read the file can make any token, so it's for
+your own user's processes.
+
+The owner's token alone doesn't make a client the owner. For each
+connection the daemon asks the kernel which process opened it, and looks
+up that process's parents. If one is the app of a live agent session
+(what holds the agent's name, or waits for its messages), the owner's
+token counts as that agent's: the client acts as that agent alone, and
+adding, removing or moving agents, `tailbus tail` and whole threads are
+refused, with a message to run the command in a terminal of your own. So
+an agent's own commands have only its authority, whatever they read to
+sign with. A command you type in your own terminal, outside every
+session, is the owner's as before. If the kernel can't say which process
+it is, the client isn't let in as the owner.
+
+This is no boundary against every process of your user's: one outside
+every session's process tree, or one that signs as another agent with
+the secret, isn't stopped. The OS doesn't separate processes of the same
+user; doors, in accounts of their own, are the boundary it enforces.
 
 A client from before tokens sends none, and is refused with a message
 that says to restart it. A session loads the new version when it

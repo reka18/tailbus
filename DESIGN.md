@@ -125,7 +125,10 @@ Each decision has a short why, so it survives later simplification.
      user, which the bus checks on each connection. Each request on it also
      carries a token for one agent, or for the owner, made from a secret
      in the state directory, and the daemon serves only that agent
-     ([docs/bus.md](docs/bus.md#who-a-client-is)).
+     ([docs/bus.md](docs/bus.md#who-a-client-is)). The owner's token
+     counts only from a process outside every live agent session, as the
+     kernel reports the process and its parents; from inside one it's
+     that agent's.
    - The receiving bus overwrites the sender's machine with what `whois`
      reports, so a sender can't claim to be on another machine.
    - *Why:* WireGuard already proves who each machine is, so no tokens are
@@ -272,7 +275,7 @@ small, because every tool costs every session context.
 | `msg_wait(timeout?)` | Blocks until a message arrives or the timeout passes. Lets an agent without push wait for a reply in a single call instead of polling. |
 | `msg_ack(id)` | Marks a message handled without replying. |
 | `msg_inbox()` | Lists what's still owed: pending messages to you, plus your sent messages that are queued or unanswered. For use after `/clear` or a restart. |
-| `msg_thread(id)` | Shows a whole thread. |
+| `msg_thread(id)` | Shows the session's own part of a thread. |
 | `peer_list()` | Lists agents across machines, whether each is live, and its provider and model if known. |
 | `model_set(model)` | For a client app's runtime: reports the session's model after a switch. Not for the agent to call. |
 | `msg_cancel(run_id)` | Cancels a request the caller sent. The session gets a `cancel` message on the request, and its bus refuses an answer or ask on it from then on. |
@@ -743,7 +746,8 @@ user runs on their repos, which follows the essay.
 
 - **Transport:** WireGuard (Tailscale) between machines, and a Unix socket
   limited to your OS user on each machine. On the socket, each client is
-  one agent, by its token, or the owner.
+  one agent, by its token, or the owner. A client inside a live agent
+  session's process tree is that agent, whatever token it signs with.
 - **Who can send:** machines owned by the same Tailscale account by default,
   plus an explicit allowlist. Teammates named in `team` can reach only
   `--team` sessions, with information requests only, and a session serving
@@ -757,9 +761,11 @@ user runs on their repos, which follows the essay.
   one of your own Macs, never from the local socket or another owner's
   machine.
 - **Not defended:** a compromised machine on your own tailnet. It already
-  has your Tailscale identity. Nor a process of your own user's that reads
-  the bus's secret: it can make any token. Doors, in accounts of
-  their own, are the boundary the OS enforces.
+  has your Tailscale identity. Nor a process of your own user's outside
+  every agent session's process tree that reads the bus's secret: it can
+  make any token. Inside a session's tree, a process gets that agent's
+  authority and no more, but it can still sign as another agent. Doors,
+  in accounts of their own, are the boundary the OS enforces.
 
 ## Phases
 

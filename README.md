@@ -296,7 +296,7 @@ The plugin gives each session these tools:
 | `msg_wait` | Wait for a message, such as an expected reply. |
 | `msg_ack` | Mark a request handled without answering it. |
 | `msg_inbox` | List messages not yet handled, and your own still open. |
-| `msg_thread` | Show a whole conversation. |
+| `msg_thread` | Show the session's own part of a conversation: the messages it sent or received. |
 | `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. |
 | `model_set` | For a client app's runtime, not its model: reports the session's model after a switch. |
 | `ask_send` | Ask the user behind a request you're working on: a permission or questions. The answer comes back as a message (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). Returns the ask's id. |
@@ -413,7 +413,7 @@ terminal, since only you can answer those.
 | `tailbus recv [--wait]` | Take your messages. `--json` prints one per line, for scripts. |
 | `tailbus ack <id>` | Mark a request handled. |
 | `tailbus inbox` | List what's still open. |
-| `tailbus thread <id>` | Show a conversation. |
+| `tailbus thread <id>` | Show a conversation: the whole of it at your own terminal, or only an agent's part with `--as` or `$TAILBUS_AGENT`. |
 | `tailbus peers` | List the agents you can reach, each with its app, its model when known and how it's billed, such as `code@laptop  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))`. `--json` prints one array, for scripts: an entry for each agent, then one for each machine with no bus answering, whose `name` is null. |
 | `tailbus status` | Show the bus's state. |
 | `tailbus tail` | Follow messages and sessions as they happen. |
@@ -517,8 +517,11 @@ session gets its local path in the message.
   the token allows. An agent's token acts as that agent alone: its
   messages, its sends, its own part of a thread. The owner's token, which
   `tailbus` uses at your terminal for what isn't one agent's, also adds,
-  removes and moves agents and reads `tailbus tail`. A connection keeps the
-  first token it uses. Tokens are made from one secret, `bus.secret` in the
+  removes and moves agents, reads `tailbus tail` and shows whole threads.
+  It counts as the owner's only from outside every agent session: a
+  command an agent's session runs, as your user, has only that agent's
+  authority, so `tailbus agent rm` and the like work only in a terminal of
+  your own. A connection keeps the first token it uses. Tokens are made from one secret, `bus.secret` in the
   state directory (`0600`), which the daemon makes when it starts. The
   CLI, the MCP server and the hooks read it and sign each request as the
   agent they act as. A client from before tokens is refused, with a message that says to restart it.

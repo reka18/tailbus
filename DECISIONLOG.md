@@ -14,6 +14,45 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-04: Thread reads are the asking agent's, and owner authority stays outside agent sessions
+
+- **Decision:** two changes to who a socket client is (#69, #70).
+  - A thread read can name the agent it's for. The MCP server's
+    `msg_thread`, and `tailbus thread` run as an agent (`--as` or
+    `$TAILBUS_AGENT`), name it and get only the messages that agent sent
+    or received. An agent's token gets only its part either way; a door
+    only its own agent's. The MCP server signs what's no one agent's
+    (`peer_list`) as its agent, never as the owner. `tailbus thread` at
+    your own terminal still shows the whole thread.
+  - The owner's token counts as the owner's only for a process outside
+    every live agent session. The daemon asks the kernel for the
+    connecting process (`LOCAL_PEERPID` on macOS, `SO_PEERCRED` on Linux)
+    and walks up its parents; if one is a live session's app process (the
+    one holding the agent's name or waiting for its messages), the
+    owner's token counts as that agent's. Owner-only requests (changing
+    agents, `tailbus tail`, whole threads, acting as another agent) are
+    then refused, with a message to use a terminal of your own. If the
+    kernel can't say which process it is, nothing is let in as the owner.
+- **Why:** the #68 review found both. `msg_thread` and `tailbus thread`
+  signed as the owner, so an agent read threads it wasn't part of. And
+  any process of the user's could read `bus.secret` and sign as the owner,
+  so an agent's own shell commands had owner authority. The kernel's
+  record of which process connected is something an agent's command
+  can't sign its way around, unlike a token or a file it can read. A
+  separate owner key file would add nothing: anything the CLI can read,
+  an agent running the CLI can read too. A TTY check was ruled out: an
+  agent's commands share its terminal. Confirming each owner action in a
+  Mac dialog was left for Ray to decide, since it would change how every
+  owner command works and has no Linux equivalent.
+- **Cost:** owner commands (`tailbus agent add|rm|mv`, `tailbus tail`,
+  `tailbus thread` without `--as`) no longer work from inside an agent
+  session, including a person's own `!` command in Claude Code: they need
+  a terminal of your own. The check is no boundary against every process
+  of the same user: one outside every session's process tree isn't
+  covered, and an agent can still sign as another agent with the secret
+  (the deny-list work in #73 keeps agents' tools from reading it). Each
+  owner-signed request costs a walk up the client's parent processes.
+
 ## 2026-12-03: Bridges and /pipe are removed for 1.0
 
 - **Decision:** tailbus 1.0 removes every bridge kind (`claude`, `telchar`
