@@ -19,7 +19,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The files setup writes that hold nothing of a person's, which this
 /// binary rewrites when they aren't its own version: the plugin, when it's
-/// installed. Each line says what was rewritten, or with `apply` false, what's due. `exe` is the
+/// installed. With `apply`, it also removes the personal `/pipe` skill an
+/// earlier version wrote. Each line says what was rewritten, or with `apply` false, what's due. `exe` is the
 /// installed binary the plugin runs; without one, the plugin isn't touched.
 pub fn owned(paths: &Paths, exe: Option<&Path>, apply: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -70,6 +71,16 @@ pub fn owned(paths: &Paths, exe: Option<&Path>, apply: bool) -> Result<Vec<Strin
                 (false, _) => out.push(format!("the Claude Code plugin is {why}")),
             }
         }
+    }
+    // For machines upgrading from 0.3; it can go after 1.0.
+    if per_user
+        && apply
+        && let Some(gone) = setup::remove_old_pipe_skill()?
+    {
+        out.push(format!(
+            "removed the /pipe skill an earlier version wrote, {}",
+            gone.display()
+        ));
     }
     Ok(out)
 }
