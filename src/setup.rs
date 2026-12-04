@@ -25,7 +25,7 @@ const PERMISSION_HOOK_TIMEOUT_SECS: u64 = 86_400;
 /// How long launchd gives a job to stop, unless it says otherwise.
 const LAUNCHD_EXIT_TIMEOUT: u64 = 20;
 
-pub(crate) fn home() -> Result<PathBuf> {
+fn home() -> Result<PathBuf> {
     env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -149,7 +149,7 @@ fn installed_from(exe: &Path, service: Option<PathBuf>, home: Option<&Path>) -> 
     )
 }
 
-pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
+fn write(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -393,7 +393,7 @@ fn write_plugin_at(root: &Path, exe: &Path) -> Result<PathBuf> {
 
 /// The home variable a service is given: under the program's first
 /// environment prefix, which is the one it writes.
-pub(crate) fn home_var() -> String {
+fn home_var() -> String {
     format!("{}_HOME", app().env.first().copied().unwrap_or("TAILBUS"))
 }
 
@@ -438,9 +438,6 @@ pub fn setup_app(name: &str) -> Result<()> {
         AppKind::Gemini => println!(
             "Gemini runs hooks only in folders it trusts, so trust the folders you start it in."
         ),
-        AppKind::Telchar => {
-            println!("`{APP_NAME} @NAME telchar --headless` runs it as a service instead.")
-        }
         AppKind::Opencode => println!(
             "{APP_NAME} starts it with --standalone, a server of its own for that launch, \
              so it can load {APP_NAME}'s plugin; your own `opencode` launches are unchanged."
@@ -449,7 +446,7 @@ pub fn setup_app(name: &str) -> Result<()> {
             "{APP_NAME} loads an extension of its own into it for that launch; your settings \
              and extensions are unchanged."
         ),
-        AppKind::Claude => {}
+        AppKind::Claude | AppKind::Telchar => {}
     }
     Ok(())
 }
@@ -557,19 +554,19 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-pub(crate) fn plist_path(label: &str) -> Result<PathBuf> {
+fn plist_path(label: &str) -> Result<PathBuf> {
     Ok(home()?
         .join("Library/LaunchAgents")
         .join(format!("{label}.plist")))
 }
 
-pub(crate) fn xml(s: &str) -> String {
+fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-pub(crate) fn launchctl(args: &[&str]) -> Result<std::process::Output> {
+fn launchctl(args: &[&str]) -> Result<std::process::Output> {
     Ok(Command::new("launchctl")
         .args(args)
         .stdin(Stdio::null())
@@ -578,12 +575,12 @@ pub(crate) fn launchctl(args: &[&str]) -> Result<std::process::Output> {
 
 /// Which service manager runs tailbus here.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Manager {
+enum Manager {
     Launchd,
     Systemd,
 }
 
-pub(crate) fn manager(what: &str, instead: &str) -> Result<Manager> {
+fn manager(what: &str, instead: &str) -> Result<Manager> {
     if cfg!(target_os = "macos") {
         return Ok(Manager::Launchd);
     }
@@ -602,7 +599,7 @@ pub(crate) fn manager(what: &str, instead: &str) -> Result<Manager> {
     )
 }
 
-pub(crate) fn systemctl(args: &[&str]) -> Result<()> {
+fn systemctl(args: &[&str]) -> Result<()> {
     let out = Command::new("systemctl")
         .arg("--user")
         .args(args)
@@ -628,7 +625,7 @@ struct UserUnit<'a> {
     after: Option<&'a str>,
 }
 
-pub(crate) fn unit_path(name: &str) -> Result<PathBuf> {
+fn unit_path(name: &str) -> Result<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
         .map_or_else(
@@ -669,7 +666,7 @@ impl UserUnit<'_> {
 
 /// Starts a systemd user unit already written, replacing a running one.
 /// Returns where it runs.
-pub(crate) fn start_unit(name: &str) -> Result<String> {
+fn start_unit(name: &str) -> Result<String> {
     let unit = format!("{name}.service");
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", &unit])?;
@@ -678,7 +675,7 @@ pub(crate) fn start_unit(name: &str) -> Result<String> {
 }
 
 /// Stops a systemd user unit and removes it. Returns its path.
-pub(crate) fn stop_unit(name: &str) -> Result<PathBuf> {
+fn stop_unit(name: &str) -> Result<PathBuf> {
     let _ = systemctl(&["disable", "--now", &format!("{name}.service")]);
     let path = unit_path(name)?;
     if path.exists() {
@@ -689,7 +686,7 @@ pub(crate) fn stop_unit(name: &str) -> Result<PathBuf> {
 }
 
 /// Without linger, a user's services stop when they log out.
-pub(crate) fn linger_hint() {
+fn linger_hint() {
     let user = env::var("USER").unwrap_or_default();
     let shown = Command::new("loginctl")
         .args(["show-user", &user, "-p", "Linger"])
@@ -716,14 +713,14 @@ fn instance(paths: &Paths) -> Option<String> {
     Some(digest.iter().take(4).map(|b| format!("{b:02x}")).collect())
 }
 
-pub(crate) fn daemon_label(paths: &Paths) -> String {
+fn daemon_label(paths: &Paths) -> String {
     match instance(paths) {
         Some(i) => format!("{}.{i}", app().label),
         None => app().label.to_string(),
     }
 }
 
-pub(crate) fn daemon_unit(paths: &Paths) -> String {
+fn daemon_unit(paths: &Paths) -> String {
     match instance(paths) {
         Some(i) => format!("{}-{i}", app().name),
         None => app().name.to_string(),
@@ -804,7 +801,7 @@ impl LaunchAgent<'_> {
 /// Loads a launchd agent's plist, already written, replacing a running
 /// job. `exit_timeout` is the job's, if not launchd's default. Returns the
 /// launchd domain it's in.
-pub(crate) fn load_plist(label: &str, path: &Path, exit_timeout: Option<u64>) -> Result<String> {
+fn load_plist(label: &str, path: &Path, exit_timeout: Option<u64>) -> Result<String> {
     let path_str = path.to_string_lossy().to_string();
     // A GUI session's domain when there is one; over ssh with nobody
     // logged in at the screen, the user domain.
@@ -831,13 +828,13 @@ pub(crate) fn load_plist(label: &str, path: &Path, exit_timeout: Option<u64>) ->
     bail!("launchctl couldn't load {}", path.display())
 }
 
-pub(crate) fn domains() -> [String; 2] {
+fn domains() -> [String; 2] {
     let uid = unsafe { libc::getuid() };
     [format!("gui/{uid}"), format!("user/{uid}")]
 }
 
 /// Stops a launchd agent and removes its plist. Returns the plist's path.
-pub(crate) fn stop_launch_agent(label: &str) -> Result<PathBuf> {
+fn stop_launch_agent(label: &str) -> Result<PathBuf> {
     for domain in domains() {
         let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
     }
