@@ -1,6 +1,6 @@
 ---
 name: acr
-description: Adversarial convergence review (ACR). Clean-context reviewers attack a piece of work one dimension at a time, and you fold their findings in, round by round, until nothing blocks. Use it for the review step of a /pipe task, or whenever your user asks for an ACR.
+description: Adversarial convergence review (ACR). Clean-context reviewers attack a piece of work one dimension at a time, and you fold their findings in, round by round, until nothing blocks. Use it whenever your user asks for an ACR.
 ---
 
 # ACR: adversarial convergence review
@@ -18,7 +18,7 @@ This method comes from Ray Karnes's essay "The Adversarial Agent Fleet: Trust, b
 
 1. **Dimensions.** Use the ones your user chose. Write down each one's criteria: what "wrong" means for this task in that dimension. One reviewer per dimension per round.
 2. **Build the strongest version first.** Before any attack, make the work the version its most capable advocate would stand behind. An attack that survives a strong version tells you something; one that knocks down a weak version tells you nothing.
-3. **Run a round.** Start one reviewer per open dimension with the Agent tool, passing the task's `model` and `effort` for each run. Default to your own model at `xhigh`, which keeps every reviewer at least as capable as you. Claude Code drops the Agent tool's `model` setting while `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, and then every subagent runs on the forced model.
+3. **Run a round.** Start one reviewer per open dimension with the Agent tool, passing the `model` and `effort` your user chose for each run. Default to your own model at `xhigh`, which keeps every reviewer at least as capable as you. Claude Code drops the Agent tool's `model` setting while `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, and then every subagent runs on the forced model.
    - Run **at most 5 reviewers at once.** Start more as slots free up.
    - Brief each with its dimension, the criteria, the scope, and the artifact itself, such as the diff, the document or the answer.
    - Give the instruction **"Find what is wrong"**, never "check this", which invites ratification. Name its role, for example "the reviewer for correctness".
@@ -26,7 +26,7 @@ This method comes from Ray Karnes's essay "The Adversarial Agent Fleet: Trust, b
 4. **Synthesize.** Fold each blocker into the work, making it stronger. When you reject a finding, record why. That rejection is a disagreement, not a resolution.
 5. **Attack again.** For each dimension that had blockers, start a fresh reviewer, with a clean context again, against the revised work.
 6. **Converge.** A dimension is **confirmed** when its latest round has zero blockers.
-7. **At most 3 rounds.** If a dimension still has blockers after round 3, stop and ask your user. In a /pipe task, use `pipe_questions` with these choices:
+7. **At most 3 rounds.** If a dimension still has blockers after round 3, stop and ask your user, with AskUserQuestion, choosing one of:
    - one **verify-only** round, in which only the earlier findings can block;
    - **waive** that dimension;
    - **stop** here.
@@ -38,7 +38,7 @@ When reviewers split, when a finding is arguable rather than obvious, or when yo
 
 ## The report
 
-For `pipe_result`, or for your user:
+For your user:
 
 - **For each dimension:** its criteria, each round's blockers and non-blockers, how each blocker was folded in, and whether it's confirmed or waived, or still open and why.
 - **Disagreements:** each one, with both sides, marked as your user's call. Or say there were none.
