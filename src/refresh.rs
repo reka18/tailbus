@@ -1,10 +1,9 @@
 //! Keeping what setup wrote current with the binary that runs it.
 //!
-//! Setup writes files once: the Claude Code plugin, the `/pipe` skill and
-//! bridges' tables. A newer binary brings newer versions of each, so what
-//! it owns outright it rewrites when the daemon starts, and what holds a
-//! person's choices too, the config, `setup refresh` brings up to date,
-//! backing it up first and saying what it changed.
+//! Setup writes files once: the Claude Code plugin. A newer binary brings a
+//! newer version, so it rewrites the plugin when the daemon starts, and
+//! `setup refresh` does the same on demand and warns of what the config
+//! still has of the bridges 1.0 removed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,14 +18,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // ------------------------------------------------------------ owned files
 
 /// The files setup writes that hold nothing of a person's, which this
-/// binary rewrites when they aren't its own version: the plugin (when it's
-/// installed) and the `/pipe` skill (when setup wrote it). Each line
-/// says what was rewritten, or with `apply` false, what's due. `exe` is the
+/// binary rewrites when they aren't its own version: the plugin, when it's
+/// installed. Each line says what was rewritten, or with `apply` false, what's due. `exe` is the
 /// installed binary the plugin runs; without one, the plugin isn't touched.
 pub fn owned(paths: &Paths, exe: Option<&Path>, apply: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    // The plugin and the /pipe skill are the user's, not an instance's: a
-    // second home, a test's say, leaves them to the default one.
+    // The plugin is the user's, not an instance's: a second home, a test's
+    // say, leaves it to the default one.
     let per_user = Paths::default_state().ok().as_deref() == Some(paths.state.as_path());
     let plugin = setup::plugin_dir()?;
     let manifest = plugin.join(".claude-plugin/plugin.json");
@@ -71,18 +69,6 @@ pub fn owned(paths: &Paths, exe: Option<&Path>, apply: bool) -> Result<Vec<Strin
                 )),
                 (false, _) => out.push(format!("the Claude Code plugin is {why}")),
             }
-        }
-    }
-    let pipe = setup::pipe_skill_path()?;
-    if per_user && setup::pipe_skill_state(&pipe) == (setup::PipeSkill::Ours { current: false }) {
-        if apply {
-            setup::write_pipe_skill(&pipe)?;
-            out.push(format!("rewrote the /pipe skill, {}", pipe.display()));
-        } else {
-            out.push(format!(
-                "the /pipe skill, {}, is another version's",
-                pipe.display()
-            ));
         }
     }
     Ok(out)

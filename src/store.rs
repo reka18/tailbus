@@ -38,7 +38,6 @@ CREATE TABLE IF NOT EXISTS inbox (
     delivered_at  INTEGER,
     session       TEXT,
     acked_at      INTEGER,
-    pipe          TEXT,
     attended      INTEGER NOT NULL DEFAULT 0,
     ext           TEXT
 );
@@ -58,7 +57,6 @@ CREATE TABLE IF NOT EXISTS sent (
     attempts      INTEGER NOT NULL DEFAULT 0,
     next_try      INTEGER NOT NULL DEFAULT 0,
     updated_at    INTEGER NOT NULL,
-    pipe          TEXT,
     attended      INTEGER NOT NULL DEFAULT 0,
     ext           TEXT
 );
@@ -164,16 +162,15 @@ impl ThreadEntry {
 
 // Columns added later go at the end of each list, so earlier indexes hold.
 const INCOMING: &str = "id, sender, recipient, body, reply_to, expects_reply, created_at, \
-                        owner, delivered_at, session, acked_at, wakes, pipe, attended, ext, \
+                        owner, delivered_at, session, acked_at, wakes, attended, ext, \
                         cancelled_at";
 const OUTGOING: &str = "id, sender, recipient, body, reply_to, expects_reply, created_at, \
-                        state, error, pipe, attended, ext";
+                        state, error, attended, ext";
 
-/// A message from a row, with its `pipe`, `attended` and `ext` columns at
-/// `extra` and the two after.
+/// A message from a row, with its `attended` and `ext` columns at `extra`
+/// and the one after.
 fn message(r: &Row, extra: usize) -> rusqlite::Result<Message> {
-    let pipe: Option<String> = r.get(extra)?;
-    let ext: Option<String> = r.get(extra + 2)?;
+    let ext: Option<String> = r.get(extra + 1)?;
     Ok(Message {
         id: r.get(0)?,
         from: r.get(1)?,
@@ -182,16 +179,9 @@ fn message(r: &Row, extra: usize) -> rusqlite::Result<Message> {
         reply_to: r.get(4)?,
         expects_reply: r.get(5)?,
         created_at: r.get(6)?,
-        pipe: pipe.and_then(|p| serde_json::from_str(&p).ok()),
-        attended: r.get(extra + 1)?,
+        attended: r.get(extra)?,
         ext: ext.and_then(|e| serde_json::from_str(&e).ok()),
     })
-}
-
-fn pipe_column(msg: &Message) -> Option<String> {
-    msg.pipe
-        .as_ref()
-        .and_then(|p| serde_json::to_string(p).ok())
 }
 
 fn ext_column(msg: &Message) -> Option<String> {
@@ -206,7 +196,7 @@ fn incoming(r: &Row) -> rusqlite::Result<Incoming> {
         session: r.get(9)?,
         acked_at: r.get(10)?,
         wakes: r.get(11)?,
-        cancelled_at: r.get(15)?,
+        cancelled_at: r.get(14)?,
     })
 }
 
@@ -282,9 +272,7 @@ impl Store {
         // their messages wake.
         for (table, column, kind) in [
             ("inbox", "wakes", "INTEGER NOT NULL DEFAULT 1"),
-            ("inbox", "pipe", "TEXT"),
             ("inbox", "attended", "INTEGER NOT NULL DEFAULT 0"),
-            ("sent", "pipe", "TEXT"),
             ("sent", "attended", "INTEGER NOT NULL DEFAULT 0"),
             ("inbox", "ext", "TEXT"),
             ("sent", "ext", "TEXT"),
@@ -500,8 +488,8 @@ impl Store {
         let n = self.db.execute(
             "INSERT OR IGNORE INTO inbox
              (id, agent, sender, recipient, owner, body, reply_to, expects_reply, wakes,
-              created_at, stored_at, pipe, attended, ext)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+              created_at, stored_at, attended, ext)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 msg.id,
                 agent,
@@ -514,7 +502,6 @@ impl Store {
                 wakes,
                 msg.created_at,
                 now,
-                pipe_column(msg),
                 msg.attended,
                 ext_column(msg)
             ],
@@ -636,51 +623,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The `/pipe` task `agent` is working on: the newest one sent since
-    /// `since` that it hasn't sent a result for.
-    pub fn open_task(&self, agent: &str, since: i64) -> Result<Option<Incoming>> {
-        Ok(self
-            .db
-            .query_row(
-                &format!(
-                    "SELECT {INCOMING} FROM inbox AS task
-                     WHERE agent = ?1 AND created_at >= ?2 AND pipe LIKE '%\"stage\":\"task\"%'
-                       AND NOT EXISTS (SELECT 1 FROM sent WHERE sent.reply_to = task.id
-                                       AND sent.pipe LIKE '%\"stage\":\"result\"%')
-                     ORDER BY seq DESC LIMIT 1"
-                ),
-                params![agent, since],
-                incoming,
-            )
-            .optional()?)
-    }
-
-    /// The later steps of `task` that `sender` sent `agent`: its approvals
-    /// and cancels, oldest first.
-    pub fn pipe_steps(&self, agent: &str, task: &str, sender: &str) -> Result<Vec<Incoming>> {
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT {INCOMING} FROM inbox
-             WHERE agent = ?1 AND sender = ?3 AND pipe LIKE '%\"task\":\"' || ?2 || '\"%'
-             ORDER BY seq"
-        ))?;
-        let rows = stmt.query_map(params![agent, task, sender], incoming)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// The `/pipe` steps of one stage that `agent` has sent, oldest first,
-    /// such as its plans and results.
-    pub fn sent_steps(&self, agent: &str, stage: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT {OUTGOING} FROM sent
-             WHERE agent = ?1 AND pipe LIKE '%\"stage\":\"' || ?2 || '\"%'
-             ORDER BY created_at"
-        ))?;
-        let rows = stmt.query_map(params![agent, stage], outgoing)?;
-        Ok(rows
-            .map(|r| r.map(|o| o.msg))
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn ack(&self, agent: &str, id: &str, now: i64) -> Result<Acked> {
         let row: Option<(String, Option<i64>)> = self
             .db
@@ -742,8 +684,8 @@ impl Store {
         self.db.execute(
             "INSERT INTO sent
              (id, agent, sender, recipient, body, reply_to, expects_reply, created_at, state,
-              updated_at, pipe, attended, ext)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              updated_at, attended, ext)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 msg.id,
                 name_part(&msg.from),
@@ -755,7 +697,6 @@ impl Store {
                 msg.created_at,
                 state.as_str(),
                 now,
-                pipe_column(msg),
                 msg.attended,
                 ext_column(msg)
             ],
@@ -811,7 +752,7 @@ impl Store {
         let rows = stmt.query_map(params![now, limit as i64], |r| {
             Ok(Due {
                 item: message(r, 9)?,
-                attempts: r.get(12)?,
+                attempts: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1123,7 +1064,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{Pipe, PipeStage};
 
     fn msg(id: &str, from: &str, to: &str, reply_to: Option<&str>) -> Message {
         Message {
@@ -1134,7 +1074,6 @@ mod tests {
             reply_to: reply_to.map(Into::into),
             expects_reply: false,
             created_at: 1000,
-            pipe: None,
             attended: false,
             ext: None,
         }
@@ -1419,83 +1358,27 @@ mod tests {
         .unwrap();
         let s = Store::init(db).unwrap();
         let old = &s.open_incoming("api").unwrap()[0];
-        assert!(old.wakes && old.msg.pipe.is_none() && !old.msg.attended);
+        assert!(old.wakes && !old.msg.attended);
         let due = s.due_sends(10, 10).unwrap();
         assert_eq!(due[0].item.id, "b");
-        assert!(due[0].item.pipe.is_none() && !due[0].item.attended);
+        assert!(!due[0].item.attended);
     }
 
     #[test]
-    fn keeps_pipe_steps_and_attended_both_ways() {
+    fn keeps_attended_and_extras_both_ways() {
         let s = Store::memory();
         s.add_agent("sim", 1).unwrap();
         let mut m = msg("a", "x@t", "sim@h", None);
-        m.pipe = Some(Pipe {
-            model: Some("sonnet".into()),
-            effort: Some("high".into()),
-            max_subagents: Some(5),
-            ..Pipe::new(PipeStage::Task)
-        });
         m.attended = true;
+        m.ext = Some(Box::new(crate::proto::Extras {
+            progress: true,
+            ..Default::default()
+        }));
         s.store_incoming(&m, "o", 1).unwrap();
         assert_eq!(s.open_incoming("sim").unwrap()[0].msg, m);
         s.record_sent(&m, SendState::Queued, 1).unwrap();
         assert_eq!(s.outgoing("a").unwrap().unwrap().msg, m);
         assert_eq!(s.due_sends(10, 10).unwrap()[0].item, m);
-    }
-
-    #[test]
-    fn a_task_is_open_until_its_result_is_sent() {
-        let s = Store::memory();
-        s.add_agent("work", 1).unwrap();
-        let step = |stage| Some(Pipe::new(stage));
-        let mut task = msg("t", "hub@h", "work@w", None);
-        task.pipe = step(PipeStage::Task);
-        s.store_incoming(&task, "o", 1).unwrap();
-        assert_eq!(s.open_task("work", 0).unwrap().unwrap().msg.id, "t");
-        assert!(s.open_task("work", task.created_at + 1).unwrap().is_none());
-        assert!(s.open_task("hub", 0).unwrap().is_none());
-
-        let mut questions = msg("q", "work@w", "hub@h", Some("t"));
-        questions.pipe = step(PipeStage::Questions);
-        s.record_sent(&questions, SendState::Stored, 2).unwrap();
-        assert!(s.open_task("work", 0).unwrap().is_some());
-        let mut result = msg("r", "work@w", "hub@h", Some("t"));
-        result.pipe = step(PipeStage::Result);
-        s.record_sent(&result, SendState::Stored, 3).unwrap();
-        assert!(s.open_task("work", 0).unwrap().is_none());
-    }
-
-    #[test]
-    fn finds_a_tasks_later_steps_by_sender() {
-        let s = Store::memory();
-        s.add_agent("work", 1).unwrap();
-        let step = |id: &str, from: &str, stage, task: &str| {
-            let mut m = msg(id, from, "work@w", Some("p"));
-            m.pipe = Some(Pipe {
-                task: Some(task.into()),
-                ..Pipe::new(stage)
-            });
-            m
-        };
-        s.store_incoming(&step("a", "hub@h", PipeStage::Approval, "t1"), "o", 1)
-            .unwrap();
-        s.store_incoming(&step("b", "hub@h", PipeStage::Cancel, "t2"), "o", 1)
-            .unwrap();
-        // Only the task's own hub counts.
-        s.store_incoming(&step("c", "other@h", PipeStage::Approval, "t1"), "o", 1)
-            .unwrap();
-        let ids = |v: Vec<Incoming>| v.into_iter().map(|i| i.msg.id).collect::<Vec<_>>();
-        assert_eq!(ids(s.pipe_steps("work", "t1", "hub@h").unwrap()), ["a"]);
-        assert_eq!(ids(s.pipe_steps("work", "t2", "hub@h").unwrap()), ["b"]);
-        assert!(s.pipe_steps("work", "t3", "hub@h").unwrap().is_empty());
-
-        let mut plan = msg("p", "work@w", "hub@h", Some("t1"));
-        plan.pipe = step("x", "w", PipeStage::Plan, "t1").pipe;
-        s.record_sent(&plan, SendState::Stored, 2).unwrap();
-        let plans = s.sent_steps("work", "plan").unwrap();
-        assert_eq!(plans.len(), 1);
-        assert!(s.sent_steps("work", "result").unwrap().is_empty());
     }
 
     #[test]

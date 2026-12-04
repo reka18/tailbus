@@ -514,7 +514,6 @@ mod tests {
                 reply_to: None,
                 expects_reply: true,
                 created_at: 1,
-                pipe: None,
                 attended: false,
                 ext: Some(Box::new(ext)),
             }],
@@ -546,7 +545,6 @@ mod tests {
                 reply_to: None,
                 expects_reply: true,
                 created_at: 1,
-                pipe: None,
                 attended: false,
                 ext: Some(Box::new(Extras {
                     attachments: vec![forged],
@@ -661,7 +659,6 @@ mod tests {
             reply_to: None,
             expects_reply: true,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: needed.clone(),
         };
@@ -744,7 +741,6 @@ mod tests {
             reply_to: Some(sent.id.clone()),
             expects_reply: false,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: Some(Box::new(Extras {
                 answer: Some(crate::proto::RunAnswer {
@@ -814,7 +810,7 @@ mod tests {
         });
         // And api can't answer it.
         let err = there
-            .send("api", "", "done".into(), Some(request.clone()), None, None)
+            .send("api", "", "done".into(), Some(request.clone()), None)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("the request was cancelled by its sender"),

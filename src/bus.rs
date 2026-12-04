@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,28 +15,20 @@ use crate::ask::{self, Asks, Prompt};
 use crate::attach::Attachments;
 use crate::config::APP_NAME;
 use crate::config::Config;
-use crate::format;
 use crate::local::{Awaited, Event, Inbox, Item, Moved, PeerMachine, Peers, Seen, Sent};
 use crate::net;
 use crate::network::{Network, Status, Whois};
 use crate::proto::{
-    AgentInfo, AgentList, Billing, Estimate, Extras, MAX_BATCH, MAX_BODY, Message, MessageBatch,
-    Pipe, PipeStage, Plan, Receipt, ReceiptBatch, SendState, StoreResult, StoreResults,
-    StoreStatus,
+    AgentInfo, AgentList, Billing, Extras, MAX_BATCH, MAX_BODY, Message, MessageBatch, Receipt,
+    ReceiptBatch, SendState, StoreResult, StoreResults, StoreStatus,
 };
 use crate::store::{Acked, Due, Incoming, Outgoing, Store, Stored, machine_part, name_part};
-use crate::usage;
 use crate::util::{Address, is_id, new_id, now_ms, valid_name};
 
 const DAY_MS: i64 = 86_400_000;
 /// Why a request's recipient can't answer it, or ask about it.
 pub const CANCELLED: &str =
     "the request was cancelled by its sender, so don't answer it or ask about it";
-/// How long a `/pipe` task can stay open, waiting for its result.
-const TASK_DAYS: i64 = 7;
-/// How long a subagent the hook let start may take to show up in its
-/// session's folder before it stops counting as running.
-const STARTING_MS: i64 = 120_000;
 /// How far the clocks of two machines, or a file's time and the clock, may
 /// disagree.
 const CLOCK_SLACK_MS: i64 = 60_000;
@@ -108,10 +100,6 @@ struct Live {
     turns: HashMap<String, Turn>,
     /// Permission prompts the agents' hooks are holding, by ID.
     perms: HashMap<String, Perm>,
-    /// Subagents the hook let start, by the ID of the tool call starting
-    /// each, with its session's transcript and when, until they show up in
-    /// the transcript's folder.
-    starting: HashMap<String, (PathBuf, i64)>,
     /// What each teammate sent in the last hour.
     team_rates: crate::team::Rates,
 }
@@ -175,7 +163,6 @@ pub enum Handoff {
 pub struct Draft {
     pub reply_to: Option<String>,
     pub expects_reply: Option<bool>,
-    pub pipe: Option<Pipe>,
     pub ext: Option<Box<Extras>>,
     /// A blocking call will wait for its reply.
     pub awaited: bool,
@@ -187,13 +174,9 @@ struct Holder {
     session: String,
     app: Option<String>,
     client_pid: u32,
-    /// The client it's a worker for, once the tag has been checked.
-    client: Option<String>,
     billing: Option<Billing>,
     /// The model it runs, as last seen.
     model: Option<Seen>,
-    /// Why its client tag didn't hold.
-    tag_refused: Option<String>,
     /// Started with `--team`, and an app that can be held to reading while
     /// it serves a teammate: teammates see it and may send it requests.
     team: bool,
@@ -205,8 +188,6 @@ pub struct Claim<'a> {
     pub session: &'a str,
     pub app: Option<&'a str>,
     pub client_pid: u32,
-    /// The client it's a worker for, from `ACRBUS_CLIENT`.
-    pub client: Option<&'a str>,
     /// How it's billed, from `claude auth status`.
     pub billing: Option<&'a Billing>,
     /// The model it runs, when it's known at the start.
@@ -440,8 +421,6 @@ impl Bus {
         drop(live);
         for a in &mut list.agents {
             a.billing = None;
-            a.client = None;
-            a.tag_refused = None;
         }
         Ok(list)
     }
@@ -461,13 +440,7 @@ impl Bus {
     /// Refuses a message from `from` while it serves a teammate's request,
     /// unless it replies to one, and refuses an ask on a teammate's request
     /// at any time: a teammate can't be asked.
-    fn check_team_send(
-        &self,
-        from: &str,
-        reply_to: Option<&str>,
-        asking: bool,
-        piping: bool,
-    ) -> Result<()> {
+    fn check_team_send(&self, from: &str, reply_to: Option<&str>, asking: bool) -> Result<()> {
         let on_team = reply_to.is_some_and(|r| {
             self.db()
                 .incoming(r)
@@ -482,7 +455,7 @@ impl Bus {
         if serving.is_empty() {
             return Ok(());
         }
-        if piping || asking || !reply_to.is_some_and(|r| serving.iter().any(|s| s == r)) {
+        if asking || !reply_to.is_some_and(|r| serving.iter().any(|s| s == r)) {
             bail!(
                 "you're serving a teammate's request ({}): until you answer it, you can only                  reply to it",
                 serving.join(", ")
@@ -629,14 +602,10 @@ impl Bus {
         self.event(format!(
             "{from}: moved to {to}, with {waiting} waiting message(s)"
         ));
-        let mut notes = Vec::new();
-        if let Some(client) = self.cfg.clients.get(from) {
-            notes.push(format!(
-                "config.toml's [clients] still makes {from} {client}'s worker; \
-                 move that line to {to}"
-            ));
-        }
-        Ok(Moved { waiting, notes })
+        Ok(Moved {
+            waiting,
+            notes: Vec::new(),
+        })
     }
 
     /// Claims `agent` for a session, unless another live session holds it.
@@ -654,7 +623,6 @@ impl Bus {
         if !valid_name(agent) {
             bail!("{agent:?} isn't a valid agent name: use lowercase letters, digits and hyphens");
         }
-        let (client, tag_refused) = self.worker_tag(agent, claim);
         // Only an app that can be held to reading while it serves a
         // teammate is shown to teammates.
         let team = claim.team && app == Some(crate::team::ENFORCING_APP);
@@ -700,10 +668,8 @@ impl Bus {
                 session: session.to_string(),
                 app: app.map(str::to_string),
                 client_pid,
-                client: client.clone(),
                 billing: claim.billing.cloned(),
                 model: model.clone(),
-                tag_refused: tag_refused.clone(),
                 team,
             },
         );
@@ -734,49 +700,8 @@ impl Bus {
         if let Some(billing) = claim.billing {
             about.push_str(&format!(", billed to {billing}"));
         }
-        match (&client, &tag_refused) {
-            (Some(client), _) => about.push_str(&format!(", {client}'s worker")),
-            (None, Some(why)) => about.push_str(&format!("; not a worker: {why}")),
-            (None, None) => {}
-        }
         self.event(format!("{agent}: session started ({about})"));
         Ok(Ok(token))
-    }
-
-    /// The client a claiming session is a worker for, or why its tag
-    /// doesn't hold. A worker must be billed to an API key, so a client's
-    /// work never lands on a subscription.
-    fn worker_tag(&self, agent: &str, claim: &Claim) -> (Option<String>, Option<String>) {
-        let Some(client) = claim
-            .client
-            .map(str::to_string)
-            .or_else(|| self.cfg.clients.get(agent).cloned())
-        else {
-            return (None, None);
-        };
-        if !valid_name(&client) {
-            return (
-                None,
-                Some(format!(
-                    "{client:?} isn't a valid client name: use lowercase letters, digits and hyphens"
-                )),
-            );
-        }
-        match claim.billing {
-            Some(b) if b.api_key() => (Some(client), None),
-            Some(b) => (
-                None,
-                Some(format!(
-                    "tagged for {client}, but billed to {b}, not an API key"
-                )),
-            ),
-            None => (
-                None,
-                Some(format!(
-                    "tagged for {client}, but how the session is billed couldn't be checked"
-                )),
-            ),
-        }
     }
 
     /// A hook saw `agent`'s session run `seen`. It counts only for the
@@ -1268,95 +1193,6 @@ impl Bus {
         }
     }
 
-    /// Whether a session may start another subagent: why not, if its agent
-    /// is on a `/pipe` task that was cancelled, whose plan isn't approved,
-    /// that has used the tokens its plan was approved for, or that already
-    /// has as many subagents running as its cap. Outside a task, nothing
-    /// stops one.
-    pub fn subagent_refused(
-        &self,
-        agent: &str,
-        transcript: &Path,
-        tool_use_id: &str,
-    ) -> Result<Option<String>> {
-        let now = now_ms();
-        let Some(task) = self.db().open_task(agent, now - TASK_DAYS * DAY_MS)? else {
-            return Ok(None);
-        };
-        // Only the task's own hub can approve or cancel it.
-        let steps = self.db().pipe_steps(agent, &task.msg.id, &task.msg.from)?;
-        let stage = |s: &Incoming| s.msg.pipe.as_ref().map(|p| p.stage);
-        if steps.iter().any(|s| stage(s) == Some(PipeStage::Cancel)) {
-            return Ok(Some(format!(
-                "{APP_NAME}: your hub's user cancelled this /pipe task, so start no more \
-                     subagents. Stop the ones still running, and send pipe_result (reply_to: \
-                     the task's id) with what's done, saying it was cancelled."
-            )));
-        }
-        // What the latest approval allows comes from the worker's own plan,
-        // whatever the approval says.
-        let approved = steps
-            .iter()
-            .rev()
-            .filter(|s| s.msg.pipe.as_ref().is_some_and(|p| p.approved.is_some()))
-            .find_map(|s| {
-                let plan = self.db().outgoing(s.msg.reply_to.as_deref()?).ok()??;
-                plan.msg.pipe?.plan?.estimate.map(|e| e.budget)
-            });
-        let Some(budget) = approved else {
-            return Ok(Some(format!(
-                "{APP_NAME}: this /pipe task's plan isn't approved yet, so it can't start \
-                     subagents. Send your plan with pipe_plan (reply_to: the task's id), and \
-                     wait for your hub's answer."
-            )));
-        };
-        let used = usage::measure(transcript, task.msg.created_at - CLOCK_SLACK_MS)
-            .map(|u| u.total().total())
-            .unwrap_or(0);
-        if used >= budget {
-            return Ok(Some(format!(
-                "{APP_NAME}: this /pipe task has used {} tokens, and its approved plan allows {}, \
-                 so it can't start more subagents. Send a plan for what's left with pipe_plan, \
-                 which asks your hub's user to approve more, or stop and send pipe_result \
-                 with what's done.",
-                usage::count(used),
-                usage::count(budget)
-            )));
-        }
-        let ours = self.cfg.max_subagents.max(1);
-        let cap = task
-            .msg
-            .pipe
-            .and_then(|p| p.max_subagents)
-            .map_or(ours, |theirs| theirs.clamp(1, ours));
-        // The task's time is the hub's clock, and Linux keeps file times a
-        // few milliseconds behind the clock, so leave some slack.
-        let found = usage::subagents(transcript, task.msg.created_at - CLOCK_SLACK_MS, now);
-        let mut live = lock(&self.live);
-        // Ones let through but not yet in the folder count as running too,
-        // so a burst of parallel calls can't all slip past.
-        live.starting
-            .retain(|id, (_, at)| now - *at < STARTING_MS && !found.started_by.contains(id));
-        let starting = live
-            .starting
-            .values()
-            .filter(|(t, _)| t == transcript)
-            .count();
-        let running = found.running + starting;
-        if running >= cap as usize {
-            return Ok(Some(format!(
-                "{APP_NAME}: this /pipe task already has {running} subagent{} running, and its \
-                 cap is {cap} at once. Start this one after one of them finishes.",
-                if running == 1 { "" } else { "s" }
-            )));
-        }
-        if !tool_use_id.is_empty() {
-            live.starting
-                .insert(tool_use_id.to_string(), (transcript.to_path_buf(), now));
-        }
-        Ok(None)
-    }
-
     fn perms_done(&self, agent: &str) {
         let mut live = lock(&self.live);
         let mut any = false;
@@ -1410,12 +1246,10 @@ impl Bus {
         body: String,
         reply_to: Option<String>,
         expects_reply: Option<bool>,
-        pipe: Option<Pipe>,
     ) -> Result<Sent> {
         let draft = Draft {
             reply_to,
             expects_reply,
-            pipe,
             ..Draft::default()
         };
         self.send_draft(from, to, body, draft)
@@ -1428,14 +1262,10 @@ impl Bus {
         from: &str,
         reply_to: Option<&str>,
         expects_reply: bool,
-        piped: bool,
     ) -> Result<()> {
         let Some(r) = reply_to else {
             bail!("a progress note needs reply_to: the id of the request it's about");
         };
-        if piped {
-            bail!("a /pipe step can't be a progress note");
-        }
         if expects_reply {
             bail!("a progress note asks nothing back: leave expects_reply off");
         }
@@ -1460,15 +1290,11 @@ impl Bus {
         &self,
         from: &str,
         reply_to: Option<&str>,
-        piped: bool,
         ask: &crate::proto::RunAsk,
     ) -> Result<()> {
         let Some(r) = reply_to else {
             bail!("an ask needs reply_to: the id of the request it's about");
         };
-        if piped {
-            bail!("a /pipe step can't be an ask");
-        }
         ask.check()
             .map_err(|why| anyhow::anyhow!("that ask can't be shown: {why}"))?;
         if ask.expires_at <= now_ms() {
@@ -1527,7 +1353,6 @@ impl Bus {
         let Draft {
             reply_to,
             expects_reply,
-            pipe,
             ext,
             awaited,
         } = draft;
@@ -1564,15 +1389,14 @@ impl Bus {
             from,
             reply_to.as_deref(),
             ext.as_ref().is_some_and(|e| e.ask.is_some()),
-            pipe.is_some(),
         )?;
         let progress = ext.as_ref().is_some_and(|e| e.progress);
         if progress {
-            self.check_progress(from, reply_to.as_deref(), expects_reply, pipe.is_some())?;
+            self.check_progress(from, reply_to.as_deref(), expects_reply)?;
         }
         let asking = ext.as_ref().is_some_and(|e| e.ask.is_some());
         if let Some(ask) = ext.as_ref().and_then(|e| e.ask.as_deref()) {
-            self.check_ask(from, reply_to.as_deref(), pipe.is_some(), ask)?;
+            self.check_ask(from, reply_to.as_deref(), ask)?;
         }
         if let Some(answer) = ext.as_ref().and_then(|e| e.answer.as_ref()) {
             self.check_answer(from, reply_to.as_deref(), answer)?;
@@ -1580,12 +1404,7 @@ impl Bus {
         let answering = ext.as_ref().is_some_and(|e| e.answer.is_some());
         // An ask waits on an answer, and an answer on nothing.
         let expects_reply = (expects_reply && !progress && !answering) || asking;
-        let mut to = to.trim().to_string();
-        let mut body = body;
-        let mut pipe = pipe;
-        if let Some(p) = &mut pipe {
-            self.pipe_step(from, &mut to, reply_to.as_deref(), p, &mut body)?;
-        }
+        let to = to.trim().to_string();
         if body.trim().is_empty() {
             bail!("the message is empty");
         }
@@ -1618,7 +1437,6 @@ impl Bus {
             reply_to,
             expects_reply,
             created_at: now,
-            pipe,
             // The bus says so, not the agent.
             attended: self.attended(from),
             ext,
@@ -1641,28 +1459,6 @@ impl Bus {
             let acked = self.db().ack(from, r, now)?;
             if let Acked::Now { sender } = acked {
                 self.receipt(&sender, r, SendState::Acknowledged)?;
-            }
-        }
-        // A result answers a cancel of its task too. The task's own row says
-        // which hub sent it: taken in a statement of its own, so the lock is
-        // let go before the next one.
-        let result_of = match &msg.pipe {
-            Some(p) if p.stage == PipeStage::Result => p.task.as_deref(),
-            _ => None,
-        };
-        let hub = match result_of {
-            Some(task) => self.db().incoming(task)?.map(|t| t.msg.from),
-            None => None,
-        };
-        if let (Some(task), Some(hub)) = (result_of, hub) {
-            let steps = self.db().pipe_steps(from, task, &hub)?;
-            for cancel in steps.iter().filter(|s| s.acked_at.is_none()).filter(|s| {
-                s.msg
-                    .pipe
-                    .as_ref()
-                    .is_some_and(|p| p.stage == PipeStage::Cancel)
-            }) {
-                self.ack(from, &cancel.msg.id)?;
             }
         }
         self.event(format!(
@@ -1946,136 +1742,12 @@ impl Bus {
             .map_err(|why| format!("that doesn't answer ask {r}: {why}"))
     }
 
-    /// Checks a `/pipe` step, and fills in what its bus sets rather than its
-    /// agent: the task it belongs to, a task's subagent cap, a plan's
-    /// estimate, and an approval's tokens and wording. A cancel can name
-    /// the task it stops, and then goes to that task's worker.
-    fn pipe_step(
-        &self,
-        from: &str,
-        to: &mut String,
-        reply_to: Option<&str>,
-        p: &mut Pipe,
-        body: &mut String,
-    ) -> Result<()> {
-        check_pipe(p)?;
-        let plan = p.plan.take();
-        let approve = p.approved.take().is_some();
-        let used = p.used.take();
-        p.max_subagents = None;
-        p.task = None;
-        // The step this one answers, from `from`'s own queue.
-        let answers = |stage: PipeStage| -> Result<Incoming> {
-            let found = match reply_to {
-                Some(r) => self.db().incoming(r)?,
-                None => None,
-            };
-            found
-                .filter(|m| name_part(&m.msg.to) == from)
-                .filter(|m| m.msg.pipe.as_ref().is_some_and(|p| p.stage == stage))
-                .with_context(|| {
-                    format!(
-                        "reply_to needs the id of the {} this answers",
-                        stage.as_str()
-                    )
-                })
-        };
-        let note = match body.trim() {
-            "" => String::new(),
-            note => format!("\n\nFrom the hub: {note}"),
-        };
-        match p.stage {
-            PipeStage::Task => p.max_subagents = Some(self.cfg.max_subagents.max(1)),
-            PipeStage::Questions | PipeStage::Answers => {}
-            PipeStage::Plan => {
-                let task = answers(PipeStage::Task)?;
-                let mut plan = plan.context("a plan needs its contents")?;
-                check_plan(&plan)?;
-                let estimate = self.estimate(from, &plan)?;
-                body.push_str(&format::plan(&plan, &estimate));
-                plan.estimate = Some(estimate);
-                p.plan = Some(plan);
-                p.task = Some(task.msg.id);
-            }
-            PipeStage::Approval => {
-                let plan = answers(PipeStage::Plan)?;
-                let step = plan.msg.pipe.unwrap_or_else(|| Pipe::new(PipeStage::Plan));
-                let budget = step
-                    .plan
-                    .and_then(|p| p.estimate)
-                    .map(|e| e.budget)
-                    .context("that plan has no estimate to approve")?;
-                p.task = step.task;
-                if approve {
-                    if !self.attended(from) {
-                        bail!(
-                            "an approval needs your user: show them the plan with \
-                             AskUserQuestion, then send the answer they chose"
-                        );
-                    }
-                    p.approved = Some(budget);
-                    *body = format!(
-                        "Approved: the task may use up to {} tokens in all, counted from when \
-                         it was sent.{note}",
-                        usage::count(budget)
-                    );
-                } else {
-                    *body = format!("Not approved: send a smaller plan with pipe_plan.{note}");
-                }
-            }
-            PipeStage::Cancel => {
-                let own = match reply_to {
-                    Some(r) => self.db().outgoing(r)?,
-                    None => None,
-                }
-                .filter(|t| name_part(&t.msg.from) == from)
-                .filter(|t| {
-                    t.msg
-                        .pipe
-                        .as_ref()
-                        .is_some_and(|p| p.stage == PipeStage::Task)
-                });
-                match own {
-                    Some(task) => {
-                        p.task = Some(task.msg.id);
-                        *to = task.msg.to;
-                    }
-                    None => {
-                        let plan = answers(PipeStage::Plan).context(
-                            "reply_to needs the id of the task you sent, or of its plan",
-                        )?;
-                        p.task = plan.msg.pipe.and_then(|p| p.task);
-                    }
-                }
-                *body = format!("Cancelled by your hub's user.{note}");
-            }
-            PipeStage::Result => {
-                p.task = Some(answers(PipeStage::Task)?.msg.id);
-                p.used = used;
-            }
-        }
-        Ok(())
-    }
-
     /// Whether `agent`'s user is in the loop in its current turn.
     fn attended(&self, agent: &str) -> bool {
         lock(&self.live)
             .turns
             .get(agent)
             .is_some_and(|t| t.attended)
-    }
-
-    /// What `plan` will likely use, from `agent`'s earlier tasks whose plan
-    /// had the same model and effort.
-    fn estimate(&self, agent: &str, plan: &Plan) -> Result<Estimate> {
-        let (plans, results) = {
-            let db = self.db();
-            (
-                db.sent_steps(agent, "plan")?,
-                db.sent_steps(agent, "result")?,
-            )
-        };
-        Ok(estimate(plan, &earlier(&plans, &results, plan)))
     }
 
     /// Sends what's due in the outbox, and receipts owed to other machines.
@@ -2379,9 +2051,6 @@ impl Bus {
                 _ if msg.reply_to.as_deref().is_some_and(|r| !is_id(r)) => {
                     Some("bad reply_to ID".into())
                 }
-                _ if msg.pipe.as_ref().is_some_and(|p| check_pipe(p).is_err()) => {
-                    Some("bad /pipe model or effort".into())
-                }
                 _ => msg
                     .attachments()
                     .iter()
@@ -2506,9 +2175,7 @@ impl Bus {
                         app,
                         model: holder.and_then(|h| h.model.as_ref().map(|m| m.model.clone())),
                         last_live: if is_live { Some(now) } else { r.last_live },
-                        client: holder.and_then(|h| h.client.clone()),
                         billing: holder.and_then(|h| h.billing.clone()),
-                        tag_refused: holder.and_then(|h| h.tag_refused.clone()),
                         name: r.name,
                     }
                 })
@@ -2577,73 +2244,6 @@ impl Bus {
     }
 
     /// Agents on this machine and on every online peer whose bus answers.
-    /// Where a `/pipe` task goes: a client name finds that client's live
-    /// worker, here or on a peer, and an address must have a live session.
-    /// Refuses otherwise, saying who is live.
-    pub fn pipe_target(&self, to: &str) -> Result<String> {
-        let peers = self.peers()?;
-        let lists = std::iter::once(&peers.here)
-            .chain(peers.machines.iter().filter_map(|m| m.agents.as_ref()));
-        let live: Vec<(String, Option<String>)> = lists
-            .flat_map(|l| {
-                l.agents
-                    .iter()
-                    .filter(|a| a.live)
-                    .map(|a| (format!("{}@{}", a.name, l.machine), a.client.clone()))
-            })
-            .collect();
-        let me = self.me()?;
-        let found: Vec<&String> = if to.contains('@') {
-            let addr = Address::parse(to, &me.machine)?.to_string();
-            live.iter()
-                .map(|(a, _)| a)
-                .filter(|a| **a == addr)
-                .collect()
-        } else {
-            let workers: Vec<&String> = live
-                .iter()
-                .filter(|(_, c)| c.as_deref() == Some(to))
-                .map(|(a, _)| a)
-                .collect();
-            if workers.is_empty() {
-                let here = format!("{to}@{}", me.machine);
-                live.iter()
-                    .map(|(a, _)| a)
-                    .filter(|a| **a == here)
-                    .collect()
-            } else {
-                workers
-            }
-        };
-        match found.as_slice() {
-            [one] => Ok(one.to_string()),
-            [] => {
-                let now: Vec<String> = live
-                    .iter()
-                    .map(|(a, c)| match c {
-                        Some(c) => format!("{a} ({c}'s worker)"),
-                        None => a.clone(),
-                    })
-                    .collect();
-                bail!(
-                    "no live session matches {to}, so the task wasn't sent. Live now: {}.",
-                    if now.is_empty() {
-                        "nobody".to_string()
-                    } else {
-                        now.join(", ")
-                    }
-                )
-            }
-            many => bail!(
-                "{to} has more than one live worker: {}. Name one of them.",
-                many.iter()
-                    .map(|a| a.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
-    }
-
     pub fn peers(&self) -> Result<Peers> {
         let here = self.agent_list()?;
         let status = self.status()?;
@@ -2756,157 +2356,6 @@ fn clean_model(raw: &str) -> Option<String> {
     fit.then(|| model.to_string())
 }
 
-/// The models and efforts a pipe task may ask for, as Claude Code names
-/// them. A model is an alias such as `opus`, or a full model ID.
-fn check_pipe(p: &Pipe) -> Result<()> {
-    if let Some(e) = &p.effort
-        && !matches!(e.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
-    {
-        bail!("{e:?} isn't an effort level: use low, medium, high, xhigh or max");
-    }
-    if let Some(m) = &p.model
-        && (m.is_empty()
-            || m.len() > 64
-            || !m
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._[]".contains(&b)))
-    {
-        bail!("{m:?} isn't a model name: use an alias such as opus or sonnet, or a model ID");
-    }
-    Ok(())
-}
-
-fn check_plan(plan: &Plan) -> Result<()> {
-    check_pipe(&Pipe {
-        model: Some(plan.model.clone()),
-        effort: Some(plan.effort.clone()),
-        ..Pipe::new(PipeStage::Plan)
-    })?;
-    if !(1..=3).contains(&plan.rounds) {
-        bail!("a plan's `rounds` is ACR's round cap, from 1 to 3");
-    }
-    if !(1..=10).contains(&plan.dimensions.len()) {
-        bail!("a plan names 1 to 10 ACR dimensions");
-    }
-    if plan
-        .dimensions
-        .iter()
-        .any(|d| d.trim().is_empty() || d.chars().count() > 60 || d.contains('\n'))
-    {
-        bail!("each ACR dimension is a name of at most 60 characters");
-    }
-    if plan.researchers + plan.builders > 50 {
-        bail!("a plan has at most 50 researchers and builders");
-    }
-    Ok(())
-}
-
-/// The first run across machines, on 2026-10-28: 19 subagents on Opus at
-/// xhigh used 237,942,187 tokens, and the worker's own session 11,790,487.
-const FIRST_RUN_PER_SUBAGENT: u64 = 12_523_273;
-const FIRST_RUN_SESSION: u64 = 11_790_487;
-/// Reviews per ACR dimension to expect, with no earlier task to go by.
-const DEFAULT_REVIEWS: f64 = 2.0;
-
-/// An earlier task's figures, from its result and its first plan.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Earlier {
-    per_subagent: f64,
-    session: u64,
-    /// Reviews per ACR dimension, when there were any.
-    reviews: Option<f64>,
-}
-
-/// The earlier tasks whose first plan had `like`'s model and effort, and
-/// whose result says what they used.
-fn earlier(plans: &[Message], results: &[Message], like: &Plan) -> Vec<Earlier> {
-    results
-        .iter()
-        .filter_map(|r| {
-            let step = r.pipe.as_ref()?;
-            let used = step.used?;
-            let task = step.task.as_deref()?;
-            // The first plan covers the whole task; later ones, what was left.
-            let plan = plans
-                .iter()
-                .filter_map(|m| m.pipe.as_ref())
-                .find(|p| p.task.as_deref() == Some(task))?
-                .plan
-                .as_ref()?;
-            let same = plan.model.eq_ignore_ascii_case(&like.model)
-                && plan.effort.eq_ignore_ascii_case(&like.effort);
-            if !same || used.subagent_count == 0 {
-                return None;
-            }
-            let fixed = plan.researchers + plan.builders;
-            let dimensions = plan.dimensions.len() as u32;
-            let reviews = (dimensions > 0 && used.subagent_count > fixed)
-                .then(|| f64::from(used.subagent_count - fixed) / f64::from(dimensions));
-            Some(Earlier {
-                per_subagent: used.subagents as f64 / f64::from(used.subagent_count),
-                session: used.session,
-                reviews,
-            })
-        })
-        .collect()
-}
-
-/// A plan's tokens: its subagents at what each used on earlier tasks, plus
-/// the worker's own session. Researchers and builders run once. Each ACR
-/// dimension gets one review at best, as many as earlier tasks averaged as
-/// expected, and every round plus a verify-only one at worst.
-fn estimate(plan: &Plan, earlier: &[Earlier]) -> Estimate {
-    let dimensions = plan.dimensions.len() as f64;
-    let fixed = f64::from(plan.researchers + plan.builders);
-    let most = f64::from(plan.rounds + 1);
-    let (per_subagent, session, reviews, basis) = if earlier.is_empty() {
-        (
-            FIRST_RUN_PER_SUBAGENT as f64,
-            FIRST_RUN_SESSION,
-            DEFAULT_REVIEWS,
-            format!(
-                "No earlier task here had a plan on {} at {}, so this goes by the first run \
-                 across machines, on 2026-10-28: about 12.5 million tokens for each of its 19 \
-                 subagents on Opus at xhigh, and 11.8 million for the worker's own session. \
-                 Treat it as rough.",
-                plan.model, plan.effort
-            ),
-        )
-    } else {
-        let n = earlier.len();
-        let per_subagent = earlier.iter().map(|e| e.per_subagent).sum::<f64>() / n as f64;
-        let session = earlier.iter().map(|e| e.session).sum::<u64>() / n as u64;
-        let counted: Vec<f64> = earlier.iter().filter_map(|e| e.reviews).collect();
-        let reviews = match counted.len() {
-            0 => DEFAULT_REVIEWS,
-            k => counted.iter().sum::<f64>() / k as f64,
-        };
-        (
-            per_subagent,
-            session,
-            reviews,
-            format!(
-                "{n} earlier task{} here on {} at {}: about {} tokens per subagent, {} for the \
-                 worker's own session, and {reviews:.1} reviews per dimension.",
-                if n == 1 { "" } else { "s" },
-                plan.model,
-                plan.effort,
-                usage::count(per_subagent.round() as u64),
-                usage::count(session),
-            ),
-        )
-    };
-    let tokens = |subagents: f64| (subagents * per_subagent).round() as u64 + session;
-    let worst = tokens(fixed + dimensions * most);
-    Estimate {
-        low: tokens(fixed + dimensions),
-        expected: tokens(fixed + dimensions * reviews.clamp(1.0, most)),
-        worst,
-        budget: plan.used_so_far + worst,
-        basis,
-    }
-}
-
 /// A warning for a message to an agent that hasn't had a session lately,
 /// which usually means a misaddress.
 fn staleness(addr: &str, live: bool, last_live: Option<i64>, now: i64) -> Option<String> {
@@ -2928,8 +2377,7 @@ fn staleness(addr: &str, live: bool, last_live: Option<i64>, now: i64) -> Option
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::proto::Used;
-    use crate::util::rfc3339;
+    use crate::format;
 
     #[test]
     fn backs_off_to_a_minute() {
@@ -3022,14 +2470,14 @@ pub(crate) mod tests {
 
         bus.db().add_agent("api", 1).unwrap();
         bus.db().add_agent("reviewer", 1).unwrap();
-        bus.send("api", "reviewer@box", "look".into(), None, None, None)
+        bus.send("api", "reviewer@box", "look".into(), None, None)
             .unwrap();
         let inbox = bus.db().open_incoming("reviewer").unwrap();
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].owner, "me@example.com");
 
         let e = bus
-            .send("api", "reviewer@elsewhere", "look".into(), None, None, None)
+            .send("api", "reviewer@elsewhere", "look".into(), None, None)
             .unwrap_err();
         assert!(format!("{e:#}").contains("this bus is local"), "{e:#}");
     }
@@ -3040,7 +2488,7 @@ pub(crate) mod tests {
         bus.db().add_agent("sim", 1).unwrap();
         bus.db().add_agent("gone", 1).unwrap();
         let sent = bus
-            .send("sim", "gone", "still there?".into(), None, Some(true), None)
+            .send("sim", "gone", "still there?".into(), None, Some(true))
             .unwrap();
         assert_eq!(bus.remove_agent("gone").unwrap(), 1);
         assert!(!bus.db().has_agent("gone").unwrap());
@@ -3067,10 +2515,10 @@ pub(crate) mod tests {
         bus.db().add_agent("sim", 1).unwrap();
         bus.db().add_agent("old", 1).unwrap();
         let asked = bus
-            .send("sim", "old", "still there?".into(), None, Some(true), None)
+            .send("sim", "old", "still there?".into(), None, Some(true))
             .unwrap();
         let asking = bus
-            .send("old", "sim", "what's next?".into(), None, Some(true), None)
+            .send("old", "sim", "what's next?".into(), None, Some(true))
             .unwrap();
         let moved = bus.move_agent("old", "new").unwrap();
         assert_eq!(moved.waiting, 1);
@@ -3094,24 +2542,17 @@ pub(crate) mod tests {
         let out = bus.db().outgoing(&asked.id).unwrap().unwrap();
         assert_ne!(out.state, SendState::Stale);
         // The new name can answer it by reply_to alone.
-        bus.send("new", "", "yes".into(), Some(asked.id.clone()), None, None)
+        bus.send("new", "", "yes".into(), Some(asked.id.clone()), None)
             .unwrap();
         assert!(bus.db().reply_for("sim", &asked.id).unwrap().is_some());
         // A reply to what it asked under its old name reaches it.
-        bus.send(
-            "sim",
-            "",
-            "this".into(),
-            Some(asking.id.clone()),
-            None,
-            None,
-        )
-        .unwrap();
+        bus.send("sim", "", "this".into(), Some(asking.id.clone()), None)
+            .unwrap();
         let reply = bus.db().reply_for("new", &asking.id).unwrap().unwrap();
         assert_eq!(reply.msg.to, "new@here");
         // So does a new message to the old name. (Answering the first
         // acknowledged it.)
-        bus.send("sim", "old", "and this?".into(), None, Some(true), None)
+        bus.send("sim", "old", "and this?".into(), None, Some(true))
             .unwrap();
         let open: Vec<String> = bus
             .db()
@@ -3133,7 +2574,7 @@ pub(crate) mod tests {
         // Once the old name is used again, it's its own.
         bus.move_agent("old", "new").unwrap();
         bus.db().add_agent("old", 2).unwrap();
-        bus.send("sim", "old", "you again?".into(), None, Some(true), None)
+        bus.send("sim", "old", "you again?".into(), None, Some(true))
             .unwrap();
         assert_eq!(bus.db().open_incoming("old").unwrap().len(), 1);
     }
@@ -3169,7 +2610,7 @@ pub(crate) mod tests {
         };
         let token = bus.hold("old", &claim("s1")).unwrap().unwrap();
         bus.release("old", token);
-        bus.send("sim", "old", "still there?".into(), None, Some(true), None)
+        bus.send("sim", "old", "still there?".into(), None, Some(true))
             .unwrap();
         // Another session's name stays put.
         let other = bus.hold("other", &claim("s2")).unwrap().unwrap();
@@ -3247,7 +2688,7 @@ pub(crate) mod tests {
         bus.prune();
         assert_eq!(bus.db().now_called("old").unwrap(), None);
         assert!(
-            bus.send("sim", "old", "hello?".into(), None, Some(true), None)
+            bus.send("sim", "old", "hello?".into(), None, Some(true))
                 .is_err()
         );
     }
@@ -3258,7 +2699,7 @@ pub(crate) mod tests {
         bus.db().add_agent("sim", 1).unwrap();
         bus.db().add_agent("api", 1).unwrap();
         let sent = bus
-            .send("sim", "api", "anyone?".into(), None, Some(true), None)
+            .send("sim", "api", "anyone?".into(), None, Some(true))
             .unwrap();
         std::thread::sleep(Duration::from_millis(5));
         bus.prune();
@@ -3281,7 +2722,6 @@ pub(crate) mod tests {
             reply_to: None,
             expects_reply,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: None,
         };
@@ -3408,7 +2848,7 @@ pub(crate) mod tests {
         // handing it to sim doesn't count.
         bus.turn("api", "s1", 1, true).unwrap();
         let task = bus
-            .send("api", "sim", "do this".into(), None, None, None)
+            .send("api", "sim", "do this".into(), None, None)
             .unwrap();
         let found = bus.take("sim", "s2", 10, true).unwrap();
         assert!(found[0].msg.attended);
@@ -3417,15 +2857,8 @@ pub(crate) mod tests {
         assert!(!lock(&bus.live).runs.contains_key("sim"));
         // sim was woken, not typed to, so its answer isn't, and counts.
         bus.turn("sim", "s2", 2, false).unwrap();
-        bus.send(
-            "sim",
-            "api",
-            "a question".into(),
-            Some(task.id),
-            Some(true),
-            None,
-        )
-        .unwrap();
+        bus.send("sim", "api", "a question".into(), Some(task.id), Some(true))
+            .unwrap();
         let found = bus.take("api", "s1", 10, true).unwrap();
         assert!(!found[0].msg.attended);
         bus.deliver("api", &found, "s1", Handoff::Wake).unwrap();
@@ -3436,7 +2869,7 @@ pub(crate) mod tests {
         bus.turn("api", "s1", 1, false).unwrap();
         bus.tool_done("api", "AskUserQuestion", "{}");
         let answers = bus
-            .send("api", "sim", "answers".into(), None, None, None)
+            .send("api", "sim", "answers".into(), None, None)
             .unwrap();
         assert!(
             bus.db()
@@ -3447,9 +2880,7 @@ pub(crate) mod tests {
                 .attended
         );
         bus.turn_ended("api").unwrap();
-        let later = bus
-            .send("api", "sim", "later".into(), None, None, None)
-            .unwrap();
+        let later = bus.send("api", "sim", "later".into(), None, None).unwrap();
         assert!(!bus.db().outgoing(&later.id).unwrap().unwrap().msg.attended);
     }
 
@@ -3465,7 +2896,6 @@ pub(crate) mod tests {
                 reply_to: None,
                 expects_reply: true,
                 created_at: 1,
-                pipe: None,
                 attended: true,
                 ext: None,
             };
@@ -3486,491 +2916,6 @@ pub(crate) mod tests {
         let open = bus.db().open_incoming("api").unwrap();
         let attended: Vec<_> = open.iter().map(|m| m.msg.attended).collect();
         assert_eq!(attended, [true, false]);
-    }
-
-    #[test]
-    fn a_worker_must_be_billed_to_an_api_key() {
-        let mut cfg: Config = toml::from_str("alerts = false").unwrap();
-        cfg.clients.insert("work".into(), "acme".into());
-        let bus = Bus::start(
-            cfg,
-            tailnet(),
-            Store::memory(),
-            std::env::temp_dir().join(format!("tb-att-{}", new_id())),
-        );
-        let billed = |method: &str| Billing {
-            method: method.into(),
-            plan: None,
-        };
-        let tag = |agent: &str, client: Option<&str>, billing: Option<&Billing>| {
-            bus.worker_tag(
-                agent,
-                &Claim {
-                    client,
-                    billing,
-                    ..Claim::default()
-                },
-            )
-        };
-        let api = billed("api_key");
-        assert_eq!(
-            tag("api", Some("acme"), Some(&api)),
-            (Some("acme".into()), None)
-        );
-        // The config tags `work` without ACRBUS_CLIENT.
-        assert_eq!(
-            tag("work", None, Some(&billed("third_party"))).0.as_deref(),
-            Some("acme")
-        );
-        let (client, why) = tag("api", Some("acme"), Some(&billed("claude.ai")));
-        assert!(client.is_none() && why.unwrap().contains("not an API key"));
-        let (client, why) = tag("api", Some("acme"), None);
-        assert!(client.is_none() && why.unwrap().contains("couldn't be checked"));
-        let (client, why) = tag("api", Some("Acme Corp"), Some(&api));
-        assert!(client.is_none() && why.unwrap().contains("isn't a valid client name"));
-        assert_eq!(tag("api", None, Some(&api)), (None, None));
-    }
-
-    #[test]
-    fn pipe_tasks_find_a_live_worker_by_client_or_address() {
-        let bus = bus();
-        *bus.status.lock().unwrap() = Some((
-            Instant::now(),
-            Status {
-                machine: "here".into(),
-                ipv4: None,
-                owner: "o".into(),
-                peers: Vec::new(),
-            },
-        ));
-        let api_key = Billing {
-            method: "api_key".into(),
-            plan: None,
-        };
-        bus.db().add_agent("work", 1).unwrap();
-        bus.hold(
-            "work",
-            &Claim {
-                session: "w",
-                client: Some("acme"),
-                billing: Some(&api_key),
-                ..Claim::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(bus.pipe_target("acme").unwrap(), "work@here");
-        assert_eq!(bus.pipe_target("work@here").unwrap(), "work@here");
-        assert_eq!(bus.pipe_target("work").unwrap(), "work@here");
-        // api has no live session, and nobody works for globex.
-        let refused = bus.pipe_target("api@here").unwrap_err().to_string();
-        assert!(
-            refused.contains("Live now: work@here (acme's worker)"),
-            "{refused}"
-        );
-        assert!(bus.pipe_target("globex").is_err());
-    }
-
-    #[test]
-    fn pipe_settings_are_checked() {
-        let pipe = |model: Option<&str>, effort: Option<&str>| Pipe {
-            model: model.map(Into::into),
-            effort: effort.map(Into::into),
-            ..Pipe::new(PipeStage::Task)
-        };
-        assert!(check_pipe(&pipe(Some("claude-opus-5-5"), Some("xhigh"))).is_ok());
-        assert!(check_pipe(&pipe(None, None)).is_ok());
-        assert!(check_pipe(&pipe(None, Some("turbo"))).is_err());
-        assert!(check_pipe(&pipe(Some("opus\" onload=\""), None)).is_err());
-    }
-
-    /// A bus on machine "here" with a hub and a worker, for `/pipe` tests,
-    /// and a transcript folder for the worker's session.
-    fn pipe_bus(cfg: &str) -> (Arc<Bus>, PathBuf) {
-        let cfg: Config = toml::from_str(cfg).unwrap();
-        let bus = Bus::start(
-            cfg,
-            tailnet(),
-            Store::memory(),
-            std::env::temp_dir().join(format!("tb-att-{}", new_id())),
-        );
-        *bus.me.write().unwrap() = Some(Me {
-            machine: "here".into(),
-            owner: "o".into(),
-            ipv4: None,
-        });
-        bus.db().add_agent("work", 1).unwrap();
-        let dir = std::env::temp_dir().join(format!("tailbus-pipe-{}", new_id()));
-        std::fs::create_dir_all(dir.join("s1/subagents")).unwrap();
-        (bus, dir)
-    }
-
-    fn a_plan(rounds: u32) -> Plan {
-        Plan {
-            researchers: 1,
-            builders: 2,
-            dimensions: vec!["correctness".into(), "risk".into()],
-            rounds,
-            model: "opus".into(),
-            effort: "xhigh".into(),
-            used_so_far: 0,
-            estimate: None,
-        }
-    }
-
-    /// Sends a task from hub to work, and work's plan for it. Returns the
-    /// task's ID and the plan's.
-    fn task_and_plan(bus: &Bus) -> (String, String) {
-        let task = bus
-            .send(
-                "hub",
-                "work@here",
-                "Do it".into(),
-                None,
-                None,
-                Some(Pipe::new(PipeStage::Task)),
-            )
-            .unwrap();
-        let plan = bus
-            .send(
-                "work",
-                "",
-                "One researcher, two builders, then ACR.".into(),
-                Some(task.id.clone()),
-                Some(true),
-                Some(Pipe {
-                    plan: Some(Box::new(a_plan(3))),
-                    ..Pipe::new(PipeStage::Plan)
-                }),
-            )
-            .unwrap();
-        (task.id, plan.id)
-    }
-
-    fn approve(bus: &Bus, plan: &str) -> Result<Sent> {
-        bus.send(
-            "hub",
-            "",
-            String::new(),
-            Some(plan.into()),
-            Some(false),
-            Some(Pipe {
-                approved: Some(1),
-                ..Pipe::new(PipeStage::Approval)
-            }),
-        )
-    }
-
-    #[test]
-    fn a_pipe_task_caps_the_subagents_running_at_once() {
-        let (bus, dir) = pipe_bus("alerts = false\nmax_subagents = 2");
-        let folder = dir.join("s1/subagents");
-        let transcript = dir.join("s1.jsonl");
-        let meta = |id: &str, finished: bool| {
-            let json = serde_json::json!({"toolUseId": id, "finished": finished});
-            std::fs::write(folder.join(format!("{id}.meta.json")), json.to_string()).unwrap();
-        };
-        let refused = |id: &str| bus.subagent_refused("work", &transcript, id).unwrap();
-
-        // Outside a task there's no cap.
-        for id in ["a", "b", "c"] {
-            meta(id, false);
-        }
-        assert_eq!(refused("x"), None);
-
-        let task = Pipe {
-            max_subagents: Some(99),
-            ..Pipe::new(PipeStage::Task)
-        };
-        let sent = bus
-            .send("hub", "work@here", "Do it".into(), None, None, Some(task))
-            .unwrap();
-        // The cap is the sending bus's, whatever the agent asked for.
-        let stored = bus.db().incoming(&sent.id).unwrap().unwrap();
-        assert_eq!(stored.msg.pipe.unwrap().max_subagents, Some(2));
-        let plan = bus
-            .send(
-                "work",
-                "",
-                "Plan".into(),
-                Some(sent.id.clone()),
-                Some(true),
-                Some(Pipe {
-                    plan: Some(Box::new(a_plan(1))),
-                    ..Pipe::new(PipeStage::Plan)
-                }),
-            )
-            .unwrap();
-        bus.turn("hub", "h1", 2, true).unwrap();
-        approve(&bus, &plan.id).unwrap();
-
-        for id in ["a", "b", "c"] {
-            meta(id, false);
-        }
-        let why = refused("x").unwrap();
-        assert!(
-            why.contains("3 subagents running, and its cap is 2"),
-            "{why}"
-        );
-        meta("a", true);
-        meta("b", true);
-        // Room for one more, but not a second before the first shows up.
-        assert_eq!(refused("x"), None);
-        assert!(refused("y").is_some());
-        // Once it shows up it counts once, and once it finishes there's room.
-        meta("x", false);
-        assert!(refused("y").is_some());
-        meta("x", true);
-        assert_eq!(refused("y"), None);
-
-        // Sending the result ends the task, and the cap with it.
-        bus.send(
-            "work",
-            "",
-            "## Result".into(),
-            Some(sent.id),
-            None,
-            Some(Pipe::new(PipeStage::Result)),
-        )
-        .unwrap();
-        for id in ["d", "e", "f"] {
-            meta(id, false);
-        }
-        assert_eq!(refused("z"), None);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_pipe_task_waits_for_its_plan_to_be_approved_and_keeps_to_it() {
-        let (bus, dir) = pipe_bus("alerts = false");
-        let transcript = dir.join("s1.jsonl");
-        let refused = || bus.subagent_refused("work", &transcript, "").unwrap();
-        let (task, plan) = task_and_plan(&bus);
-        assert!(refused().unwrap().contains("plan isn't approved yet"));
-
-        // The worker's bus adds the estimate, and the hub sees it.
-        let shown = bus.db().incoming(&plan).unwrap().unwrap();
-        assert!(shown.msg.body.starts_with("One researcher, two builders"));
-        assert!(
-            shown
-                .msg
-                .body
-                .contains(&format!("## Estimate, by {APP_NAME}"))
-        );
-        let step = shown.msg.pipe.unwrap();
-        assert_eq!(step.task.as_deref(), Some(task.as_str()));
-        let estimate = step.plan.unwrap().estimate.unwrap();
-        // 3 researchers and builders, and 2 dimensions through 3 rounds and
-        // a verify-only one, at the first run's figures.
-        assert_eq!(
-            estimate.worst,
-            11 * FIRST_RUN_PER_SUBAGENT + FIRST_RUN_SESSION
-        );
-        assert_eq!(estimate.budget, estimate.worst);
-
-        // Only the user can approve, so not from a turn another agent started.
-        let why = approve(&bus, &plan).unwrap_err().to_string();
-        assert!(why.contains("an approval needs your user"), "{why}");
-        // Asking for a smaller plan doesn't need them, and approves nothing.
-        bus.send(
-            "hub",
-            "",
-            "Fewer builders".into(),
-            Some(plan.clone()),
-            Some(false),
-            Some(Pipe::new(PipeStage::Approval)),
-        )
-        .unwrap();
-        assert!(refused().unwrap().contains("plan isn't approved yet"));
-
-        // The user answered a carousel, so the approval goes, with the
-        // plan's own budget whatever the agent said.
-        bus.tool_done("hub", "AskUserQuestion", "{}");
-        let ok = approve(&bus, &plan).unwrap();
-        let approval = bus.db().incoming(&ok.id).unwrap().unwrap();
-        assert_eq!(approval.msg.pipe.unwrap().approved, Some(estimate.budget));
-        assert!(
-            approval
-                .msg
-                .body
-                .starts_with("Approved: the task may use up to ")
-        );
-        assert_eq!(refused(), None);
-
-        // Past the budget, nothing more starts.
-        let line = serde_json::json!({
-            "type": "assistant", "timestamp": rfc3339(now_ms() + 1000),
-            "message": {"id": "m1", "model": "claude-opus-5-5", "usage": {
-                "input_tokens": 1, "output_tokens": 1,
-                "cache_creation_input_tokens": 0, "cache_read_input_tokens": estimate.budget,
-            }},
-        });
-        std::fs::write(&transcript, line.to_string()).unwrap();
-        let why = refused().unwrap();
-        assert!(why.contains("its approved plan allows"), "{why}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_hub_can_cancel_its_task() {
-        let (bus, dir) = pipe_bus("alerts = false");
-        let transcript = dir.join("s1.jsonl");
-        let refused = || bus.subagent_refused("work", &transcript, "").unwrap();
-        let (task, plan) = task_and_plan(&bus);
-        bus.turn("hub", "h1", 2, true).unwrap();
-        approve(&bus, &plan).unwrap();
-        assert_eq!(refused(), None);
-
-        // Naming its own task finds the worker.
-        let cancel = bus
-            .send(
-                "hub",
-                "",
-                "Out of time".into(),
-                Some(task.clone()),
-                Some(true),
-                Some(Pipe::new(PipeStage::Cancel)),
-            )
-            .unwrap();
-        assert_eq!(cancel.to, "work@here");
-        let got = bus.db().incoming(&cancel.id).unwrap().unwrap();
-        assert!(
-            got.msg
-                .body
-                .contains("Cancelled by your hub's user.\n\nFrom the hub: Out of time")
-        );
-        assert!(refused().unwrap().contains("cancelled this /pipe task"));
-
-        // The result answers the cancel too, and ends the task.
-        bus.send(
-            "work",
-            "",
-            "## Result\n\nCancelled.".into(),
-            Some(task),
-            None,
-            Some(Pipe::new(PipeStage::Result)),
-        )
-        .unwrap();
-        assert!(
-            bus.db()
-                .incoming(&cancel.id)
-                .unwrap()
-                .unwrap()
-                .acked_at
-                .is_some()
-        );
-        assert_eq!(refused(), None);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn plans_and_answers_must_answer_the_right_step() {
-        let (bus, dir) = pipe_bus("alerts = false");
-        let (task, plan) = task_and_plan(&bus);
-        // A plan answers a task, and an approval a plan.
-        let plan_step = || {
-            Some(Pipe {
-                plan: Some(Box::new(a_plan(2))),
-                ..Pipe::new(PipeStage::Plan)
-            })
-        };
-        assert!(
-            bus.send(
-                "work",
-                "",
-                "x".into(),
-                Some(plan.clone()),
-                None,
-                plan_step()
-            )
-            .is_err()
-        );
-        bus.turn("hub", "h1", 2, true).unwrap();
-        assert!(approve(&bus, &task).is_err());
-        let bad = Some(Pipe {
-            plan: Some(Box::new(Plan {
-                rounds: 4,
-                ..a_plan(3)
-            })),
-            ..Pipe::new(PipeStage::Plan)
-        });
-        let why = bus
-            .send("work", "", "x".into(), Some(task), None, bad)
-            .unwrap_err()
-            .to_string();
-        assert!(why.contains("round cap, from 1 to 3"), "{why}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn estimates_go_by_earlier_tasks_on_the_same_model_and_effort() {
-        let plan = a_plan(3);
-        // No earlier task: the first run's figures, and 2 reviews each.
-        let first = estimate(&plan, &[]);
-        let at = |n: u64| n * FIRST_RUN_PER_SUBAGENT + FIRST_RUN_SESSION;
-        assert_eq!(first.low, at(5));
-        assert_eq!(first.expected, at(7));
-        assert_eq!(first.worst, at(11));
-        assert!(first.basis.contains("first run across machines"));
-
-        // One earlier task with the same plan: 3 + 3 reviews per dimension,
-        // so 9 subagents at 1M each, and a 2M session.
-        let msg = |id: &str, pipe: Pipe| Message {
-            id: id.into(),
-            from: "work@here".into(),
-            to: "hub@here".into(),
-            body: String::new(),
-            reply_to: None,
-            expects_reply: false,
-            created_at: 0,
-            pipe: Some(pipe),
-            attended: false,
-            ext: None,
-        };
-        let plans = [msg(
-            "p",
-            Pipe {
-                task: Some("t".into()),
-                plan: Some(Box::new(a_plan(3))),
-                ..Pipe::new(PipeStage::Plan)
-            },
-        )];
-        let used = Used {
-            session: 2_000_000,
-            subagents: 9_000_000,
-            subagent_count: 9,
-        };
-        let results = [msg(
-            "r",
-            Pipe {
-                task: Some("t".into()),
-                used: Some(used),
-                ..Pipe::new(PipeStage::Result)
-            },
-        )];
-        let found = earlier(&plans, &results, &plan);
-        assert_eq!(
-            found,
-            [Earlier {
-                per_subagent: 1_000_000.0,
-                session: 2_000_000,
-                reviews: Some(3.0),
-            }]
-        );
-        let next = estimate(&plan, &found);
-        assert_eq!(next.low, 7_000_000);
-        assert_eq!(next.expected, 11_000_000);
-        assert_eq!(next.worst, 13_000_000);
-        assert!(
-            next.basis
-                .starts_with("1 earlier task here on opus at xhigh")
-        );
-        // Another effort doesn't count.
-        let high = Plan {
-            effort: "high".into(),
-            ..a_plan(3)
-        };
-        assert!(earlier(&plans, &results, &high).is_empty());
     }
 
     #[test]
@@ -4007,7 +2952,7 @@ pub(crate) mod tests {
         let bus = bus();
         bus.db().add_agent("sim", 1).unwrap();
         let ask = bus
-            .send("api", "sim", "review #694".into(), None, None, None)
+            .send("api", "sim", "review #694".into(), None, None)
             .unwrap();
         let note = |body: &str, on: &str| {
             bus.send_draft(
@@ -4038,14 +2983,7 @@ pub(crate) mod tests {
         bus.unreserve(&found);
         // The answer closes the request, and then progress is refused.
         let answer = bus
-            .send(
-                "sim",
-                "api",
-                "done".into(),
-                Some(ask.id.clone()),
-                None,
-                None,
-            )
+            .send("sim", "api", "done".into(), Some(ask.id.clone()), None)
             .unwrap();
         let replied = bus.db().reply_for("api", &ask.id).unwrap().unwrap();
         assert_eq!(replied.msg.id, answer.id);
@@ -4062,11 +3000,11 @@ pub(crate) mod tests {
         let bus = bus();
         bus.db().add_agent("sim", 1).unwrap();
         let ask = bus
-            .send("api", "sim", "6 times 7?".into(), None, None, None)
+            .send("api", "sim", "6 times 7?".into(), None, None)
             .unwrap();
         assert_eq!(ask.kind, "request");
         let answer = bus
-            .send("sim", "api", "42".into(), Some(ask.id.clone()), None, None)
+            .send("sim", "api", "42".into(), Some(ask.id.clone()), None)
             .unwrap();
         assert_eq!(answer.kind, "response");
         // The answer to api's request wakes it.
@@ -4074,7 +3012,7 @@ pub(crate) mod tests {
         assert_eq!(ids(&found), [answer.id.as_str()]);
         bus.unreserve(&found);
         // A thank-you for the answer doesn't wake sim.
-        bus.send("api", "sim", "thanks".into(), Some(answer.id), None, None)
+        bus.send("api", "sim", "thanks".into(), Some(answer.id), None)
             .unwrap();
         let sim = bus.take("sim", "s2", 10, true).unwrap();
         assert!(sim.is_empty(), "{:?}", ids(&sim));
@@ -4141,7 +3079,7 @@ pub(crate) mod tests {
         bus.db().add_agent("sim", 1).unwrap();
         // api's session sends sim's session a request.
         let request = bus
-            .send("api", "sim", "fix the build".into(), None, None, None)
+            .send("api", "sim", "fix the build".into(), None, None)
             .unwrap();
         // Only the agent the request went to can ask about it.
         let ask = || permission_ask(&["once", "session", "reject"], 60_000);
@@ -4203,14 +3141,7 @@ pub(crate) mod tests {
 
         // The request is still sim's to answer, with an ask open.
         let done = bus
-            .send(
-                "sim",
-                "",
-                "fixed".into(),
-                Some(request.id.clone()),
-                None,
-                None,
-            )
+            .send("sim", "", "fixed".into(), Some(request.id.clone()), None)
             .unwrap();
         assert_eq!(done.kind, "response");
         // And no more asks once it's answered.
@@ -4222,9 +3153,7 @@ pub(crate) mod tests {
     fn an_answer_after_the_ask_expires_is_dropped() {
         let bus = bus();
         bus.db().add_agent("sim", 1).unwrap();
-        let request = bus
-            .send("api", "sim", "fix it".into(), None, None, None)
-            .unwrap();
+        let request = bus.send("api", "sim", "fix it".into(), None, None).unwrap();
         let ask = send_ask(
             &bus,
             "sim",
@@ -4248,7 +3177,7 @@ pub(crate) mod tests {
         let bus = bus();
         bus.db().add_agent("sim", 1).unwrap();
         let request = bus
-            .send("api", "sim", "fix the build".into(), None, None, None)
+            .send("api", "sim", "fix the build".into(), None, None)
             .unwrap();
         let ask = send_ask(&bus, "sim", &request.id, permission_ask(&["once"], 60_000)).unwrap();
         // Only the request's own sender can cancel it.
@@ -4305,14 +3234,7 @@ pub(crate) mod tests {
         );
         // sim can't answer it, send progress on it, or ask about it now.
         let err = bus
-            .send(
-                "sim",
-                "",
-                "done".into(),
-                Some(request.id.clone()),
-                None,
-                None,
-            )
+            .send("sim", "", "done".into(), Some(request.id.clone()), None)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("the request was cancelled by its sender"),
@@ -4333,7 +3255,7 @@ pub(crate) mod tests {
 mod team_tests {
     use super::tests::tailnet;
     use super::*;
-    use crate::proto::{Attachment, Extras, MessageBatch, Pipe, PipeStage, StoreStatus};
+    use crate::proto::{Attachment, Extras, MessageBatch, StoreStatus};
     use serde_json::json;
 
     const BOB: &str = "bob@example.com";
@@ -4388,7 +3310,6 @@ mod team_tests {
                     billing: Some(&billing),
                     model: Some("claude-opus-5-5"),
                     team,
-                    ..Claim::default()
                 },
             )
             .unwrap()
@@ -4413,7 +3334,6 @@ mod team_tests {
             reply_to: None,
             expects_reply: true,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: None,
         }
@@ -4459,7 +3379,7 @@ mod team_tests {
         assert_eq!(names, ["api"]);
         let api = &list.agents[0];
         assert_eq!(api.model.as_deref(), Some("claude-opus-5-5"));
-        assert!(api.billing.is_none() && api.client.is_none());
+        assert!(api.billing.is_none());
         // The owner's own view is unchanged.
         let all = bus.agent_list().unwrap();
         assert!(all.agents.iter().any(|a| a.name == "own"));
@@ -4505,9 +3425,6 @@ mod team_tests {
         // Marked by this bus with who Tailscale says sent it.
         assert_eq!(got.msg.team(), Some(BOB));
 
-        let mut pipe = from_bob("api", "do it");
-        pipe.pipe = Some(Pipe::new(PipeStage::Task));
-        assert!(accept_one(&bus, BOB, pipe).unwrap_err().contains("/pipe"));
         let mut file = from_bob("api", "see this");
         file.ext = Some(Box::new(Extras {
             attachments: vec![Attachment {
@@ -4555,14 +3472,7 @@ mod team_tests {
     fn a_teammate_can_answer_a_message_a_private_session_sent_them() {
         let bus = team_bus();
         let sent = bus
-            .send(
-                "own",
-                "helper@laptop",
-                "a question".into(),
-                None,
-                None,
-                None,
-            )
+            .send("own", "helper@laptop", "a question".into(), None, None)
             .unwrap();
         let mut reply = from_bob("own", "an answer");
         reply.expects_reply = false;
@@ -4604,7 +3514,7 @@ mod team_tests {
 
         // No new requests to other agents, and no asks of the teammate.
         let err = bus
-            .send("api", "sim", "help me".into(), None, None, None)
+            .send("api", "sim", "help me".into(), None, None)
             .unwrap_err();
         assert!(format!("{err:#}").contains("serving a teammate"), "{err:#}");
         let ask = super::tests::send_ask(
@@ -4627,11 +3537,10 @@ mod team_tests {
             "it serves the API".into(),
             Some(rid.clone()),
             None,
-            None,
         )
         .unwrap();
         assert!(bus.serving_team("api").unwrap().is_empty());
-        bus.send("api", "sim", "help me".into(), None, None, None)
+        bus.send("api", "sim", "help me".into(), None, None)
             .unwrap();
     }
 }

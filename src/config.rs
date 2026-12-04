@@ -31,7 +31,7 @@ pub struct App {
     /// The networks it knows besides `local`, which every one knows.
     pub networks: &'static [crate::network::Kind],
     /// What its environment variables start with, first first:
-    /// `<PREFIX>_HOME`, `<PREFIX>_AGENT` and `<PREFIX>_CLIENT`.
+    /// `<PREFIX>_HOME` and `<PREFIX>_AGENT`.
     pub env: &'static [&'static str],
 }
 
@@ -220,16 +220,6 @@ pub struct Config {
     /// agent's message started go out at once.
     #[serde(default = "default_ask_after")]
     pub ask_after_secs: u64,
-    /// Agents here that are clients' workers: agent name to client name.
-    /// The tag holds only while the agent's session is billed to an API
-    /// key. `TAILBUS_CLIENT` can tag a session instead.
-    #[serde(default)]
-    pub clients: std::collections::HashMap<String, String>,
-    /// The most subagents a `/pipe` task may have running at once. A hub
-    /// sends its own with each task, and a worker keeps to the smaller of
-    /// that and this.
-    #[serde(default = "default_max_subagents")]
-    pub max_subagents: u32,
     /// The largest attachment, sent or received.
     #[serde(default = "default_max_attachment")]
     pub max_attachment_bytes: u64,
@@ -262,10 +252,6 @@ pub struct DoorConfig {
     /// user the daemon runs as, and be writable by nobody else; the setup
     /// lets the account reach into it (see the README's Doors).
     pub socket: PathBuf,
-}
-
-fn default_max_subagents() -> u32 {
-    5
 }
 
 fn default_max_attachment() -> u64 {
@@ -312,11 +298,11 @@ fn default_ask_after() -> u64 {
     60
 }
 
-/// Sections an earlier version read and this one doesn't, such as ACR's
-/// Grayboard server or the bridges 1.0 removed: one left in config.toml is
-/// ignored, so an update never stops a daemon over it. `setup refresh`
-/// says to take `[bridges.*]` out.
-pub const RETIRED: [&str; 2] = ["grayboard", "bridges"];
+/// Settings an earlier version read and this one doesn't, such as ACR's
+/// Grayboard server, or the bridges and `/pipe`'s workers and subagent cap
+/// that 1.0 removed: one left in config.toml is ignored, so an update never
+/// stops a daemon over it. `setup refresh` says to take `[bridges.*]` out.
+pub const RETIRED: [&str; 4] = ["grayboard", "bridges", "clients", "max_subagents"];
 
 impl Config {
     /// Reads the config, if there is one.
@@ -442,18 +428,17 @@ mod tests {
         assert_eq!(cfg.handoff_limit, 6);
         assert!(cfg.alerts);
         assert_eq!(cfg.ask_after_secs, 60);
-        assert!(cfg.clients.is_empty());
-        assert_eq!(cfg.max_subagents, 5);
         assert!(cfg.doors.is_empty());
         assert_eq!(cfg.network, None, "the program's own network");
         assert!(cfg.machine.is_none() && cfg.owner.is_none());
         assert_eq!(cfg.max_attachment_bytes, 1 << 30);
         assert_eq!(cfg.attachment_retention_days, 7);
-        // Bridges are gone, and a config that still has one still loads.
-        let cfg: Config = toml::from_str("[bridges.coder]\nkind = \"claude\"").unwrap();
+        // Bridges and pipe tasks are gone, and a config that still has
+        // their settings still loads.
+        let old = "max_subagents = 3\n[bridges.coder]\nkind = \"claude\"\n\
+                   [clients]\nwork = \"acme\"";
+        let cfg: Config = toml::from_str(old).unwrap();
         assert!(cfg.check_settings(&LOCAL).is_ok());
-        let cfg: Config = toml::from_str("[clients]\nwork = \"acme\"").unwrap();
-        assert_eq!(cfg.clients["work"], "acme");
 
         let cfg: Config = toml::from_str("port = 5000\nallow = [\"a@b.com\"]").unwrap();
         assert_eq!(cfg.port, 5000);

@@ -25,9 +25,6 @@ pub struct Message {
     pub expects_reply: bool,
     /// Unix milliseconds.
     pub created_at: i64,
-    /// Set on the messages of a `/pipe`: which step of it this is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pipe: Option<Pipe>,
     /// Sent with the sender's user in the loop, as the sending bus saw it.
     /// A receiving bus believes it only from its owner's own machines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -117,14 +114,14 @@ pub struct AskOption {
 /// The replies a permission may offer: allow it once, allow it for the
 /// rest of the asking session (or run), or reject it.
 pub const ASK_OFFERS: [&str; 3] = ["once", "session", "reject"];
-/// The /pipe question shape: a header of at most 12 characters, and 2 to 4
-/// options.
+/// The question shape: a header of at most 12 characters, and 2 to 4
+/// options, as a question carousel takes them.
 pub const ASK_HEADER_MAX: usize = 12;
 pub const ASK_OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
 
 impl RunAsk {
     /// Whether it can be shown as it is: one permission offering only
-    /// `once`, `session` and `reject`, or questions in the /pipe shape.
+    /// `once`, `session` and `reject`, or questions in the carousel's shape.
     pub fn check(&self) -> Result<(), String> {
         match (&self.permission, self.questions.is_empty()) {
             (Some(p), true) => {
@@ -232,125 +229,6 @@ pub struct Attachment {
     /// travels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-/// A `/pipe` message: a task handed to a worker, the worker's clarifying
-/// questions and the user's answers, its plan and the user's approval, and
-/// the worker's result. The hub can cancel the task at any point.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pipe {
-    pub stage: PipeStage,
-    /// A task's model and effort for the remote work, if not the worker's
-    /// own model and `xhigh`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    /// A task's cap on subagents running at once, from the hub's config. The
-    /// hub's bus sets it, not the agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_subagents: Option<u32>,
-    /// The ID of the task a plan, an approval, a cancel or a result belongs
-    /// to. The sending bus sets it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task: Option<String>,
-    /// A plan's contents, with the estimate the worker's bus made of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Box<Plan>>,
-    /// On an approval, the tokens the task may use in all. On a "smaller
-    /// plan" answer, `None`. The hub's bus sets it from the plan, not the
-    /// agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approved: Option<u64>,
-    /// On a result, the tokens the task used, as tailbus counted them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used: Option<Used>,
-}
-
-impl Pipe {
-    pub fn new(stage: PipeStage) -> Pipe {
-        Pipe {
-            stage,
-            model: None,
-            effort: None,
-            max_subagents: None,
-            task: None,
-            plan: None,
-            approved: None,
-            used: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PipeStage {
-    Task,
-    Questions,
-    Answers,
-    Plan,
-    Approval,
-    Cancel,
-    Result,
-}
-
-impl PipeStage {
-    /// As it's serialized.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PipeStage::Task => "task",
-            PipeStage::Questions => "questions",
-            PipeStage::Answers => "answers",
-            PipeStage::Plan => "plan",
-            PipeStage::Approval => "approval",
-            PipeStage::Cancel => "cancel",
-            PipeStage::Result => "result",
-        }
-    }
-}
-
-/// What a worker means to run for a task, or for what's left of one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Plan {
-    /// Subagents that research and build.
-    pub researchers: u32,
-    pub builders: u32,
-    /// The ACR dimensions, one reviewer each per round.
-    pub dimensions: Vec<String>,
-    /// ACR's round cap, 1 to 3.
-    pub rounds: u32,
-    pub model: String,
-    pub effort: String,
-    /// What the task had used when the plan was made, counted by tailbus.
-    #[serde(default)]
-    pub used_so_far: u64,
-    /// Set by the worker's bus, not the agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimate: Option<Estimate>,
-}
-
-/// A plan's tokens, from what earlier tasks used.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Estimate {
-    /// Every dimension confirmed in its first round.
-    pub low: u64,
-    /// As many rounds as earlier tasks took.
-    pub expected: u64,
-    /// Every dimension through every round and a verify-only round.
-    pub worst: u64,
-    /// What approving it allows the task in all: the worst case plus what
-    /// the task had already used.
-    pub budget: u64,
-    /// What the figures come from.
-    pub basis: String,
-}
-
-/// The tokens a task used, split as `tailbus usage` splits them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Used {
-    pub session: u64,
-    pub subagents: u64,
-    pub subagent_count: u32,
 }
 
 impl Message {
@@ -545,16 +423,9 @@ pub struct AgentInfo {
     /// When a session last held the name, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_live: Option<i64>,
-    /// The client its live session is a worker for: tagged for that client,
-    /// and billed to an API key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client: Option<String>,
     /// How its live session is billed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<Billing>,
-    /// Why its session's client tag didn't hold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag_refused: Option<String>,
 }
 
 /// How a session is billed, as `claude auth status` reports it.
@@ -566,17 +437,6 @@ pub struct Billing {
     /// The subscription, on `claude.ai`, such as `max`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
-}
-
-impl Billing {
-    /// Billed to an API key: Anthropic's, one from a helper script, or a
-    /// cloud provider's. Not to a subscription.
-    pub fn api_key(&self) -> bool {
-        matches!(
-            self.method.as_str(),
-            "api_key" | "api_key_helper" | "third_party"
-        )
-    }
 }
 
 impl std::fmt::Display for Billing {
@@ -649,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_is_a_permission_for_this_run_or_questions_in_the_pipe_shape() {
+    fn an_ask_is_a_permission_or_questions_in_the_carousels_shape() {
         assert!(permission(&["once", "reject"]).check().is_ok());
         assert!(permission(&["once", "session", "reject"]).check().is_ok());
         assert!(permission(&["once", "always"]).check().is_err());

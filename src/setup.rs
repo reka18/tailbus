@@ -167,7 +167,6 @@ pub fn claude(paths: &Paths, install: bool) -> Result<()> {
     let exe = installed_exe(paths)?;
     let plugin = write_plugin(&exe)?;
     println!("Wrote the Claude Code plugin to {}", plugin.display());
-    install_pipe_skill()?;
     let (root, name) = (plugin_root()?, app().name);
 
     if !install {
@@ -226,8 +225,7 @@ pub(crate) fn plugin_dir() -> Result<PathBuf> {
 }
 
 /// Writes every file of the plugin, running `exe`: its marketplace entry,
-/// manifest, MCP server, hooks, the /pipe command and the skills. Returns
-/// its folder.
+/// manifest, MCP server, hooks and the skills. Returns its folder.
 pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
     let exe = exe.to_string_lossy();
     let name = app().name;
@@ -280,17 +278,11 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
                     {"type": "command", "command": exe, "args": ["hook", "permission"],
                      "timeout": PERMISSION_HOOK_TIMEOUT_SECS}
                 ]}],
-                // Holds a /pipe task to its cap on subagents running at once.
-                "PreToolUse": [
-                    {"matcher": "Agent|Task", "hooks": [
-                        {"type": "command", "command": exe, "args": ["hook", "subagent"], "timeout": 10}
-                    ]},
-                    // Holds a --team session to reading while it serves a
-                    // teammate. Any other session returns at once.
-                    {"hooks": [
-                        {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
-                    ]}
-                ],
+                // Holds a --team session to reading while it serves a
+                // teammate. Any other session returns at once.
+                "PreToolUse": [{"hooks": [
+                    {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
+                ]}],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],
                 // Keeps the model peers see current (Claude Code 2.1.251+).
@@ -302,8 +294,15 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
             }
         })),
     )?;
-    // The /pipe command, and the ACR method its workers follow.
-    write(&plugin.join("commands/pipe.md"), &pipe_text())?;
+    // The plugin's folder is all this binary's: a command an earlier
+    // version wrote, such as /pipe, goes.
+    match fs::remove_dir_all(plugin.join("commands")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("removing the plugin's old commands");
+        }
+        _ => {}
+    }
+    // The ACR method.
     write(
         &plugin.join("skills/acr/SKILL.md"),
         include_str!("../plugin/skills/acr/SKILL.md"),
@@ -321,88 +320,10 @@ pub(crate) fn write_plugin(exe: &Path) -> Result<PathBuf> {
     Ok(plugin)
 }
 
-const PIPE: &str = include_str!("../plugin/commands/pipe.md");
-
 /// The home variable a service is given: under the program's first
 /// environment prefix, which is the one it writes.
 pub(crate) fn home_var() -> String {
     format!("{}_HOME", app().env.first().copied().unwrap_or("TAILBUS"))
-}
-
-/// The `/pipe` command.
-fn pipe_text() -> String {
-    PIPE.to_string()
-}
-
-/// The end of the mark on the personal `/pipe` skill that says setup wrote
-/// it, so setup replaces only its own: the same whichever program wrote it.
-const PIPE_MARK_END: &str = "setup claude`, which rewrites this file. -->";
-
-fn pipe_mark() -> String {
-    format!("<!-- Installed by `{APP_NAME} {PIPE_MARK_END}")
-}
-
-/// The `/pipe` command as a personal skill. A plugin's commands always
-/// carry the plugin's name, as `/tailbus:pipe`, and a personal skill is the
-/// way to have a plain `/pipe`. Only your user starts it.
-fn pipe_skill() -> String {
-    let pipe = pipe_text();
-    let rest = pipe.strip_prefix("---\n").unwrap_or(&pipe);
-    let (front, body) = rest.split_once("\n---\n").unwrap_or(("", rest));
-    let mark = pipe_mark();
-    format!("---\nname: pipe\ndisable-model-invocation: true\n{front}\n---\n{mark}\n{body}")
-}
-
-/// Where the personal `/pipe` skill goes.
-pub(crate) fn pipe_skill_path() -> Result<PathBuf> {
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|d| !d.is_empty())
-        .map_or_else(
-            || home().map(|h| h.join(".claude")),
-            |d| Ok(PathBuf::from(d)),
-        )?;
-    Ok(config.join("skills/pipe/SKILL.md"))
-}
-
-/// What's at the personal `/pipe` skill's place.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PipeSkill {
-    Absent,
-    /// Written by setup: current, or from another version.
-    Ours {
-        current: bool,
-    },
-    /// Someone else's, which setup leaves alone.
-    Theirs,
-}
-
-pub(crate) fn pipe_skill_state(path: &Path) -> PipeSkill {
-    match fs::read_to_string(path) {
-        Err(_) => PipeSkill::Absent,
-        Ok(text) if !text.contains(PIPE_MARK_END) => PipeSkill::Theirs,
-        Ok(text) => PipeSkill::Ours {
-            current: text == pipe_skill(),
-        },
-    }
-}
-
-/// Writes the personal `/pipe` skill, the version this binary has.
-pub(crate) fn write_pipe_skill(path: &Path) -> Result<()> {
-    write(path, &pipe_skill())
-}
-
-fn install_pipe_skill() -> Result<()> {
-    let path = pipe_skill_path()?;
-    if pipe_skill_state(&path) == PipeSkill::Theirs {
-        println!(
-            "Left {} alone, since {APP_NAME} didn't write it. /{APP_NAME}:pipe works either way.",
-            path.display()
-        );
-        return Ok(());
-    }
-    write_pipe_skill(&path)?;
-    println!("Wrote {}, so /pipe works in every session.", path.display());
-    Ok(())
 }
 
 /// The agent apps `tailbus @NAME <app>` starts, in the order `setup all`
@@ -1062,16 +983,6 @@ mod tests {
         assert_ne!(daemon_unit(&other), daemon_unit(&default));
         // The same home always gets the same names.
         assert_eq!(label, daemon_label(&other));
-    }
-
-    #[test]
-    fn the_pipe_skill_is_the_command_under_its_own_name() {
-        let skill = pipe_skill();
-        assert!(skill.starts_with("---\nname: pipe\ndisable-model-invocation: true\ndescription:"));
-        assert!(skill.contains("argument-hint:"));
-        assert!(skill.contains(&format!("---\n{}\n", pipe_mark())));
-        assert!(skill.contains("Arguments: $ARGUMENTS"));
-        assert_eq!(skill.matches("\n---\n").count(), 1);
     }
 }
 

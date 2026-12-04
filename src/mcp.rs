@@ -20,8 +20,8 @@ use crate::config::APP_NAME;
 use crate::config::{Config, Paths};
 use crate::format::{self, Tools};
 use crate::local::{self, Client, Held, Hello, Inbox, Peers, Request, Seen, Sent, Thread};
-use crate::proto::{Billing, Extras, MAX_BATCH, Pipe, PipeStage, Plan, RunAnswer, RunAsk, Used};
-use crate::{config, usage, util};
+use crate::proto::{Billing, Extras, MAX_BATCH, RunAnswer, RunAsk};
+use crate::{config, util};
 
 /// Revisions this server speaks. Claude Code also offers 2026-07-28, but
 /// a server on that revision can't become a channel later, so it's left out.
@@ -39,8 +39,6 @@ struct Server {
     agent: String,
     session: String,
     client_pid: u32,
-    /// The client this session is a worker for, from `TAILBUS_CLIENT`.
-    client: Option<String>,
     /// What the client app says about the session in its environment.
     reported: Reported,
     /// The model it runs, as last reported to this server, which a claim
@@ -77,13 +75,7 @@ fn update_notice(daemon: &str) -> Option<String> {
     })
 }
 
-pub fn run(
-    socket: PathBuf,
-    agent: String,
-    session: String,
-    client_pid: u32,
-    client: Option<String>,
-) -> Result<()> {
+pub fn run(socket: PathBuf, agent: String, session: String, client_pid: u32) -> Result<()> {
     let machine = local::call::<Hello>(&socket, &Request::Hello)
         .ok()
         .map(|h| h.machine)
@@ -93,7 +85,6 @@ pub fn run(
         agent,
         session,
         client_pid,
-        client,
         model: Mutex::new(reported.model.clone()),
         reported,
         socket,
@@ -256,18 +247,6 @@ impl Server {
             None => self.agent.clone(),
         };
         // Claude Code passes on at most 4096 characters.
-        let role = match &self.client {
-            Some(client) => format!(
-                "You are {client}'s worker, if your session is billed to an API key: \
-                 peer_list shows whether the tag held. Do the /pipe tasks you're handed \
-                 here, as each task's wrapper says, and don't hand any of the work back."
-            ),
-            None => "You are a hub. A client's real work belongs with that client's worker, \
-                     a session billed to their API key, which peer_list marks. When your \
-                     user asks you directly for work that's clearly a client's, stop and \
-                     offer to send it with /pipe instead of doing it here."
-                .to_string(),
-        };
         format!(
             "You are agent {me} on {APP_NAME}, which carries messages between AI agents on this \
              tailnet. They arrive on their own or through msg_recv. A request: act on it when \
@@ -282,7 +261,7 @@ impl Server {
              request without its sender's user deciding something, ask with ask_send \
              (reply_to: the request's id); their answer comes back as kind=\"answer\". A \
              cancel (kind=\"cancel\") means a request's sender cancelled it: stop working on \
-             it and don't answer it. At session start, call msg_inbox. {role}"
+             it and don't answer it. At session start, call msg_inbox."
         )
     }
 
@@ -305,7 +284,6 @@ impl Server {
                     session: self.session.clone(),
                     app: app.clone(),
                     client_pid: self.client_pid,
-                    client: self.client.clone(),
                     billing: billing.clone(),
                     // From the client app's environment or `model_set`.
                     // Claude Code's hooks report its model instead.
@@ -442,7 +420,6 @@ impl Server {
                             body,
                             reply_to,
                             expects_reply,
-                            pipe: None,
                             ext: None,
                         },
                     )?,
@@ -462,155 +439,6 @@ impl Server {
                     "{} Its session is told to stop, and doesn't answer {run_id}.",
                     format::sent(&sent)
                 ))
-            }
-            "pipe_send" => {
-                let sent: Sent = local::call(
-                    socket,
-                    &Request::Send {
-                        agent: self.agent.clone(),
-                        to: need("to")?,
-                        body: need("task")?,
-                        reply_to: None,
-                        expects_reply: Some(true),
-                        pipe: Some(Pipe {
-                            model: str_arg("model"),
-                            effort: str_arg("effort"),
-                            ..Pipe::new(PipeStage::Task)
-                        }),
-                        ext: None,
-                    },
-                )?;
-                Ok(format!(
-                    "{} Its clarifying questions come back first: show them to your user \
-                     with AskUserQuestion, then send the answers with pipe_answers.",
-                    format::sent(&sent)
-                ))
-            }
-            "pipe_questions" => {
-                let questions = &args["questions"];
-                check_questions(questions)?;
-                self.pipe_reply(
-                    need("reply_to")?,
-                    serde_json::to_string_pretty(questions)?,
-                    true,
-                    Pipe::new(PipeStage::Questions),
-                )
-            }
-            "pipe_answers" => {
-                let answers = args
-                    .get("answers")
-                    .filter(|a| a.is_object() || a.is_array())
-                    .ok_or_else(|| anyhow!("pipe_answers needs `answers`"))?;
-                self.pipe_reply(
-                    need("reply_to")?,
-                    serde_json::to_string_pretty(answers)?,
-                    false,
-                    Pipe::new(PipeStage::Answers),
-                )
-            }
-            "pipe_plan" => {
-                let task = need("reply_to")?;
-                let count = |k: &str| {
-                    args[k]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| anyhow!("pipe_plan needs `{k}`, a count"))
-                };
-                let dimensions = args["dimensions"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let plan = Plan {
-                    researchers: count("researchers")?,
-                    builders: count("builders")?,
-                    dimensions,
-                    rounds: count("rounds")?,
-                    model: need("model")?,
-                    effort: need("effort")?,
-                    used_so_far: self.usage_since(&task).map_or(0, |u| u.total().total()),
-                    estimate: None,
-                };
-                let sent = self.pipe_reply(
-                    task,
-                    need("summary")?,
-                    true,
-                    Pipe {
-                        plan: Some(Box::new(plan)),
-                        ..Pipe::new(PipeStage::Plan)
-                    },
-                )?;
-                Ok(format!(
-                    "{sent} {APP_NAME} added its estimate. Wait for your hub's answer: {APP_NAME} \
-                     refuses subagents until the plan is approved."
-                ))
-            }
-            "pipe_approve" => {
-                let reply_to = need("reply_to")?;
-                let note = str_arg("note").unwrap_or_default();
-                let decision = need("decision")?;
-                let (expects_reply, pipe) = match decision.as_str() {
-                    // The bus sets how many tokens, from the plan.
-                    "approve" => (
-                        false,
-                        Pipe {
-                            approved: Some(0),
-                            ..Pipe::new(PipeStage::Approval)
-                        },
-                    ),
-                    "smaller" => (false, Pipe::new(PipeStage::Approval)),
-                    "cancel" => (true, Pipe::new(PipeStage::Cancel)),
-                    other => bail!("`decision` is approve, smaller or cancel, not {other:?}"),
-                };
-                self.pipe_reply(reply_to, note, expects_reply, pipe)
-            }
-            "pipe_cancel" => {
-                let sent = self.pipe_reply(
-                    need("task")?,
-                    str_arg("note").unwrap_or_default(),
-                    true,
-                    Pipe::new(PipeStage::Cancel),
-                )?;
-                Ok(format!(
-                    "{sent} The worker stops, and sends back what it has done as its result."
-                ))
-            }
-            "pipe_result" => {
-                let task = need("reply_to")?;
-                let usage = self.usage_since(&task);
-                let tokens = match &usage {
-                    Ok(u) => usage::describe(u),
-                    Err(why) => why.clone(),
-                };
-                let used = usage.ok().map(|u| Used {
-                    session: u.session.total(),
-                    subagents: u.subagents.total(),
-                    subagent_count: u32::try_from(u.subagent_count).unwrap_or(u32::MAX),
-                });
-                let body = format!(
-                    "## Result\n\n{}\n\n## ACR report\n\n{}\n\n## Where reviewers disagreed\n\n{}\n\n\
-                     ## What ran\n\nModel: {}. Effort: {}.\n\nTokens, counted by {APP_NAME} from the \
-                     worker's transcripts, from when the task was sent: {}",
-                    need("result")?.trim(),
-                    need("acr")?.trim(),
-                    need("disagreements")?.trim(),
-                    need("model")?.trim(),
-                    need("effort")?.trim(),
-                    tokens,
-                );
-                self.pipe_reply(
-                    task,
-                    body,
-                    false,
-                    Pipe {
-                        used,
-                        ..Pipe::new(PipeStage::Result)
-                    },
-                )
             }
             "ask_send" => {
                 let reply_to = need("reply_to")?;
@@ -715,40 +543,6 @@ impl Server {
         }
     }
 
-    /// What this session and its subagents used since `task` was sent, or
-    /// why it wasn't counted. The ID says when.
-    fn usage_since(&self, task: &str) -> Result<usage::Usage, String> {
-        let since = util::id_ms(task)
-            .ok_or("not counted, since the task's ID doesn't say when it was sent.")?;
-        let path = usage::transcript(&self.session).ok_or_else(|| {
-            format!("not counted, since {APP_NAME} found no transcript for this session.")
-        })?;
-        usage::measure(&path, since).map_err(|e| format!("not counted: {e:#}."))
-    }
-
-    /// A pipe step that answers `reply_to`, sent to whoever sent that.
-    fn pipe_reply(
-        &self,
-        reply_to: String,
-        body: String,
-        expects_reply: bool,
-        pipe: Pipe,
-    ) -> Result<String> {
-        let sent: Sent = local::call(
-            &self.socket,
-            &Request::Send {
-                agent: self.agent.clone(),
-                to: String::new(),
-                body,
-                reply_to: Some(reply_to),
-                expects_reply: Some(expects_reply),
-                pipe: Some(pipe),
-                ext: None,
-            },
-        )?;
-        Ok(format::sent(&sent))
-    }
-
     fn recv(&self, max: usize, wait_secs: u64) -> Request {
         Request::Recv {
             agent: self.agent.clone(),
@@ -814,8 +608,7 @@ fn messages_schema() -> Value {
                         "kind": {"type": "string", "enum": ["request", "response", "progress", "notice", "ask", "answer", "cancel"]},
                         "owner": {"type": ["string", "null"], "description": "Who owns the sending machine"},
                         "attended": {"type": "boolean"},
-                        "pipe": {"type": "object", "description": "A /pipe step: stage, task and the rest"},
-                        "ext": {"type": "object", "description": "What travels beside the text: options, attachments (each with its local path), result, cancel, progress, ask and answer"}
+                        "ext": {"type": "object", "description": "What travels beside the text: attachments (each with its local path), cancel, progress, ask and answer"}
                     },
                     "required": ["id", "from", "to", "body", "expects_reply", "created_at", "kind", "owner"]
                 }
@@ -920,43 +713,6 @@ fn billing() -> Option<Billing> {
         method: status["authMethod"].as_str()?.to_string(),
         plan: status["subscriptionType"].as_str().map(str::to_string),
     })
-}
-
-/// Questions in the shape a question carousel (AskUserQuestion) takes, so
-/// the hub can show them as they are.
-fn check_questions(questions: &Value) -> Result<()> {
-    let list = questions
-        .as_array()
-        .filter(|l| (1..=4).contains(&l.len()))
-        .ok_or_else(|| anyhow!("`questions` is a list of 1 to 4 questions"))?;
-    for (i, q) in list.iter().enumerate() {
-        let n = i + 1;
-        let text = |k: &str| q[k].as_str().map(str::trim).filter(|t| !t.is_empty());
-        if text("question").is_none() {
-            bail!("question {n} needs `question`, the full question");
-        }
-        if !text("header").is_some_and(|h| h.chars().count() <= 12) {
-            bail!("question {n} needs a `header` of at most 12 characters");
-        }
-        let options = q["options"]
-            .as_array()
-            .filter(|o| (2..=4).contains(&o.len()))
-            .ok_or_else(|| anyhow!("question {n} needs 2 to 4 `options`"))?;
-        for (j, o) in options.iter().enumerate() {
-            if o["label"].as_str().is_none_or(|l| l.trim().is_empty())
-                || !o["description"].is_string()
-            {
-                bail!(
-                    "option {} of question {n} needs a `label` and a `description`",
-                    j + 1
-                );
-            }
-        }
-        if !q["multiSelect"].is_null() && !q["multiSelect"].is_boolean() {
-            bail!("question {n}'s `multiSelect` is true or false");
-        }
-    }
-    Ok(())
 }
 
 /// The answer `ask_answer` was given: exactly one of `reply`, `answers` or
@@ -1137,129 +893,6 @@ fn tools() -> Value {
             "annotations": acts
         },
         {
-            "name": "pipe_send",
-            "description": format!("Hand a whole task to a worker over {APP_NAME}, for /pipe: another agent's session that does all the work, checks it with ACR, and sends back a detailed result. `to` is a client name, which finds that client's live worker, or an agent address. The worker asks clarifying questions first. Don't do the task yourself."),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": {"type": "string", "description": "A client name, such as acme, or an address, as name@machine"},
-                    "task": {"type": "string", "description": "The task, in full, as your user gave it"},
-                    "model": {"type": "string", "description": "The model the worker builds and reviews with, such as opus, sonnet or fable. Leave it out for the worker's own model."},
-                    "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "The effort for that work. Leave it out for xhigh."}
-                },
-                "required": ["to", "task"]
-            },
-            "annotations": acts
-        },
-        {
-            "name": "pipe_questions",
-            "description": "For a worker on a /pipe task: send the hub your clarifying questions, which its user answers in a question carousel. Ask before starting, every time, and include the ACR dimensions you propose as a multiSelect question. Each question has a `question`, a `header` of at most 12 characters, 2 to 4 `options` with a `label` and a `description`, and optionally `multiSelect`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "reply_to": {"type": "string", "description": "The id of the task"},
-                    "questions": {
-                        "type": "array", "minItems": 1, "maxItems": 4,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "question": {"type": "string"},
-                                "header": {"type": "string", "maxLength": 12},
-                                "multiSelect": {"type": "boolean"},
-                                "options": {
-                                    "type": "array", "minItems": 2, "maxItems": 4,
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
-                                        "required": ["label", "description"]
-                                    }
-                                }
-                            },
-                            "required": ["question", "header", "options"]
-                        }
-                    }
-                },
-                "required": ["reply_to", "questions"]
-            },
-            "annotations": acts
-        },
-        {
-            "name": "pipe_answers",
-            "description": "For the hub on a /pipe task: send your user's answers to the worker's clarifying questions, exactly as they gave them in the question carousel.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "reply_to": {"type": "string", "description": "The id of the questions message"},
-                    "answers": {"type": "object", "description": "Each question's text, mapped to your user's answer"}
-                },
-                "required": ["reply_to", "answers"]
-            },
-            "annotations": acts
-        },
-        {
-            "name": "pipe_plan",
-            "description": format!("For a worker on a /pipe task: once the hub has answered your questions, send your plan, which {APP_NAME} turns into a token estimate for the hub's user to approve. Start no subagents until it's approved; {APP_NAME} refuses them. Send a new plan for what's left if {APP_NAME} says the approved tokens are used up."),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "reply_to": {"type": "string", "description": "The id of the task"},
-                    "summary": {"type": "string", "description": "What you'll do, briefly, for the hub's user"},
-                    "researchers": {"type": "integer", "minimum": 0, "description": "Subagents that research"},
-                    "builders": {"type": "integer", "minimum": 0, "description": "Subagents that build"},
-                    "dimensions": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"}, "description": "The ACR dimensions the hub's user chose"},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 3, "description": "ACR's round cap"},
-                    "model": {"type": "string", "description": "The model the subagents will run on"},
-                    "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "The effort they'll run at"}
-                },
-                "required": ["reply_to", "summary", "researchers", "builders", "dimensions", "rounds", "model", "effort"]
-            },
-            "annotations": acts
-        },
-        {
-            "name": "pipe_approve",
-            "description": format!("For the hub on a /pipe task: send your user's answer to the worker's plan, after showing it to them with AskUserQuestion. {APP_NAME} refuses an approval unless your user just answered, and sets the approved tokens from the plan's estimate."),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "reply_to": {"type": "string", "description": "The id of the plan"},
-                    "decision": {"type": "string", "enum": ["approve", "smaller", "cancel"], "description": "Approve up to the worst case, ask for a smaller plan, or cancel the task"},
-                    "note": {"type": "string", "description": "Anything your user added"}
-                },
-                "required": ["reply_to", "decision"]
-            },
-            "annotations": acts
-        },
-        {
-            "name": "pipe_cancel",
-            "description": "For the hub: cancel a /pipe task you sent, when your user asks. The worker stops starting subagents, and sends back what it has done as its result.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string", "description": "The id of the task you sent"},
-                    "note": {"type": "string", "description": "Why, if your user said"}
-                },
-                "required": ["task"]
-            },
-            "annotations": acts
-        },
-        {
-            "name": "pipe_result",
-            "description": format!("For a worker on a /pipe task: send the hub the detailed result, once, after the work and its ACR. Report only what each review actually covered. {APP_NAME} adds the tokens you and your subagents used, counted from your transcripts, so don't report them yourself."),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "reply_to": {"type": "string", "description": "The id of the task"},
-                    "result": {"type": "string", "description": "What you did or found, in full"},
-                    "acr": {"type": "string", "description": "The ACR report: for each dimension, its rounds, findings, and whether it was confirmed"},
-                    "disagreements": {"type": "string", "description": "Where reviewers split or a finding was arguable, each marked as the user's call; or that there were none"},
-                    "model": {"type": "string", "description": "The model the builders and reviewers actually ran on"},
-                    "effort": {"type": "string", "description": "The effort they actually ran at"}
-                },
-                "required": ["reply_to", "result", "acr", "disagreements", "model", "effort"]
-            },
-            "annotations": acts
-        },
-        {
             "name": "ask_send",
             "description": "Ask the user behind a request you're working on: a permission, or questions. reply_to is the id of an open request sent to you. The ask goes to the request's sender, whose session shows it to its user; their answer comes back as a message of kind \"answer\" with reply_to the ask's id, carrying exactly one of reply, answers or dismissed. Returns the ask's id. The request stays open meanwhile, and you may send more asks on it. After expires_at, an answer is dropped. If the request is cancelled, the ask is refused.",
             "inputSchema": {
@@ -1344,35 +977,6 @@ mod tests {
     }
 
     #[test]
-    fn questions_must_fit_a_question_carousel() {
-        let ok = json!([{
-            "question": "Which dimensions should ACR review?", "header": "Dimensions",
-            "multiSelect": true,
-            "options": [{"label": "correctness", "description": "logic and edge cases"},
-                        {"label": "risk", "description": "what could break"}]
-        }]);
-        assert!(check_questions(&ok).is_ok());
-        let mut long_header = ok.clone();
-        long_header[0]["header"] = json!("Far too long a header");
-        assert!(
-            check_questions(&long_header)
-                .unwrap_err()
-                .to_string()
-                .contains("12 characters")
-        );
-        let mut one_option = ok.clone();
-        one_option[0]["options"] = json!([{"label": "only", "description": ""}]);
-        assert!(
-            check_questions(&one_option)
-                .unwrap_err()
-                .to_string()
-                .contains("2 to 4")
-        );
-        assert!(check_questions(&json!([])).is_err());
-        assert!(check_questions(&json!("not a list")).is_err());
-    }
-
-    #[test]
     fn ask_answer_takes_exactly_one_answer() {
         let once = answer_of(&json!({"reply_to": "x", "reply": "once"})).unwrap();
         assert_eq!(once.reply.as_deref(), Some("once"));
@@ -1432,12 +1036,11 @@ mod tests {
         );
     }
 
-    fn test_server(socket: PathBuf, client: Option<&str>, reported: Reported) -> Server {
+    fn test_server(socket: PathBuf, reported: Reported) -> Server {
         Server {
             agent: "work".into(),
             session: "s".into(),
             client_pid: 1,
-            client: client.map(Into::into),
             model: Mutex::new(reported.model.clone()),
             reported,
             socket,
@@ -1463,13 +1066,11 @@ mod tests {
             }
         );
         let key = read("api_key").unwrap();
-        assert!(key.api_key() && key.plan.is_none());
-        assert!(read("third_party:bifrost").unwrap().api_key());
+        assert!(key.method == "api_key" && key.plan.is_none());
         assert_eq!(
             read("claude.ai:max").unwrap().to_string(),
             "claude.ai (max)"
         );
-        assert!(!read("claude.ai:max").unwrap().api_key());
         assert_eq!(read("api_key:").unwrap().plan, None);
         assert!(read("visa").unwrap_err().contains("isn't a billing method"));
         assert!(read("").is_err());
@@ -1522,7 +1123,7 @@ mod tests {
             model: Some("glm-5.1".into()),
             team: false,
         };
-        let server = Arc::new(test_server(socket, None, reported));
+        let server = Arc::new(test_server(socket, reported));
         {
             let server = server.clone();
             thread::spawn(move || server.hold_loop(Some("telchar".into())));
@@ -1567,16 +1168,12 @@ mod tests {
     }
 
     #[test]
-    fn every_session_is_told_its_role() {
-        let server =
-            |client: Option<&str>| test_server(PathBuf::new(), client, Reported::default());
-        let worker = server(Some("acme")).instructions();
-        assert!(worker.contains("You are acme's worker"));
-        let hub = server(None).instructions();
-        assert!(hub.contains("You are a hub") && hub.contains("/pipe"));
-        assert!(hub.len() < 4096 && worker.len() < 4096);
-        assert!(hub.contains("ask_answer") && hub.contains("never answer it yourself"));
-        assert!(hub.contains("ask_send") && hub.contains("kind=\"cancel\""));
+    fn every_session_is_told_how_to_use_the_bus() {
+        let text = test_server(PathBuf::new(), Reported::default()).instructions();
+        assert!(text.len() < 4096);
+        assert!(text.contains("ask_answer") && text.contains("never answer it yourself"));
+        assert!(text.contains("ask_send") && text.contains("kind=\"cancel\""));
+        assert!(!text.contains("pipe") && !text.contains("hub"), "{text}");
     }
 
     /// A daemon on a socket of its own, with agents `api` and `sim`.
@@ -1588,7 +1185,7 @@ mod tests {
 
     /// A session's server for `agent` that holds its name, in `app`.
     fn session(agent: &str, socket: &Path, app: &str) -> Server {
-        let mut server = test_server(socket.to_path_buf(), None, Reported::default());
+        let mut server = test_server(socket.to_path_buf(), Reported::default());
         server.agent = agent.into();
         server.session = format!("s-{agent}");
         server.machine = Some("here".into());
@@ -1620,7 +1217,7 @@ mod tests {
         let sim = session("sim", &socket, "claude-code");
         // sim's session sends api's session a request.
         let request = bus
-            .send("sim", "api@here", "fix the build".into(), None, None, None)
+            .send("sim", "api@here", "fix the build".into(), None, None)
             .unwrap()
             .id;
         let (text, structured) = api.call_tool("msg_recv", &json!({}), "1").unwrap();
@@ -1731,9 +1328,9 @@ mod tests {
             stripped.as_array().unwrap().len()
         );
 
-        bus.send("sim", "api@here", "for telchar".into(), None, None, None)
+        bus.send("sim", "api@here", "for telchar".into(), None, None)
             .unwrap();
-        bus.send("api", "sim@here", "for claude".into(), None, None, None)
+        bus.send("api", "sim@here", "for claude".into(), None, None)
             .unwrap();
         let reply = telchar.tool_reply(telchar.call_tool("msg_recv", &json!({}), "1"));
         assert_eq!(reply["isError"], false);

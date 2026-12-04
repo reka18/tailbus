@@ -26,9 +26,6 @@ pub enum Request {
         app: Option<String>,
         /// The agent app's process, which owns the session.
         client_pid: u32,
-        /// The client the session is a worker for, from `ACRBUS_CLIENT`.
-        #[serde(default)]
-        client: Option<String>,
         /// How the session is billed, from `claude auth status`.
         #[serde(default)]
         billing: Option<crate::proto::Billing>,
@@ -51,9 +48,6 @@ pub enum Request {
         /// a reply doesn't.
         #[serde(default)]
         expects_reply: Option<bool>,
-        /// A `/pipe` step.
-        #[serde(default)]
-        pipe: Option<crate::proto::Pipe>,
         /// Attachments, a progress note, an ask or an answer. An older
         /// daemon drops these.
         #[serde(default)]
@@ -153,16 +147,6 @@ pub enum Request {
         client_pid: u32,
         model: Seen,
     },
-    /// The subagent hook: whether a session may start another subagent. The
-    /// reply is a `Verdict`, with the hook's refusal if it may not.
-    Subagent {
-        agent: String,
-        /// The session's transcript, beside which its subagents' are kept.
-        transcript: String,
-        /// The tool call that would start it.
-        #[serde(default)]
-        tool_use_id: String,
-    },
     /// The team hook, before each tool call of a `--team` session: whether
     /// it may make the call while it serves a teammate's request. The reply
     /// is a `Verdict`, with the hook's refusal if it may not.
@@ -250,7 +234,6 @@ impl Request {
             | Request::Permission { agent, .. }
             | Request::ToolDone { agent, .. }
             | Request::Model { agent, .. }
-            | Request::Subagent { agent, .. }
             | Request::TeamTool { agent, .. }
             | Request::Pending { agent, .. }
             | Request::TurnEnded { agent }

@@ -201,8 +201,6 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
                 session: session(door),
                 app,
                 client_pid,
-                // Never a client's worker: nothing can be piped to it.
-                client: None,
                 billing: None,
                 model,
                 // A door's agent takes messages only from this machine.
@@ -239,16 +237,12 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
             body,
             reply_to,
             expects_reply,
-            pipe,
             ext,
         } => {
             mine(&agent)?;
             let Some(id) = reply_to else {
                 bail!("{door} can only answer requests: a new message needs reply_to");
             };
-            if pipe.is_some() {
-                bail!("{door} can't send a /pipe step");
-            }
             if ext.is_some() {
                 bail!("{door}'s answers are text only");
             }
@@ -270,7 +264,6 @@ pub fn check(bus: &Bus, door: &str, req: Request) -> Result<Request> {
                 body,
                 reply_to: Some(id),
                 expects_reply: Some(false),
-                pipe: None,
                 ext: None,
             }
         }
@@ -294,9 +287,6 @@ fn open_request(bus: &Bus, door: &str, id: &str) -> Result<Incoming> {
     }
     if !m.msg.expects_reply || m.msg.is_progress() {
         bail!("{id} isn't a request: {door} only answers requests");
-    }
-    if m.msg.pipe.is_some() {
-        bail!("{id} is a /pipe step, which {door} can't answer");
     }
     if machine_part(&m.msg.from) != here {
         bail!("{id} came from another machine, which {door} can't answer");
@@ -345,10 +335,8 @@ fn what(req: &Request) -> &'static str {
         Request::Wait { .. } | Request::Turn { .. } => "wait like an agent session",
         Request::Call { .. } | Request::Await { .. } => "make a blocking call",
         Request::Progress { .. } => "send progress notes",
-        Request::Cancel { .. } => "cancel runs",
-        Request::Permission { .. } | Request::ToolDone { .. } | Request::Subagent { .. } => {
-            "take part in permission prompts"
-        }
+        Request::Cancel { .. } => "cancel requests",
+        Request::Permission { .. } | Request::ToolDone { .. } => "take part in permission prompts",
         Request::AgentAdd { .. } | Request::AgentRemove { .. } | Request::AgentMove { .. } => {
             "change agents"
         }
@@ -364,7 +352,7 @@ mod tests {
     use crate::bus::Claim;
     use crate::local::{self, Client, Messages, Sent};
     use crate::network::Whois;
-    use crate::proto::{Message, MessageBatch, Pipe, PipeStage, StoreStatus};
+    use crate::proto::{Message, MessageBatch, StoreStatus};
     use crate::util::new_id;
     use serde_json::Value;
     use std::env;
@@ -422,7 +410,7 @@ mod tests {
         /// A request from `api`, a local agent, to the door's agent.
         fn ask(&self, body: &str) -> String {
             self.bus
-                .send("api", "oss", body.into(), None, None, None)
+                .send("api", "oss", body.into(), None, None)
                 .unwrap()
                 .id
         }
@@ -493,7 +481,6 @@ mod tests {
                 session: "someone-else".into(),
                 app: Some("pi".into()),
                 client_pid: std::process::id(),
-                client: Some("acme".into()),
                 billing: None,
                 model: None,
                 team: false,
@@ -512,7 +499,7 @@ mod tests {
             names.contains(&"api".to_string()),
             "api wasn't moved: {names:?}"
         );
-        // Held as the door's session, and never a client's worker.
+        // Held as the door's session.
         let oss = r
             .bus
             .agent_list()
@@ -521,7 +508,7 @@ mod tests {
             .into_iter()
             .find(|a| a.name == "oss")
             .unwrap();
-        assert!(oss.live && oss.client.is_none());
+        assert!(oss.live);
         let other = r.call(serde_json::json!({
             "op": "hold", "agent": "api", "session": "x", "app": null, "client_pid": 1
         }));
@@ -576,7 +563,7 @@ mod tests {
         // A notice, which asks nothing back.
         let notice = r
             .bus
-            .send("api", "oss", "fyi".into(), None, Some(false), None)
+            .send("api", "oss", "fyi".into(), None, Some(false))
             .unwrap()
             .id;
         refused(r.reply(&notice, "x"), "isn't a request");
@@ -584,7 +571,7 @@ mod tests {
         r.bus.db().add_agent("other", 1).unwrap();
         let theirs = r
             .bus
-            .send("api", "other", "q".into(), None, None, None)
+            .send("api", "other", "q".into(), None, None)
             .unwrap()
             .id;
         refused(r.reply(&theirs, "x"), "isn't a message to oss");
@@ -610,13 +597,6 @@ mod tests {
                 "op": "send", "agent": "oss", "to": "", "body": "?", "reply_to": id, "expects_reply": true
             })),
             "can't ask anything back",
-        );
-        let pipe = serde_json::to_value(Pipe::new(PipeStage::Result)).unwrap();
-        refused(
-            r.call(serde_json::json!({
-                "op": "send", "agent": "oss", "to": "", "body": "x", "reply_to": id, "pipe": pipe
-            })),
-            "/pipe",
         );
         refused(
             r.call(serde_json::json!({
@@ -669,19 +649,12 @@ mod tests {
         // api asked other something, then asks oss about it, in reply.
         let side = r
             .bus
-            .send("api", "other", "between us".into(), None, None, None)
+            .send("api", "other", "between us".into(), None, None)
             .unwrap()
             .id;
         let id = r
             .bus
-            .send(
-                "api",
-                "oss",
-                "q".into(),
-                Some(side.clone()),
-                Some(true),
-                None,
-            )
+            .send("api", "oss", "q".into(), Some(side.clone()), Some(true))
             .unwrap()
             .id;
         let all = r.bus.thread(&id).unwrap();
@@ -704,7 +677,7 @@ mod tests {
         // A thread it has no part in isn't there for it.
         let elsewhere = r
             .bus
-            .send("api", "other", "unrelated".into(), None, None, None)
+            .send("api", "other", "unrelated".into(), None, None)
             .unwrap()
             .id;
         refused(
@@ -724,7 +697,6 @@ mod tests {
             reply_to: None,
             expects_reply: true,
             created_at: 1,
-            pipe: None,
             attended: false,
             ext: None,
         };
@@ -766,7 +738,6 @@ mod tests {
                 session: "s".into(),
                 app: None,
                 client_pid: 1,
-                client: None,
                 billing: None,
                 model: None,
                 team: false,
@@ -783,7 +754,6 @@ mod tests {
                 body: "spoof".into(),
                 reply_to: Some(id.clone()),
                 expects_reply: None,
-                pipe: None,
                 ext: None,
             },
             Request::Ack {
@@ -813,7 +783,6 @@ mod tests {
                 body: "q".into(),
                 reply_to: None,
                 expects_reply: None,
-                pipe: None,
                 ext: None,
             },
         )

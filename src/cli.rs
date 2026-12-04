@@ -190,7 +190,6 @@ enum HookCmd {
     Wait,
     Permission,
     ToolDone,
-    Subagent,
     /// Before each tool call of a `--team` session.
     Team,
     ModelSwitch,
@@ -223,9 +222,8 @@ enum SetupApp {
     /// Everything: the daemon's service, and each agent app that's installed.
     All,
     /// After a new binary is in place: bring what setup wrote up to it.
-    /// The plugin and the /pipe skill are this version's, and it warns of
-    /// `[bridges.*]` tables left in the config, which 1.0 removed. Safe to
-    /// run again.
+    /// The plugin is this version's, and it warns of `[bridges.*]` tables
+    /// left in the config, which 1.0 removed. Safe to run again.
     Refresh,
 }
 
@@ -326,14 +324,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .ok()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("mcp-{}-{}", std::process::id(), util::new_id()));
-            let client = env_var("CLIENT");
-            mcp::run(
-                socket,
-                agent,
-                session,
-                std::os::unix::process::parent_id(),
-                client,
-            )?;
+            mcp::run(socket, agent, session, std::os::unix::process::parent_id())?;
         }
         Cmd::Hook { command } => {
             let explicit = cli.agent.as_deref().map(util::as_agent_name);
@@ -343,7 +334,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::Wait => hook::wait(&socket, explicit),
                 HookCmd::Permission => hook::permission(&socket, explicit),
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
-                HookCmd::Subagent => hook::subagent(&socket, explicit),
                 HookCmd::Team => hook::team(&socket, explicit),
                 HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
                 HookCmd::Wrap { .. } | HookCmd::Native => unreachable!("handled above"),
@@ -421,7 +411,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     body,
                     reply_to,
                     expects_reply,
-                    pipe: None,
                     ext: None,
                 },
             };

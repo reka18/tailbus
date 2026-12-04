@@ -4,8 +4,8 @@
 //! A teammate is another Tailscale login named in `team`. Its machines see
 //! only the sessions here started with `--team`, and may send them
 //! information requests: a request, a notice, a reply, a progress note, or
-//! a cancel of their own request. Nothing that runs work here: no `/pipe`
-//! step, no ask or answer, no attachment.
+//! a cancel of their own request. Nothing that runs work here: no ask or
+//! answer, no attachment.
 //!
 //! While a session holds a teammate's request it has been handed and not
 //! yet answered, it may only read files in its own folder and use the bus
@@ -52,9 +52,6 @@ pub const WRAPPER: &str = "A team request (team=\"<login>\") comes from a teamma
 
 /// Why a teammate can't send this message, if it can't.
 pub fn refused(msg: &Message, max_body: usize) -> Option<String> {
-    if msg.pipe.is_some() {
-        return Some("a teammate can't send /pipe tasks".into());
-    }
     if msg.ask().is_some() || msg.answer().is_some() {
         return Some("a teammate can't send asks or answers".into());
     }
@@ -200,7 +197,7 @@ fn glob_inside(cwd: &Path, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{Attachment, Extras, Pipe, PipeStage};
+    use crate::proto::{Attachment, Extras};
     use serde_json::json;
 
     fn msg(body: &str) -> Message {
@@ -214,9 +211,6 @@ mod tests {
     #[test]
     fn a_teammate_sends_information_requests_only() {
         assert_eq!(refused(&msg("what does api do?"), 100), None);
-        let mut pipe = msg("do it");
-        pipe.pipe = Some(Pipe::new(PipeStage::Task));
-        assert!(refused(&pipe, 100).unwrap().contains("/pipe"));
         let mut file = msg("see this");
         file.ext = Some(Box::new(Extras {
             attachments: vec![Attachment {
@@ -268,7 +262,6 @@ mod tests {
             ("WebFetch", json!({"url": "https://example.com"})),
             ("Agent", json!({})),
             ("mcp__plugin_tailbus_tailbus__ask_send", json!({})),
-            ("mcp__plugin_tailbus_tailbus__pipe_send", json!({})),
             ("mcp__github__create_issue", json!({})),
             ("Read", json!({"file_path": "/etc/passwd"})),
             ("Read", json!({"file_path": "../outside"})),
