@@ -219,6 +219,28 @@ fn record(bus: &Bus, id: &str, choice: usize, machine: &str) {
     bus.notify();
 }
 
+/// An ask with no dialog anywhere, for a test to answer with
+/// [`answer_for_test`].
+#[cfg(test)]
+pub(crate) fn fake(bus: &Bus) -> String {
+    let id = new_id();
+    lock(&bus.asks).out.insert(
+        id.clone(),
+        Out {
+            targets: HashMap::new(),
+            dialog: None,
+            answer: None,
+        },
+    );
+    id
+}
+
+/// A click on button `choice` of ask `id`, as the user on this Mac.
+#[cfg(test)]
+pub(crate) fn answer_for_test(bus: &Bus, id: &str, choice: usize) {
+    record(bus, id, choice, "here");
+}
+
 // The other side: asks from the user's other Macs.
 
 /// `POST /v1/asks`: shows a dialog for another of the user's machines, and

@@ -22,7 +22,8 @@ use crate::bus::{Bus, Trust};
 use crate::config::APP_NAME;
 use crate::network::Whois;
 use crate::proto::{
-    AgentList, AskAnswer, AskClose, AskShow, Attachment, MessageBatch, ReceiptBatch,
+    AgentList, Approval, ApprovalAnswer, ApprovalClose, AskAnswer, AskClose, AskShow, Attachment,
+    MessageBatch, ReceiptBatch,
 };
 
 /// A full batch of the largest messages, with room for JSON escaping.
@@ -109,6 +110,17 @@ pub fn upload(
         .header("Content-Length", a.size.to_string())
         .send(ureq::SendBody::from_reader(&mut file))?;
     read::<Value>(&mut resp).map(|_| ())
+}
+
+/// Gets `path` from the bus at `ip`.
+pub fn get<R: DeserializeOwned>(
+    http: &ureq::Agent,
+    ip: Ipv4Addr,
+    port: u16,
+    path: &str,
+) -> Result<R> {
+    let mut resp = http.get(format!("http://{ip}:{port}{path}")).call()?;
+    read(&mut resp)
 }
 
 /// The agents on the machine at `ip`, if its bus answers quickly.
@@ -239,6 +251,35 @@ fn route(bus: &Bus, req: &mut tiny_http::Request) -> Result<Value, Reject> {
             let list = bus.agent_list().map_err(internal)?;
             Ok(serde_json::to_value(list).map_err(|e| internal(e.into()))?)
         }
+        // Team approvals, among the owner's own machines only.
+        (Method::Get, "/v1/approvals") => {
+            owner_only(bus, &who)?;
+            let list = bus.approvals_here().map_err(internal)?;
+            Ok(serde_json::to_value(list).map_err(|e| internal(e.into()))?)
+        }
+        (Method::Post, "/v1/approvals/answer") => {
+            let answer: ApprovalAnswer = read_json(req)?;
+            let counted = bus.answer_from(&who, &answer).map_err(|why| (403, why))?;
+            Ok(json!({ "counted": counted }))
+        }
+        (Method::Post, "/v1/approvals/show") => {
+            owner_only(bus, &who)?;
+            let approval: Approval = read_json(req)?;
+            if approval.machine != who.machine {
+                return Err((
+                    400,
+                    "an approval is shown only by the machine holding it".into(),
+                ));
+            }
+            bus.show_approval_here(&approval);
+            Ok(json!({}))
+        }
+        (Method::Post, "/v1/approvals/close") => {
+            owner_only(bus, &who)?;
+            let close: ApprovalClose = read_json(req)?;
+            bus.close_approval_here(&close.id);
+            Ok(json!({}))
+        }
         // Dialogs for the user's other Macs. `ask` refuses machines with
         // another owner, even allowed ones.
         (Method::Post, "/v1/asks") => {
@@ -257,6 +298,21 @@ fn route(bus: &Bus, req: &mut tiny_http::Request) -> Result<Value, Reject> {
             Ok(json!({}))
         }
         _ => Err((404, format!("no {} {}", req.method(), req.url()))),
+    }
+}
+
+/// Refuses a machine that isn't one of this owner's own.
+fn owner_only(bus: &Bus, who: &Whois) -> Result<(), Reject> {
+    if bus.same_owner(who).map_err(internal)? {
+        Ok(())
+    } else {
+        Err((
+            403,
+            format!(
+                "{} ({}) isn't one of this owner's machines",
+                who.machine, who.owner
+            ),
+        ))
     }
 }
 

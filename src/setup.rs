@@ -245,6 +245,34 @@ fn remove_old_pipe_skill_at(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+/// Whether the installed Claude Code plugin has the team hook, which holds
+/// a `--team` session to reading while a teammate's text is in its turn. A
+/// plugin written before team mode doesn't, until `setup refresh`.
+pub(crate) fn team_hook_installed() -> bool {
+    let Ok(root) = plugin_root() else {
+        return false;
+    };
+    let hooks = root.join(app().name).join("hooks/hooks.json");
+    let Ok(text) = fs::read_to_string(hooks) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    json["hooks"]["PreToolUse"]
+        .as_array()
+        .is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e["hooks"].as_array().is_some_and(|hs| {
+                    hs.iter().any(|h| {
+                        h["args"] == serde_json::json!(["hook", "team"])
+                            && h.get("matcher").is_none()
+                    })
+                }) && e.get("matcher").is_none()
+            })
+        })
+}
+
 /// The local marketplace the plugin lives in, which Claude Code loads in
 /// place: `<data>/<app>/claude`.
 pub(crate) fn plugin_root() -> Result<PathBuf> {
@@ -323,7 +351,8 @@ fn write_plugin_at(root: &Path, exe: &Path) -> Result<PathBuf> {
                 // Holds a --team session to reading while it serves a
                 // teammate. Any other session returns at once.
                 "PreToolUse": [{"hooks": [
-                    {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10}
+                    {"type": "command", "command": exe, "args": ["hook", "team"], "timeout": 10,
+                     "onFailure": "block"}
                 ]}],
                 "PostToolUse": [{"hooks": [done.clone()]}],
                 "PostToolUseFailure": [{"hooks": [done]}],

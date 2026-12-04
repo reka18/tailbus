@@ -76,41 +76,69 @@ Each entry says what was decided, why, and what it costs or rules out.
     refused or cancelled run, and a long reply shows only its first part
     with the rest attached. Every machine should upgrade together.
 
-## 2026-12-03: Team mode, information requests only
+## 2026-12-03: Team mode: the turn is held, only a person approves
 
-- **Decision:** a third trust tier, built for
-  [#61](https://github.com/reka18/tailbus/issues/61) with these defaults,
-  each meant to be easy to change:
-  - **Per launch:** `tailbus @name claude --team` exposes that one session.
-    Nothing machine-wide.
+- **Decision:** a third trust tier for
+  [#61](https://github.com/reka18/tailbus/issues/61), with enforcement
+  reworked after the review of #68:
+  - **Per launch:** `tailbus @name claude --team` exposes that one session,
+    only with the plugin's team hook installed, and not in `/` or the home
+    folder. The launcher always sets `TAILBUS_TEAM`, so a nested session
+    never inherits it, and takes `--team` only right after the app.
   - **Teammates are named:** Tailscale logins in `team` in config.toml,
-    never machine names. Nobody is a teammate until listed, on both sides.
-  - **`allow` stays** the full-trust tier, beside it.
-  - **Information only:** a teammate's machine may send messages and read
-    the `--team` agent list. Requests, notices, replies, progress notes and
-    cancels of its own requests are taken; `/pipe` steps, run options, asks,
-    answers, attachments and dialogs are refused. 30 messages an hour per
-    login, 8 KiB each, by default.
-  - **Read-only while serving:** until a session answers a teammate's
-    request it was handed, Claude Code's `PreToolUse` hook allows only
-    Read, Grep and Glob in its folder (links resolved) and the bus's message
-    tools, and the bus takes only its reply to that request. With the
-    daemon down the hook refuses.
-  - **Claude Code only:** other apps can't be held to that, so the launcher
-    refuses `--team` for them and the bus ignores the flag from them.
-  - **Billing hidden** from teammates; the model shown.
+    never machine names, on both sides. `allow` stays the full-trust tier.
+  - **What a teammate may send:** requests, notices, replies, progress notes
+    and cancels of their own requests, to live `--team` sessions only.
+    Asks, answers, attachments and dialogs are refused, and so is anything
+    to a private session, replies included. 30 newly stored messages an
+    hour per login, 8 KiB each, by default.
+  - **Mark the turn, not the request:** any turn a teammate's text enters
+    (a request, notice, reply or progress note handed over, or read through
+    `msg_inbox` or a thread) is read-only until it ends. Acking, replying or
+    the teammate cancelling doesn't lift it. Claude Code's `PreToolUse`
+    hook, which blocks on failure, allows only Read, Grep and Glob in the
+    folder (links resolved, `~` refused) and `msg_send`, `msg_recv`,
+    `msg_wait`, `msg_inbox` and `team_approve`.
+  - **A held turn only replies to its teammate:** to that sender (or an
+    empty `to`), with reply_to one of their messages, asking nothing back,
+    with no attachment or ask; `msg_ack` is refused.
+  - **Only a person approves:** `team_approve` makes one approval record,
+    kept in the store of the bus on the session's machine. It counts only
+    from a click on the Mac dialog, or `tailbus approve` / `reject` at a
+    terminal on any of the owner's machines, which needs a TTY and the
+    approval's short code typed in. Sessions are told an approval is waiting
+    with none of the teammate's text, in a notice that doesn't wake them and
+    can't be answered; doors get none. `notify-send` points at the CLI.
+  - **An Allow is narrow:** keyed by agent, request and teammate login,
+    moved with `agent mv`, pruned with its request. A Reject answers the
+    teammate only while their request is open.
+  - **Teammates' messages reach only `--team` sessions:** `take`, the inbox
+    and threads skip them for any other, so a restart without `--team` or an
+    `agent mv` can't hand them on.
+  - **`peers` names teammates:** `team: <login>` on each agent of a
+    teammate's machine; this machine's `--team` sessions say they're open to
+    teammates. Billing is hidden from teammates.
 - **Why:** Ray (#61): by default a bus stays locked to one developer's
   machines and sessions, and `--team` exposes them to other users on the
   same tailnet "with added protections; e.g. information requests only, no
-  execution requests." The request text
-  is untrusted, so the protection is in what the session can do while it
-  serves one, not in what it's told.
-- **Cost:** a session serving a teammate can't do its own user's work that
-  needs other tools until it answers. Every Claude Code tool call in a
-  `--team` session costs one local daemon call. Teammates need
+  execution requests." Then, deciding #68: "allow agent fleets across users
+  to coordinate development ... without letting one user's agents drive
+  another's without that user's oversight", and "We need a unified way of
+  doing this across platforms." The review of #68 proved 24 defects in the
+  first enforcement, which keyed the hold on an open request: a reply, ack
+  or cancel lifted it mid-turn, notices and replies didn't hold at all, a
+  held session could send requests elsewhere, and a session could approve
+  for its user. So the turn is what's held, and only a person approves.
+- **Cost:** a turn you typed holds too if a teammate's text enters it, so
+  your own work there waits for the next turn. Every tool call in a
+  `--team` session costs one local daemon call. Any process running as
+  the owner can sign as the owner on the bus (#70), so the TTY and the
+  code are a person's step, not a lock. A Mac dialog that was up when the
+  daemon restarted isn't shown again, though the approval is kept and the
+  CLI still answers it. Notices reach the owner's other machines only if
+  they're online when the approval is made. Teammates need
   `tailbus setup refresh` for the hook, and both sides must list each
-  other. Answers aren't held for the user's approval before they go out
-  (one of #61's open questions, not built).
+  other.
 
 ## 2026-12-03: A program that only shares an app's name doesn't fail `setup all`
 

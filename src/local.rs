@@ -159,6 +159,36 @@ pub enum Request {
         #[serde(default)]
         cwd: String,
     },
+    /// A session asking its user to let it act on a teammate's request:
+    /// Allow or Reject on the user's Macs. Waits up to `wait_secs` for the
+    /// click. The reply is a `TeamApproval`.
+    TeamApprove {
+        agent: String,
+        /// The teammate's request.
+        request: String,
+        /// What the session would do, for the dialog.
+        action: String,
+        #[serde(default)]
+        wait_secs: Option<u64>,
+    },
+    /// The owner's pending approvals, here and on their other machines:
+    /// a `Vec<Approval>`.
+    Approvals,
+    /// The owner's answer to approval `id`, wherever it's held. The reply
+    /// is a `String` saying what happened.
+    ApprovalAnswer {
+        id: String,
+        allow: bool,
+        /// The approval's code, typed by the person at the terminal.
+        #[serde(default)]
+        code: String,
+    },
+    /// A thread as `agent` sees it: its own part, which also notes any
+    /// teammate's text it reads. The reply is a `Thread`.
+    AgentThread {
+        agent: String,
+        id: String,
+    },
     /// A tailbus terminal's watch on its session: returns the IDs of the
     /// messages that may wake `session` once they differ from `known`, or
     /// when `wait_secs` pass. Takes nothing: the session takes them itself.
@@ -235,12 +265,16 @@ impl Request {
             | Request::ToolDone { agent, .. }
             | Request::Model { agent, .. }
             | Request::TeamTool { agent, .. }
+            | Request::TeamApprove { agent, .. }
+            | Request::AgentThread { agent, .. }
             | Request::Pending { agent, .. }
             | Request::TurnEnded { agent }
             | Request::Progress { agent, .. }
             | Request::Ack { agent, .. }
             | Request::Inbox { agent } => Some(agent),
             Request::Hello
+            | Request::Approvals
+            | Request::ApprovalAnswer { .. }
             | Request::Confirm
             | Request::Thread { .. }
             | Request::AgentAdd { .. }
@@ -314,6 +348,18 @@ pub struct Seen {
     pub model: String,
     /// Unix milliseconds.
     pub at: i64,
+}
+
+/// Where a session's request to act on a teammate's request stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamApproval {
+    /// Its owner allowed it: it may act on the request.
+    Approved,
+    /// Its owner rejected it, and the teammate was told.
+    Rejected,
+    /// Unanswered so far: approval `id`, which every surface shows.
+    Waiting { id: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -422,6 +468,9 @@ pub struct Peers {
 pub struct PeerMachine {
     pub machine: String,
     pub online: bool,
+    /// The teammate who owns it, when its owner is named in `team`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     /// Set when the machine's bus answered.
     #[serde(default)]
     pub agents: Option<AgentList>,

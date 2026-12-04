@@ -76,6 +76,20 @@ CREATE TABLE IF NOT EXISTS formerly (
     now  TEXT NOT NULL,
     at   INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS approvals (
+    id          TEXT PRIMARY KEY,
+    agent       TEXT NOT NULL,
+    request     TEXT NOT NULL,
+    teammate    TEXT NOT NULL,
+    asked       TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    code        TEXT NOT NULL DEFAULT '',
+    allowed     INTEGER,
+    answered_by TEXT,
+    answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS approvals_request ON approvals (request);
 ";
 
 pub struct Store {
@@ -413,6 +427,10 @@ impl Store {
              SELECT ?2, created_at, app, last_live, session FROM agents WHERE name = ?1",
             params![from, to],
         )?;
+        tx.execute(
+            "UPDATE approvals SET agent = ?2 WHERE agent = ?1",
+            params![from, to],
+        )?;
         // An address keeps its machine and takes the new name.
         tx.execute(
             "UPDATE inbox SET agent = ?2, recipient = CASE
@@ -441,6 +459,108 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Some(waiting as usize))
+    }
+
+    /// Keeps a new approval, pending.
+    pub fn add_approval(&self, a: &crate::proto::Approval) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO approvals (id, agent, request, teammate, asked, action, created_at, code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                a.id,
+                a.agent,
+                a.request,
+                a.teammate,
+                a.asked,
+                a.action,
+                a.created_at,
+                a.code
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// An approval kept here, and its answer once there is one: true for
+    /// Allow.
+    pub fn approval(
+        &self,
+        id: &str,
+        machine: &str,
+    ) -> Result<Option<(crate::proto::Approval, Option<bool>)>> {
+        self.approvals_where("id = ?1", id, machine)
+            .map(|mut v| v.pop())
+    }
+
+    /// The newest approval for teammate's request `request`.
+    pub fn approval_for(
+        &self,
+        request: &str,
+        machine: &str,
+    ) -> Result<Option<(crate::proto::Approval, Option<bool>)>> {
+        self.approvals_where("request = ?1", request, machine)
+            .map(|mut v| v.pop())
+    }
+
+    /// The approvals kept here that nobody has answered, oldest first.
+    pub fn pending_approvals(&self, machine: &str) -> Result<Vec<crate::proto::Approval>> {
+        Ok(self
+            .approvals_where("allowed IS NULL AND ?1 = ?1", "", machine)?
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect())
+    }
+
+    fn approvals_where(
+        &self,
+        clause: &str,
+        arg: &str,
+        machine: &str,
+    ) -> Result<Vec<(crate::proto::Approval, Option<bool>)>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT id, agent, request, teammate, asked, action, created_at, allowed, code
+             FROM approvals WHERE {clause} ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([arg], |r| {
+            Ok((
+                crate::proto::Approval {
+                    id: r.get(0)?,
+                    machine: machine.to_string(),
+                    agent: r.get(1)?,
+                    request: r.get(2)?,
+                    teammate: r.get(3)?,
+                    asked: r.get(4)?,
+                    action: r.get(5)?,
+                    created_at: r.get(6)?,
+                    code: r.get(8)?,
+                },
+                r.get::<_, Option<bool>>(7)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records the owner's answer, if nobody answered first: true when this
+    /// one counts.
+    pub fn answer_approval(&self, id: &str, allow: bool, by: &str, now: i64) -> Result<bool> {
+        let n = self.db.execute(
+            "UPDATE approvals SET allowed = ?2, answered_by = ?3, answered_at = ?4
+             WHERE id = ?1 AND allowed IS NULL",
+            params![id, allow, by, now],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Whether the owner allowed `agent` to act on teammate `login`'s
+    /// request `request`: all three must match, so an Allow can't be
+    /// carried to another agent or a reused ID from someone else.
+    pub fn approved(&self, agent: &str, request: &str, login: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM approvals
+                 WHERE agent = ?1 AND request = ?2 AND teammate = ?3 AND allowed = 1",
+            )?
+            .exists(params![agent, request, login])?)
     }
 
     pub fn agents(&self) -> Result<Vec<AgentRow>> {
@@ -1025,6 +1145,12 @@ impl Store {
         n += self
             .db
             .execute("DELETE FROM receipts WHERE at < ?1", [before])?;
+        // An approval goes with its request, so a reused request ID can't
+        // find an old Allow.
+        n += self.db.execute(
+            "DELETE FROM approvals WHERE request NOT IN (SELECT id FROM inbox)",
+            [],
+        )?;
         // A moved agent's old name stops leading to it once nothing could
         // still be answering it.
         n += self

@@ -185,19 +185,47 @@ tailbus @api claude --team
 
 - Teammates see only your live `--team` sessions in `peers`, with their
   app and model, not how they're billed. Your other sessions are invisible
-  to them, and messages to them are refused, except a reply to a message
-  one of them sent the teammate.
+  to them, and anything a teammate sends them is refused.
 - A teammate can send requests, notices, replies, progress notes and cancels
   of their own requests. Not asks, answers, attachments, or answers to your
   dialogs.
 - Their messages arrive marked with their login (`team="…"`), and the session
   is told it's a teammate's.
-- Until the session answers a teammate's request it was handed, tailbus lets
-  it only read files in its own folder (Read, Grep, Glob) and use the bus's
-  message tools: no commands, edits, web or other tools, and no message but
-  its reply. Claude Code's tool hook enforces it, so only Claude Code takes
-  `--team`; tailbus refuses it for other apps. Run `tailbus setup refresh`
-  once after updating, so the plugin has the hook.
+- **Any turn a teammate's text enters is read-only until it ends.** That's
+  any of their messages handed to the session, or read through `msg_inbox` or
+  a thread, in a turn you typed too. In that turn, tailbus lets the session
+  only read files in its own folder (Read, Grep, Glob) and use `msg_send`,
+  `msg_recv`, `msg_wait`, `msg_inbox` and `team_approve`. It may only reply
+  to that teammate: no request to anyone, no attachment, no `msg_thread`,
+  `peer_list` or `msg_ack`. Answering, or the teammate cancelling, doesn't
+  lift it; the next turn without their text is free.
+- Claude Code's tool hook enforces it, so only Claude Code takes `--team`,
+  and only with the plugin's team hook installed: run `tailbus setup
+  refresh` once after updating. `--team` won't start in `/` or your home
+  folder, and a session started without it never gets a teammate's text,
+  even one queued for that name.
+- When a teammate asks it to act, such as to change files or run commands,
+  the session asks you with `team_approve`. That makes one approval, kept by
+  the bus on the session's machine. **Only you can answer it**:
+  - **Allow** or **Reject** on the dialog on your Mac;
+  - or at a terminal on any of your machines: `tailbus approvals` lists
+    what's waiting, with a short code for each, and `tailbus approve <id>`
+    or `tailbus reject <id>` asks you to type that code. It needs a
+    terminal, so a session can't run it for you.
+
+  Your live sessions are told an approval is waiting and how to answer
+  it, with none of the teammate's text; they can't answer it. On Linux,
+  `notify-send` points at the command too. The first answer counts and
+  the rest close. Allow lets the session do that request's work with your
+  usual permissions. Reject tells the teammate you declined. Until you
+  answer, it stays read-only. Only your own machines can answer: not a
+  teammate's, and not one `allow` names. Any process running as you can
+  act as you on the bus
+  ([#70](https://github.com/reka18/tailbus/issues/70)), so the code is a
+  person's step, not a lock.
+- `peers` names the teammate who owns each of their sessions, such as
+  `web@laptop (…, team: alice@example.com)`, and marks yours that are open to
+  teammates.
 - Both sides need each other in `team`: your bus decides what a teammate's
   machine may do here, and theirs decides what yours may do there.
 

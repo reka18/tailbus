@@ -254,6 +254,8 @@ pub fn allowed(scope: &Scope, req: &Request) -> Result<()> {
             "change agents"
         }
         Request::Tail { .. } => "read the bus's events",
+        // An agent can't answer for its owner, or see what's waiting on them.
+        Request::Approvals | Request::ApprovalAnswer { .. } => "list or answer team approvals",
         _ => return Ok(()),
     };
     bail!("only the bus's owner can {owners}; this client is {me}'s")
@@ -268,6 +270,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tb-auth-{}", &new_id()[16..]));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_the_owner_lists_or_answers_team_approvals() {
+        let agent = Scope::Agent("api".into());
+        for req in [
+            Request::Approvals,
+            Request::ApprovalAnswer {
+                id: new_id(),
+                allow: true,
+                code: String::new(),
+            },
+        ] {
+            let err = allowed(&agent, &req).unwrap_err();
+            assert!(format!("{err:#}").contains("team approvals"), "{err:#}");
+            allowed(&Scope::Owner, &req).unwrap();
+        }
     }
 
     #[test]

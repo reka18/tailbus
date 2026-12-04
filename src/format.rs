@@ -35,10 +35,7 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
         ),
     };
     let mut out = format!("{APP_NAME}: {count} from other agents.\n");
-    if items
-        .iter()
-        .any(|i| i.msg.team().is_some() && i.msg.kind() == "request")
-    {
+    if items.iter().any(|i| i.msg.team().is_some()) {
         let _ = writeln!(out, "\n{}", crate::team::WRAPPER);
     }
     if items.iter().any(|i| i.msg.kind() == "request") {
@@ -368,7 +365,9 @@ pub fn thread(items: &[Item]) -> String {
     out
 }
 
-fn agents(out: &mut String, list: &AgentList, now: i64) {
+/// Each agent on one machine. `team` is the teammate who owns it, for
+/// another's machine; on this one, a `--team` session says so.
+fn agents(out: &mut String, list: &AgentList, now: i64, team: Option<&str>) {
     if list.agents.is_empty() {
         out.push_str("  (no agents)\n");
     }
@@ -391,6 +390,13 @@ fn agents(out: &mut String, list: &AgentList, now: i64) {
         if let Some(billing) = &a.billing {
             let _ = write!(about, ", billed to {billing}");
         }
+        match team {
+            Some(login) => {
+                let _ = write!(about, ", team: {login}");
+            }
+            None if a.team => about.push_str(", open to teammates"),
+            None => {}
+        }
         let _ = writeln!(out, "  {}@{}  ({about})", a.name, list.machine);
     }
 }
@@ -398,14 +404,14 @@ fn agents(out: &mut String, list: &AgentList, now: i64) {
 pub fn peers(p: &Peers) -> String {
     let now = now_ms();
     let mut out = format!("{} (this machine)\n", p.here.machine);
-    agents(&mut out, &p.here, now);
+    agents(&mut out, &p.here, now, None);
     let mut quiet = Vec::new();
     let mut offline = Vec::new();
     for m in &p.machines {
         match &m.agents {
             Some(list) => {
                 let _ = writeln!(out, "{}", m.machine);
-                agents(&mut out, list, now);
+                agents(&mut out, list, now, m.team.as_deref());
             }
             None if m.online => quiet.push(m.machine.as_str()),
             None => offline.push(m.machine.as_str()),
@@ -420,11 +426,35 @@ pub fn peers(p: &Peers) -> String {
     out
 }
 
+/// `tailbus approvals`.
+pub fn approvals(list: &[crate::proto::Approval]) -> String {
+    if list.is_empty() {
+        return "No pending approvals.\n".into();
+    }
+    let mut out = String::new();
+    for a in list {
+        let _ = writeln!(
+            out,
+            "{}  {}@{}, for {}\n  asked: {}\n  would: {}\n  code {}: {APP_NAME} approve {}  or  {APP_NAME} reject {}\n",
+            a.id,
+            a.agent,
+            a.machine,
+            a.teammate,
+            first_line(&a.asked),
+            first_line(&a.action),
+            a.code,
+            a.id,
+            a.id
+        );
+    }
+    out
+}
+
 /// `peers --json`: one entry for each agent, then one for each machine
 /// that's online without a bus or offline, whose `name` is null.
 pub fn peers_json(p: &Peers) -> serde_json::Value {
     use serde_json::{Value, json};
-    let agents = |list: &AgentList, here: bool| -> Vec<Value> {
+    let agents = |list: &AgentList, here: bool, team: Option<&str>| -> Vec<Value> {
         list.agents
             .iter()
             .map(|a| {
@@ -439,15 +469,21 @@ pub fn peers_json(p: &Peers) -> serde_json::Value {
                     "app": a.app,
                     "model": a.model,
                     "billing": a.billing,
+                    // A teammate's login on their machine; on this one,
+                    // whether teammates can reach it.
+                    "team": match team {
+                        Some(login) => json!(login),
+                        None => json!(a.team),
+                    },
                 })
             })
             .collect()
     };
-    let mut out = agents(&p.here, true);
+    let mut out = agents(&p.here, true, None);
     let mut quiet = Vec::new();
     for m in &p.machines {
         match &m.agents {
-            Some(list) => out.extend(agents(list, false)),
+            Some(list) => out.extend(agents(list, false, m.team.as_deref())),
             None => quiet.push(json!({
                 "name": null,
                 "machine": m.machine,
@@ -519,7 +555,7 @@ mod tests {
     #[test]
     fn a_teammates_request_is_marked_and_says_what_the_session_may_do() {
         let plain = messages_for_agent(&[item("hello")], Tools::Mcp);
-        assert!(!plain.contains("team request") && !plain.contains(" team="));
+        assert!(!plain.contains("team message") && !plain.contains(" team="));
         let mut team = item("what does api do?");
         team.msg.ext = Some(Box::new(crate::proto::Extras {
             team: Some("bob@example.com".into()),
@@ -527,7 +563,8 @@ mod tests {
         }));
         let text = messages_for_agent(&[team], Tools::Mcp);
         assert!(text.contains("team=\"bob@example.com\""), "{text}");
-        assert!(text.contains("A team request"), "{text}");
+        assert!(text.contains("A team message"), "{text}");
+        assert!(text.contains("held to reading until it ends"), "{text}");
         assert!(text.contains("refuses everything else"), "{text}");
     }
 
@@ -652,13 +689,14 @@ mod tests {
                 method: method.into(),
                 plan: (method == "claude.ai").then(|| "max".into()),
             }),
+            team: false,
         };
         let list = AgentList {
             machine: "server".into(),
             agents: vec![agent("work", "api_key"), agent("dana", "claude.ai")],
         };
         let mut out = String::new();
-        agents(&mut out, &list, 0);
+        agents(&mut out, &list, 0, None);
         assert!(out.contains("work@server  (live, claude-code, billed to api_key)"));
         assert!(out.contains(
             "dana@server  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))"
@@ -679,6 +717,7 @@ mod tests {
                 method: "claude.ai".into(),
                 plan: Some("max".into()),
             }),
+            team: false,
         };
         let peers = Peers {
             here: AgentList {
@@ -688,6 +727,7 @@ mod tests {
             machines: vec![
                 PeerMachine {
                     machine: "server".into(),
+                    team: None,
                     online: true,
                     agents: Some(AgentList {
                         machine: "server".into(),
@@ -697,6 +737,7 @@ mod tests {
                 },
                 PeerMachine {
                     machine: "nas".into(),
+                    team: None,
                     online: false,
                     agents: None,
                     error: None,
@@ -719,6 +760,73 @@ mod tests {
         assert!(all[2]["name"].is_null());
         assert_eq!(all[2]["machine"], "nas");
         assert_eq!(all[2]["machine_state"], "offline");
+    }
+
+    #[test]
+    fn peers_show_a_teammates_login_and_this_machines_team_sessions() {
+        use crate::local::PeerMachine;
+        use crate::proto::AgentInfo;
+        let agent = |name: &str, team: bool| AgentInfo {
+            name: name.into(),
+            live: true,
+            app: Some("claude-code".into()),
+            model: Some("claude-opus-5-5".into()),
+            last_live: None,
+            billing: None,
+            team,
+        };
+        let peers = Peers {
+            here: AgentList {
+                machine: "mac".into(),
+                agents: vec![agent("api", true), agent("own", false)],
+            },
+            machines: vec![PeerMachine {
+                machine: "laptop".into(),
+                team: Some("alice@example.com".into()),
+                online: true,
+                agents: Some(AgentList {
+                    machine: "laptop".into(),
+                    agents: vec![agent("web", true)],
+                }),
+                error: None,
+            }],
+        };
+        let text = super::peers(&peers);
+        assert!(
+            text.contains(
+                "web@laptop  (live, claude-code, claude-opus-5-5, team: alice@example.com)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("api@mac  (live, claude-code, claude-opus-5-5, open to teammates)"));
+        assert!(text.contains("own@mac  (live, claude-code, claude-opus-5-5)\n"));
+        let json = peers_json(&peers);
+        assert_eq!(json[0]["team"], true);
+        assert_eq!(json[1]["team"], false);
+        assert_eq!(json[2]["team"], "alice@example.com");
+    }
+
+    #[test]
+    fn lists_approvals_with_how_to_answer() {
+        assert_eq!(approvals(&[]), "No pending approvals.\n");
+        let a = crate::proto::Approval {
+            id: "01M8Y00000000000000000000A".into(),
+            machine: "mac".into(),
+            agent: "api".into(),
+            request: "01M8Y00000000000000000000B".into(),
+            teammate: "bob@example.com".into(),
+            asked: "please fix parse.rs\nthanks".into(),
+            action: "edit parse.rs".into(),
+            created_at: 1,
+            code: "K7QH2M".into(),
+        };
+        let text = approvals(&[a]);
+        assert!(text.contains("api@mac, for bob@example.com"), "{text}");
+        assert!(text.contains("would: edit parse.rs"), "{text}");
+        assert!(text.contains(&format!(
+            "code K7QH2M: {APP_NAME} approve 01M8Y00000000000000000000A"
+        )));
+        assert!(text.contains(&format!("{APP_NAME} reject 01M8Y00000000000000000000A")));
     }
 
     #[test]
