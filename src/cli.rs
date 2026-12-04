@@ -529,9 +529,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                      every peer list, and what's still sent to it reaches {to}.",
                     moved.waiting
                 );
-                for note in moved.notes {
-                    println!("Note: {note}");
-                }
             }
             AgentCmd::List => {
                 let list: AgentList = local::call(&socket, &Request::Agents)?;

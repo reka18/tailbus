@@ -254,13 +254,10 @@ impl Request {
     }
 }
 
-/// What moving an agent did: how many messages were waiting, and what in
-/// config still names the old name.
+/// What moving an agent did: how many messages were waiting.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Moved {
     pub waiting: usize,
-    #[serde(default)]
-    pub notes: Vec<String>,
 }
 
 /// The daemon's answer was no, as opposed to there being no answer.

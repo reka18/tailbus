@@ -398,8 +398,8 @@ impl Server {
                 let (to, body, reply_to) = (need("to")?, need("body")?, str_arg("reply_to"));
                 let expects_reply = args["expects_reply"].as_bool();
                 let sent: Sent = match extras(args)? {
-                    // A new request, so an old daemon says no rather than
-                    // dropping the options.
+                    // Attachments go as a call, which a daemon too old to
+                    // carry them refuses rather than dropping them.
                     Some(ext) => local::call(
                         socket,
                         &Request::Call {

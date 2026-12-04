@@ -34,7 +34,8 @@ const UNDELIVERED: u8 = 69;
 /// A local problem before anything was sent, such as a file too large.
 const LOCAL_PROBLEM: u8 = 66;
 
-/// How long a cancel gets to reach the agent before the call gives up.
+/// How long `tailbus cancel` waits for the agent's session to take the
+/// cancel before it says the session hasn't yet.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 /// With no `--timeout`, a call waits as long as the bus lets it.
 const FOREVER: u64 = 7 * 86_400;
@@ -173,12 +174,9 @@ extern "C" fn stop_signal(signal: libc::c_int) {
     }
 }
 
-/// Calls `work` on a thread of its own when a signal to stop arrives. It's
-/// a handler and a pipe, not a blocked signal and `sigwait`, for what each
-/// does to the agent: a blocked signal is inherited, so an agent couldn't
-/// be asked to stop, and lifting it in `pre_exec` makes Rust `fork` rather
-/// than `posix_spawn`. On macOS that lets one run hold another's `spawn`
-/// open for as long as it lasts.
+/// Calls `work` on a thread of its own when a signal to stop arrives: a
+/// handler that writes to a pipe, and a thread that reads it, so the work
+/// runs outside the handler.
 fn on_stop_signal(work: impl FnOnce(i32) + Send + 'static) -> Result<()> {
     let mut ends = [0; 2];
     if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
