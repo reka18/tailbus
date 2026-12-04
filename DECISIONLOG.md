@@ -76,7 +76,7 @@ Each entry says what was decided, why, and what it costs or rules out.
     refused or cancelled run, and a long reply shows only its first part
     with the rest attached. Every machine should upgrade together.
 
-## 2026-12-03: Team mode, information requests only
+## 2026-12-03: Team mode: information freely, acting with the owner's Allow
 
 - **Decision:** a third trust tier, built for
   [#61](https://github.com/reka18/tailbus/issues/61) with these defaults,
@@ -86,31 +86,43 @@ Each entry says what was decided, why, and what it costs or rules out.
   - **Teammates are named:** Tailscale logins in `team` in config.toml,
     never machine names. Nobody is a teammate until listed, on both sides.
   - **`allow` stays** the full-trust tier, beside it.
-  - **Information only:** a teammate's machine may send messages and read
+  - **What a teammate may send:** a teammate's machine may send messages and read
     the `--team` agent list. Requests, notices, replies, progress notes and
     cancels of its own requests are taken; `/pipe` steps, run options, asks,
     answers, attachments and dialogs are refused. 30 messages an hour per
     login, 8 KiB each, by default.
-  - **Read-only while serving:** until a session answers a teammate's
-    request it was handed, Claude Code's `PreToolUse` hook allows only
-    Read, Grep and Glob in its folder (links resolved) and the bus's message
-    tools, and the bus takes only its reply to that request. With the
-    daemon down the hook refuses.
+  - **Read-only in the turns a teammate's request starts:** a session that
+    holds a teammate's request (handed, unanswered) may only use Read, Grep
+    and Glob in its folder (links resolved) and the bus's message tools in
+    a turn its user didn't start, through Claude Code's `PreToolUse` hook,
+    and the bus takes only its reply to that request. A turn its user typed
+    keeps every tool. With the daemon down the hook refuses.
+  - **Approve to act:** the session asks its user with `team_approve`, which
+    puts Allow / Reject on their Macs through the existing ask dialogs.
+    Allow lifts reading-only for that request only; Reject answers the
+    teammate that the user declined. Answers that only inform go out
+    directly, never held for approval.
+  - **`peers` names teammates:** `team: <login>` on each agent of a
+    teammate's machine; this machine's `--team` sessions say they're open to
+    teammates.
   - **Claude Code only:** other apps can't be held to that, so the launcher
     refuses `--team` for them and the bus ignores the flag from them.
   - **Billing hidden** from teammates; the model shown.
 - **Why:** Ray (#61): by default a bus stays locked to one developer's
   machines and sessions, and `--team` exposes them to other users on the
   same tailnet "with added protections; e.g. information requests only, no
-  execution requests." The request text
-  is untrusted, so the protection is in what the session can do while it
-  serves one, not in what it's told.
-- **Cost:** a session serving a teammate can't do its own user's work that
-  needs other tools until it answers. Every Claude Code tool call in a
-  `--team` session costs one local daemon call. Teammates need
-  `tailbus setup refresh` for the hook, and both sides must list each
-  other. Answers aren't held for the user's approval before they go out
-  (one of #61's open questions, not built).
+  execution requests." Then, deciding #68: "allow agent fleets across users
+  to coordinate development ... without letting one user's agents drive
+  another's without that user's oversight." The request text is untrusted,
+  so the protection is in what the session can do while it serves one, and
+  acting takes the owner's click.
+- **Cost:** every Claude Code tool call in a `--team` session costs one
+  local daemon call. A turn its user typed has every tool even with a
+  teammate's request in its context, since the user is there to oversee it.
+  Approvals are kept in memory: a daemon restart forgets them, and the
+  session asks again. A Linux-only owner has no dialog to click, so their
+  sessions can't be approved to act. Teammates need `tailbus setup refresh`
+  for the hook, and both sides must list each other.
 
 ## 2026-12-03: A program that only shares an app's name doesn't fail `setup all`
 
