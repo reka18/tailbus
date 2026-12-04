@@ -96,8 +96,8 @@ pub fn messages_for_agent(items: &[Item], tools: Tools) -> String {
     out
 }
 
-/// What a session does with an ask from an agent working on its request,
-/// a headless run or a session: the plugin's instruction to requesters.
+/// What a session does with an ask from an agent working on its request:
+/// the plugin's instruction to requesters.
 pub const ASK_WRAPPER: &str = "An ask (kind=\"ask\") is an agent working on one of your \
      requests asking your user. Show it to them exactly, with your question UI \
      (AskUserQuestion): a permission as one question with an option for each reply it \
