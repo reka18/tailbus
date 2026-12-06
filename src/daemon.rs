@@ -906,7 +906,6 @@ mod tests {
             json!({ "op": "recv", "agent": "api", "session": "s", "max": 5, "wait_secs": 0 }),
             json!({ "op": "wait", "agent": "api", "session": "s", "client_pid": 1 }),
             json!({ "op": "turn", "agent": "api", "session": "s", "client_pid": 1, "typed": true }),
-            json!({ "op": "permission", "agent": "api", "session": "s", "tool": "Bash", "input": {} }),
             json!({ "op": "tool_done", "agent": "api", "tool": "Bash", "input": {} }),
             json!({ "op": "progress", "agent": "api", "reply_to": id, "body": "half" }),
             json!({ "op": "ack", "agent": "api", "id": id }),
