@@ -97,7 +97,7 @@ pub fn from_bob(to: &str, body: &str) -> Message {
         body: body.into(),
         reply_to: None,
         expects_reply: true,
-        created_at: 1,
+        created_at: crate::util::now_ms(),
         attended: false,
         ext: None,
     }

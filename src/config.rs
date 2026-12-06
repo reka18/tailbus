@@ -206,6 +206,12 @@ pub struct Config {
     /// Days a stale message is kept, to be seen, before it evaporates.
     #[serde(default = "default_stale")]
     pub stale_days: u32,
+    /// Hours a request or notice can wait for a session of its agent to
+    /// take it before it expires. An expired request's sender is told it
+    /// was never delivered, and a session that takes the name later never
+    /// sees it. 0 keeps them until `retention_days`.
+    #[serde(default = "default_undelivered")]
+    pub undelivered_hours: u32,
     /// How many times in a row a session can be handed other agents'
     /// messages, with no prompt from its user in between, before the bus
     /// stops handing it more.
@@ -284,6 +290,10 @@ fn default_retention() -> u32 {
 
 fn default_stale() -> u32 {
     3
+}
+
+fn default_undelivered() -> u32 {
+    24
 }
 
 fn default_handoff_limit() -> u32 {
@@ -437,6 +447,7 @@ mod tests {
         assert_eq!(cfg.port, DEFAULT_PORT);
         assert_eq!(cfg.retention_days, 30);
         assert_eq!(cfg.stale_days, 3);
+        assert_eq!(cfg.undelivered_hours, 24);
         assert!(cfg.allow.is_empty());
         assert_eq!(cfg.handoff_limit, 6);
         assert!(cfg.alerts);
