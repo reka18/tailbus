@@ -78,6 +78,33 @@ Each entry says what was decided, why, and what it costs or rules out.
   such requests until `retention_days`, and a sender's bus from before it
   reports the expiry as the recipient giving up.
 
+## 2026-12-05: No OS dialogs: everything is answered in the terminal
+
+- **Decision:** tailbus shows no OS dialogs. Removed: the permission
+  alert (the plugin's `PermissionRequest` hook, `src/permission.rs`, the
+  daemon's prompt flow, `ask_after_secs`), the dialogs shown on each of
+  the user's Macs and answered across machines (`src/ask.rs`,
+  `src/alert.rs`, `POST /v1/asks`, `/v1/asks/close`, `/v1/answers`, the
+  `alerts` setting), the handoff limit's pause dialog, and team
+  approvals' Mac dialog and Linux `notify-send`. A permission prompt
+  stays in the app's own terminal; a paused session resumes when its
+  user types in it; a team approval is answered only by `tailbus
+  approve|reject` at a terminal (TTY and the 6-character code), which the
+  session notice points to. A 1.0 bus that still sends dialog asks gets
+  a 409, which it counts as not shown. `hook permission` stays a no-op
+  for sessions that still carry a 1.0 plugin, and old configs with
+  `alerts` or `ask_after_secs` still load. `ask_send` and `ask_answer`
+  stay: they show an agent's question in the requesting session's own
+  question UI, not in an OS dialog.
+- **Why:** Ray, 2026-12-05: "We don't want OS popups. We want to answer
+  in the terminal only." (#81)
+- **Cost:**
+  - A prompt in a session nobody is watching waits at its terminal until
+    someone answers there.
+  - No answering from another Mac: a prompt, a pause or an approval is
+    answered on a terminal, not from a dialog on whichever Mac is at hand.
+  - Team approvals only by `tailbus approve|reject`.
+
 ## 2026-12-04: Headless agents leave tailbus
 
 - **Decision:** tailbus no longer runs headless agents. `tailbus @name
