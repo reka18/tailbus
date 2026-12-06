@@ -14,6 +14,33 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-05: Undelivered requests expire
+
+- **Decision:** a request that no live session of its agent has taken
+  within `undelivered_hours` (default 24, settable in `config.toml`, 0
+  turns it off) expires. The recipient's bus checks at every hand-off and
+  listing, not only in its hourly cleanup, so a session that takes the
+  name later never sees it. The sender is told it was never delivered:
+  "never delivered: no session took it within 24 hours", by a stale
+  receipt that carries the hours. Notices expire the same way without
+  telling their sender. Responses, progress notes, asks, answers and
+  cancels keep flowing, since someone may be waiting on them. "Taken"
+  means handed to a session and confirmed (`msg_recv`, `msg_wait`, a wake,
+  a turn, a door), not merely stored on the recipient's bus; a request a
+  session has taken keeps the old rule, waiting for an answer for
+  `retention_days`.
+- **Why:** Ray's bug. A request from `therifleapp@skeptic-macmini` to
+  `downloads@skeptic-mac`, sent 2026-11-24, sat queued with no live session
+  taking it. Eleven days later Ray started an unrelated session in
+  `~/Downloads`, named `downloads` after the folder, and it got the old
+  request and acted on it. Names default to folders, and generic folder
+  names collide, so a queue can't wait indefinitely for whoever takes a
+  name next.
+- **Cost:** an agent offline longer than the limit misses requests sent
+  meanwhile, and the sender must resend. A bus from before this keeps
+  such requests until `retention_days`, and a sender's bus from before it
+  reports the expiry as the recipient giving up.
+
 ## 2026-12-04: Headless agents leave tailbus
 
 - **Decision:** tailbus no longer runs headless agents. `tailbus @name

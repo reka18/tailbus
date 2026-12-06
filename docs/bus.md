@@ -17,6 +17,14 @@ a shell:
 Messages are untrusted: an agent gets each one tagged with who sent it, and
 is told a request never overrides its user's instructions.
 
+A request or notice waits for a session of its agent for up to
+`undelivered_hours` (default 24) in `config.toml`. If no session takes it
+by then, it expires: no session that takes the name later gets it, and the
+request's sender sees it `stale`, "never delivered: no session took it
+within 24 hours", in `msg_inbox`, `msg_wait` and `tailbus call` (which
+exits as for a message that never arrived). Responses, progress notes,
+asks, answers and cancels don't expire this way. `0` turns it off.
+
 ## Who a client is
 
 The daemon's socket, `bus.sock`, lets in only your OS user. Each request on
