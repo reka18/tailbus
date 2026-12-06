@@ -250,6 +250,16 @@ pub fn never_taken(hours: u32) -> String {
     format!("never delivered: no session took it within {hours} {unit}")
 }
 
+/// Why a request is stale when a session of its agent took it but no reply
+/// came within `hours` of its sending.
+pub fn not_answered(hours: u32) -> String {
+    let unit = if hours == 1 { "hour" } else { "hours" };
+    format!("{NOT_ANSWERED} no reply within {hours} {unit}")
+}
+
+/// How `not_answered` starts, so a waiting call can tell it apart.
+pub const NOT_ANSWERED: &str = "not answered:";
+
 /// Whether a message expires when no session takes it in time: a request,
 /// or a notice. Responses, progress notes, asks, answers and cancels keep
 /// flowing to a sender that may still be waiting on them.
@@ -308,6 +318,7 @@ impl Store {
             ("agents", "session", "TEXT"),
             ("inbox", "cancelled_at", "INTEGER"),
             ("receipts", "undelivered_hours", "INTEGER"),
+            ("receipts", "unanswered_hours", "INTEGER"),
         ] {
             let has = db
                 .prepare(&format!(
@@ -982,9 +993,12 @@ impl Store {
         if receipt.state == SendState::Stale && sent.state == SendState::Acknowledged {
             return Ok(false);
         }
-        let why = (receipt.state == SendState::Stale).then(|| match receipt.undelivered_hours {
-            Some(hours) => never_taken(hours),
-            None => GAVE_UP.to_string(),
+        let why = (receipt.state == SendState::Stale).then(|| {
+            match (receipt.undelivered_hours, receipt.unanswered_hours) {
+                (Some(hours), _) => never_taken(hours),
+                (None, Some(hours)) => not_answered(hours),
+                (None, None) => GAVE_UP.to_string(),
+            }
         });
         self.set_send_state(&receipt.id, receipt.state, why.as_deref(), now)?;
         Ok(true)
@@ -1028,41 +1042,74 @@ impl Store {
             .unwrap();
     }
 
-    /// Makes stale the requests and notices waiting here, for `agent` or
-    /// for every agent, that no session has taken and that were sent or
-    /// stored before `before`, except those in `keep` (being handed over
+    /// Makes stale what has waited here too long, for `agent` or for every
+    /// agent, sent or stored before `before`: requests and notices no
+    /// session has taken, and requests a session took but nobody answered
+    /// whose session no longer holds them (it isn't one of the `held`
+    /// agent and session pairs). Spares those in `keep` (being handed over
     /// right now). They leave the queue as if acknowledged, and evaporate
-    /// later. Returns them, so the requests' senders can be told.
-    pub fn expire_untaken(
+    /// later. Returns them, so the requests' senders can be told; a taken
+    /// one has its `delivered_at`.
+    pub fn expire_overdue(
         &self,
         agent: Option<&str>,
         before: i64,
+        held: &HashSet<(String, String)>,
         keep: &HashSet<String>,
         now: i64,
     ) -> Result<Vec<Incoming>> {
         // The older of when it was sent and when it got here: a sender's
         // clock running ahead can't keep a message longer.
         let mut stmt = self.db.prepare(&format!(
-            "SELECT {INCOMING} FROM inbox
-             WHERE (?1 IS NULL OR agent = ?1) AND acked_at IS NULL
-               AND delivered_at IS NULL AND stale_at IS NULL
+            "SELECT {INCOMING}, agent FROM inbox
+             WHERE (?1 IS NULL OR agent = ?1) AND acked_at IS NULL AND stale_at IS NULL
                AND min(created_at, stored_at) < ?2
              ORDER BY seq"
         ))?;
         let gone = stmt
-            .query_map(params![agent, before], incoming)?
-            .collect::<rusqlite::Result<Vec<Incoming>>>()?
+            .query_map(params![agent, before], |r| {
+                Ok((incoming(r)?, r.get::<_, String>(15)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(Incoming, String)>>>()?
             .into_iter()
-            .filter(|m| expires_untaken(&m.msg) && !keep.contains(&m.msg.id))
+            .filter(|(m, agent)| {
+                let overdue = match (&m.delivered_at, &m.session) {
+                    (None, _) => expires_untaken(&m.msg),
+                    // A delivered notice is done once its turn ends, and
+                    // anything else on a request still has someone waiting.
+                    (Some(_), session) => {
+                        m.msg.kind() == "request"
+                            && !session
+                                .as_ref()
+                                .is_some_and(|s| held.contains(&(agent.clone(), s.clone())))
+                    }
+                };
+                overdue && !keep.contains(&m.msg.id)
+            })
+            .map(|(m, _)| m)
             .collect::<Vec<_>>();
         for m in &gone {
             self.db.execute(
                 "UPDATE inbox SET stale_at = ?2, acked_at = ?2
-                 WHERE id = ?1 AND acked_at IS NULL AND delivered_at IS NULL",
+                 WHERE id = ?1 AND acked_at IS NULL AND stale_at IS NULL",
                 params![m.msg.id, now],
             )?;
         }
         Ok(gone)
+    }
+
+    /// Whether request `id`, here for one of this machine's agents, expired
+    /// with nobody answering it, so its sender has been told not to wait.
+    pub fn expired_request(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT stale_at IS NOT NULL AND cancelled_at IS NULL FROM inbox WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Makes stale the requests still in this machine's outbox, sent before
@@ -1121,14 +1168,15 @@ impl Store {
 
     pub fn queue_receipt(&self, machine: &str, receipt: &Receipt) -> Result<()> {
         self.db.execute(
-            "INSERT INTO receipts (machine, id, state, at, undelivered_hours)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO receipts (machine, id, state, at, undelivered_hours, unanswered_hours)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 machine,
                 receipt.id,
                 receipt.state.as_str(),
                 receipt.at,
-                receipt.undelivered_hours
+                receipt.undelivered_hours,
+                receipt.unanswered_hours
             ],
         )?;
         Ok(())
@@ -1136,7 +1184,8 @@ impl Store {
 
     pub fn due_receipts(&self, now: i64, limit: usize) -> Result<Vec<Due<OwedReceipt>>> {
         let mut stmt = self.db.prepare(
-            "SELECT seq, machine, id, state, at, attempts, undelivered_hours FROM receipts
+            "SELECT seq, machine, id, state, at, attempts, undelivered_hours, unanswered_hours
+             FROM receipts
              WHERE next_try <= ?1 ORDER BY seq LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![now, limit as i64], |r| {
@@ -1149,6 +1198,7 @@ impl Store {
                         state: SendState::parse(&r.get::<_, String>(3)?),
                         at: r.get(4)?,
                         undelivered_hours: r.get(6)?,
+                        unanswered_hours: r.get(7)?,
                     },
                 },
                 attempts: r.get(5)?,
@@ -1395,6 +1445,7 @@ mod tests {
             state: SendState::Delivered,
             at: 3,
             undelivered_hours: None,
+            unanswered_hours: None,
         };
         // Only the recipient's machine can send a receipt.
         assert!(!s.apply_receipt("elsewhere", &delivered, 3).unwrap());
@@ -1709,6 +1760,7 @@ mod tests {
             state: SendState::Stale,
             at: 5,
             undelivered_hours: None,
+            unanswered_hours: None,
         };
         assert!(!s.apply_receipt("elsewhere", &stale("a"), 5).unwrap());
         assert!(s.apply_receipt("there", &stale("a"), 5).unwrap());
@@ -1738,6 +1790,7 @@ mod tests {
             ..msg(id, "api@box", "sim@here", reply_to)
         };
         let keep = HashSet::new();
+        let held: HashSet<(String, String)> = [("sim".to_string(), "s1".to_string())].into();
         for m in [
             at("old-req", None, true, 10),
             at("old-notice", None, false, 10),
@@ -1751,7 +1804,7 @@ mod tests {
         s.mark_delivered(&["taken".into()], "s1", 20).unwrap();
         let keep_reserved: HashSet<String> = ["reserved".to_string()].into();
         let gone = s
-            .expire_untaken(Some("sim"), 50, &keep_reserved, 60)
+            .expire_overdue(Some("sim"), 50, &held, &keep_reserved, 60)
             .unwrap();
         assert_eq!(ids(&gone), ["old-req", "old-notice"]);
         // Gone from the queue, and only once.
@@ -1759,20 +1812,70 @@ mod tests {
             ids(&s.open_incoming("sim").unwrap()),
             ["old-reply", "new-req", "taken", "reserved"]
         );
-        assert!(s.expire_untaken(None, 50, &keep, 60).unwrap().len() == 1);
+        assert!(s.expire_overdue(None, 50, &held, &keep, 60).unwrap().len() == 1);
         // Another agent's call leaves this one's queue alone.
         s.store_incoming(&at("later", None, true, 10), "o", 10)
             .unwrap();
         assert!(
-            s.expire_untaken(Some("api"), 50, &keep, 60)
+            s.expire_overdue(Some("api"), 50, &held, &keep, 60)
                 .unwrap()
                 .is_empty()
         );
         // A sender's clock running ahead doesn't keep it: it got here early.
         s.store_incoming(&at("ahead", None, true, 1_000), "o", 10)
             .unwrap();
-        let gone = s.expire_untaken(None, 50, &keep, 60).unwrap();
+        let gone = s.expire_overdue(None, 50, &held, &keep, 60).unwrap();
         assert_eq!(ids(&gone), ["later", "ahead"]);
+        assert!(!s.expired_request("taken").unwrap());
+        assert!(s.expired_request("ahead").unwrap());
+    }
+
+    #[test]
+    fn taken_requests_expire_unanswered_once_no_live_session_holds_them() {
+        let mut s = Store::memory();
+        s.add_agent("sim", 1).unwrap();
+        let at = |id: &str, expects: bool, t: i64| Message {
+            expects_reply: expects,
+            created_at: t,
+            ..msg(id, "api@box", "sim@here", None)
+        };
+        for m in [
+            at("held", true, 10),
+            at("ended", true, 10),
+            at("fresh", true, 90),
+            at("notice", false, 10),
+            at("answered", true, 10),
+        ] {
+            s.store_incoming(&m, "o", m.created_at).unwrap();
+        }
+        s.mark_delivered(&["held".into()], "s-live", 20).unwrap();
+        s.mark_delivered(
+            &[
+                "ended".into(),
+                "fresh".into(),
+                "notice".into(),
+                "answered".into(),
+            ],
+            "s-gone",
+            20,
+        )
+        .unwrap();
+        s.ack("sim", "answered", 30).unwrap();
+        // The live session is held under another agent's name: that's no
+        // hold on sim's request.
+        let other: HashSet<(String, String)> = [("api".to_string(), "s-live".to_string())].into();
+        let held: HashSet<(String, String)> = [("sim".to_string(), "s-live".to_string())].into();
+        let keep = HashSet::new();
+        let gone = s.expire_overdue(Some("sim"), 50, &held, &keep, 60).unwrap();
+        assert_eq!(ids(&gone), ["ended"]);
+        assert!(gone[0].delivered_at.is_some());
+        assert!(s.expired_request("ended").unwrap());
+        assert!(!s.expired_request("answered").unwrap());
+        // Once its session ends, the held one goes too; the fresh one, the
+        // delivered notice and the answered one stay.
+        let gone = s.expire_overdue(None, 50, &other, &keep, 60).unwrap();
+        assert_eq!(ids(&gone), ["held"]);
+        assert_eq!(ids(&s.open_incoming("sim").unwrap()), ["fresh", "notice"]);
     }
 
     #[test]
@@ -1808,6 +1911,7 @@ mod tests {
             state: SendState::Stale,
             at: 70,
             undelivered_hours: Some(1),
+            unanswered_hours: None,
         };
         assert!(s.apply_receipt("there", &receipt, 70).unwrap());
         assert_eq!(
@@ -1821,11 +1925,35 @@ mod tests {
         // It travels only when set, and a receipt without it still reads.
         let plain: Receipt = serde_json::from_str(r#"{"id":"a","state":"stale","at":1}"#).unwrap();
         assert_eq!(plain.undelivered_hours, None);
-        assert!(
-            !serde_json::to_string(&plain)
-                .unwrap()
-                .contains("undelivered")
+        assert_eq!(plain.unanswered_hours, None);
+        let plain = serde_json::to_string(&plain).unwrap();
+        assert!(!plain.contains("undelivered") && !plain.contains("unanswered"));
+    }
+
+    #[test]
+    fn a_receipt_says_a_taken_request_went_unanswered() {
+        let s = Store::memory();
+        let sent = msg("taken", "api@here", "sim@there", None);
+        s.record_sent(&sent, SendState::Delivered, 10).unwrap();
+        let receipt = Receipt {
+            id: "taken".into(),
+            state: SendState::Stale,
+            at: 70,
+            undelivered_hours: None,
+            unanswered_hours: Some(24),
+        };
+        // It keeps its reason through a restart's queue of owed receipts.
+        s.queue_receipt("there", &receipt).unwrap();
+        let owed = s.due_receipts(i64::MAX, 10).unwrap();
+        assert_eq!(owed[0].item.receipt, receipt);
+        assert!(s.apply_receipt("there", &receipt, 70).unwrap());
+        let out = s.outgoing("taken").unwrap().unwrap();
+        assert_eq!(out.state, SendState::Stale);
+        assert_eq!(
+            out.error.as_deref(),
+            Some("not answered: no reply within 24 hours")
         );
+        assert!(not_answered(1).ends_with("within 1 hour"));
     }
 
     #[test]

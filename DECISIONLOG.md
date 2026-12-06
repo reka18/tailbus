@@ -14,6 +14,43 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-05: Unanswered requests expire too
+
+- **Decision:** a request a session took (handed over and confirmed) but
+  nobody answered (no reply sent, not marked handled) also expires after
+  `undelivered_hours` (default 24, 0 turns it off), counted from its
+  sending as in "Undelivered requests expire" below: the earlier of sent and
+  arrived. It expires only once no live session holds it, meaning the
+  session it was handed to no longer holds the agent's name, whether it
+  ended or another session took the name. The same checks run it: every
+  hand-off and listing, and the hourly cleanup. Its sender gets a stale
+  receipt naming the hours and words it itself, "not answered: no reply
+  within 24 hours", so no text from the other machine reaches its agent;
+  `tailbus call` exits 77, as for a request marked handled without an
+  answer, not 69, since it did reach the agent. A reply, progress note or
+  ask on it sent later is refused by the recipient's bus, as on a
+  cancelled request, and that now holds for any request that went stale.
+  A delivered notice is untouched: it's done once its turn ends.
+- **Why:** Ray chose "Same 24-hour limit" to close the gap #84 left: a
+  request a session took but never answered still went back to the agent's
+  next session for up to `retention_days`, so an unrelated later session
+  with the same name could pick it up, which is the `downloads` bug again.
+  A live session is spared because it's the one the request was for, maybe
+  mid-way through a long task; pulling the request from under it would
+  lose work and leave its answer refused. That's also the exact moment the
+  old rule would hand the request to someone else, so the limit applies
+  where the risk is. Refusing a late reply, not delivering it marked late,
+  keeps one outcome per request: the sender was told to stop waiting and
+  may have resent it, so a late answer could arrive twice or contradict
+  the resend.
+- **Cost:** a session that ends mid-task, or is replaced by another taking
+  the name, and comes back after the limit can't finish an old request:
+  the sender must ask again. A live session can still keep a request past
+  the limit, up to `retention_days`. A recipient's bus from before this
+  keeps such requests for its next session; a sender's bus from before it
+  reports the expiry as the recipient giving up, and a waiting `tailbus
+  call` from before it exits 69.
+
 ## 2026-12-05: Undelivered requests expire
 
 - **Decision:** a request that no live session of its agent has taken
@@ -26,9 +63,9 @@ Each entry says what was decided, why, and what it costs or rules out.
   telling their sender. Responses, progress notes, asks, answers and
   cancels keep flowing, since someone may be waiting on them. "Taken"
   means handed to a session and confirmed (`msg_recv`, `msg_wait`, a wake,
-  a turn, a door), not merely stored on the recipient's bus; a request a
-  session has taken keeps the old rule, waiting for an answer for
-  `retention_days`.
+  a turn, a door), not merely stored on the recipient's bus. (Amended the
+  same day: a request a session has taken but nobody answered expires too,
+  as "Unanswered requests expire too" above says.)
 - **Why:** Ray's bug. A request from `therifleapp@skeptic-macmini` to
   `downloads@skeptic-mac`, sent 2026-11-24, sat queued with no live session
   taking it. Eleven days later Ray started an unrelated session in

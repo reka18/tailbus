@@ -320,7 +320,8 @@ pub enum SendState {
     Acknowledged,
     /// It can't be delivered, for example because there's no such agent.
     Failed,
-    /// It expired: no session took it within `undelivered_hours`, or it
+    /// It expired: no session took it within `undelivered_hours`, a
+    /// session took it but no reply came within `undelivered_hours`, or it
     /// went undelivered or unanswered after `retention_days`. It evaporates
     /// after `stale_days`. A recipient's bus says so with a receipt.
     Stale,
@@ -364,6 +365,12 @@ pub struct Receipt {
     /// A bus from before this ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undelivered_hours: Option<u32>,
+    /// On a stale receipt: a session of its agent took the request, but no
+    /// reply came within this many hours of its sending, and no live
+    /// session still holds it. Worded by the sender's bus, as above. A bus
+    /// from before this ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered_hours: Option<u32>,
 }
 
 /// A teammate's request a session asks its owner to let it act on, held

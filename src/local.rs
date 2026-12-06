@@ -426,9 +426,13 @@ pub enum Awaited {
     Reply {
         item: Box<Item>,
     },
-    /// It can't be delivered.
+    /// It can't be delivered, or it expired.
     Undelivered {
         why: String,
+        /// A session took it, but nobody answered it within
+        /// `undelivered_hours`. A bus from before this leaves it out.
+        #[serde(default)]
+        taken: bool,
     },
     /// Its recipient marked it handled without answering.
     Unanswered,

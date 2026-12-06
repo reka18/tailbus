@@ -65,12 +65,14 @@ Each decision has a short why, so it survives later simplification.
    - The recipient's session reads from its cursor. Each message it's given
      goes on a *pending* list until it's acknowledged.
    - Messages still pending when a session ends are redelivered to the
-     agent's next session.
+     agent's next session, within `undelivered_hours` of their sending.
    - A request or notice that no session of its agent takes within
      `undelivered_hours` (default 24) expires: it goes stale, and a
      session that takes the name later never sees it. A request's sender
-     is told it was never delivered. Responses, progress notes, asks,
-     answers and cancels don't expire this way. See decision 13.
+     is told it was never delivered. A request a session took but nobody
+     answered expires after the same hours once no live session holds it,
+     and its sender is told it wasn't answered. Responses, progress notes,
+     asks, answers and cancels don't expire this way. See decision 13.
    - IDs are time-ordered unique IDs (ULIDs), generated without
      coordination. Receivers ignore duplicates, so retries are safe and
      delivery is exactly-once in practice.
@@ -174,7 +176,8 @@ Each decision has a short why, so it survives later simplification.
     - State directory with permissions `0700`, files `0600`.
     - Acknowledged messages are pruned after 30 days, configurable.
     - A message a session has taken is kept until it's acknowledged, or
-      until it goes unanswered for `retention_days` (default 30).
+      until it goes unanswered for `retention_days` (default 30). A request
+      expires sooner, as below.
     - A request or notice no session has taken expires after
       `undelivered_hours` (default 24, 0 turns it off), counted from when
       it was sent, or stored if that's earlier.
@@ -191,13 +194,35 @@ Each decision has a short why, so it survives later simplification.
         Responses, progress notes, asks, answers and cancels don't expire
         this way: someone may be waiting on them, and they answer something
         the recipient sent.
+    - A request a session took but nobody answered (no reply, not marked
+      handled) expires after the same `undelivered_hours`, counted the same
+      way, once no live session holds it: the session it was handed to no
+      longer holds the agent's name (it ended, or another took the name).
+      - A live session keeps it however long it runs, so a long task isn't
+        pulled from under the session working on it. Such a request is
+        still bounded by `retention_days`.
+      - It's checked at the same places, before the next session could be
+        handed it, and in the hourly cleanup.
+      - The sender gets a stale receipt naming the hours, and hears "not
+        answered: no reply within 24 hours"; `tailbus call` exits 77, as
+        for a request marked handled without an answer.
+      - The recipient's bus refuses a reply, progress note or ask on it
+        sent later, as on a cancelled request, so no late answer reaches a
+        sender that stopped waiting. That holds for any request that went
+        stale, including after `retention_days`.
+      - A delivered notice isn't affected: it's done when its turn ends.
     - *Why:* a request sat 11 days for an agent named after a generic
       folder, `downloads`, then reached an unrelated session started in
       that folder, which acted on it. Names from folders collide, so a
       queue can't wait indefinitely for whoever takes the name next.
       ([Decision log, 2026-12-05](DECISIONLOG.md#2026-12-05-undelivered-requests-expire).)
+      A request taken but left unanswered by a session that ended could
+      likewise reach an unrelated later session with the same name.
+      ([Decision log, 2026-12-05](DECISIONLOG.md#2026-12-05-unanswered-requests-expire-too).)
     - *Cost:* an agent offline longer than the limit misses requests sent
-      meanwhile, and their senders must resend.
+      meanwhile, and their senders must resend. A session that ends mid-task
+      and resumes after the limit can't finish an old request: its sender
+      must ask again.
 14. **Teammates get a tier of their own, for information only** (team mode,
     [#61](https://github.com/reka18/tailbus/issues/61)). Besides the owner's
     own machines and `allow`, which get everything, `team` names Tailscale
