@@ -3,8 +3,6 @@
 //! machines on a tailnet. `main` names the
 //! program and its networks through `config::App`, then runs `cli::main`.
 
-mod alert;
-mod ask;
 mod attach;
 mod auth;
 mod bus;
@@ -21,7 +19,6 @@ mod mcp;
 mod native;
 mod net;
 pub mod network;
-mod permission;
 mod proto;
 mod refresh;
 mod setup;

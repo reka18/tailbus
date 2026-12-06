@@ -27,7 +27,6 @@ use serde::Deserialize;
 use crate::config::APP_NAME;
 use crate::format::{self, Tools};
 use crate::local::{self, Client, Inbox, Messages, Request, Seen, Verdict, Woken};
-use crate::permission;
 use crate::util::{derive_agent_name, now_ms, parse_rfc3339};
 
 /// Wakes Claude Code and shows it what the hook printed.
@@ -47,9 +46,6 @@ struct Input {
     tool_name: String,
     #[serde(default)]
     tool_input: serde_json::Value,
-    /// `PermissionRequest`: the permission updates Claude Code suggests.
-    #[serde(default)]
-    permission_suggestions: serde_json::Value,
     #[serde(default)]
     transcript_path: String,
     /// `SessionStart`: the session's model, which Claude Code doesn't always
@@ -68,7 +64,7 @@ fn input() -> Input {
 }
 
 /// Exits when Claude Code does: it doesn't stop a hook that's still running
-/// when it's killed, or when the prompt a hook holds is answered.
+/// when it's killed.
 fn exit_when_orphaned() -> u32 {
     let client_pid = std::os::unix::process::parent_id();
     thread::spawn(move || {
@@ -266,41 +262,8 @@ pub fn prompt(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// PermissionRequest: holds the prompt for an alert on the user's Macs and
-/// returns the answer. Without one, it returns nothing, and the prompt
-/// stays with the terminal, which is open the whole time.
-pub fn permission(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
-    if !in_claude_code() {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let input = input();
-    if permission::ANSWERED_AT_TERMINAL.contains(&input.tool_name.as_str()) {
-        return Ok(ExitCode::SUCCESS);
-    }
-    exit_when_orphaned();
-    let Ok(mut client) = Client::connect(socket) else {
-        return Ok(ExitCode::SUCCESS);
-    };
-    let verdict = client.call::<Verdict>(&Request::Permission {
-        agent: agent_for(explicit, &input),
-        session: session_of(&input),
-        tool: input.tool_name.clone(),
-        input: input.tool_input.clone(),
-        cwd: input.cwd.clone(),
-        suggestions: input.permission_suggestions.clone(),
-        unattended: unattended(),
-    });
-    if let Ok(Verdict {
-        output: Some(output),
-    }) = verdict
-    {
-        println!("{output}");
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// PostToolUse and PostToolUseFailure: a tool ran, so a prompt for it was
-/// answered at the terminal.
+/// PostToolUse and PostToolUseFailure: a tool ran. Reports the session's
+/// model, and a question carousel its user answered.
 pub fn tool_done(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
     if !in_claude_code() {
         return Ok(ExitCode::SUCCESS);
@@ -311,7 +274,6 @@ pub fn tool_done(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
         &Request::ToolDone {
             agent: agent_for(explicit, &input),
             tool: input.tool_name.clone(),
-            input: input.tool_input.clone(),
             session: session_of(&input),
             client_pid: std::os::unix::process::parent_id(),
             model: transcript_model(&input.transcript_path),
@@ -341,7 +303,7 @@ pub fn team(socket: &Path, explicit: Option<String>) -> Result<ExitCode> {
     );
     let output = match verdict {
         Ok(Verdict { output }) => output,
-        Err(e) => Some(permission::refuse_tool(&format!(
+        Err(e) => Some(local::refuse_tool(&format!(
             "{APP_NAME} can't check this call for team mode ({e:#}), so it's refused"
         ))),
     };

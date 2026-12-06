@@ -336,7 +336,7 @@ fn what(req: &Request) -> &'static str {
         Request::Call { .. } | Request::Await { .. } => "make a blocking call",
         Request::Progress { .. } => "send progress notes",
         Request::Cancel { .. } => "cancel requests",
-        Request::Permission { .. } | Request::ToolDone { .. } => "take part in permission prompts",
+        Request::ToolDone { .. } => "report tool calls",
         Request::AgentAdd { .. } | Request::AgentRemove { .. } | Request::AgentMove { .. } => {
             "change agents"
         }

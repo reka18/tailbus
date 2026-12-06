@@ -1,9 +1,11 @@
 # tailbus: agent-to-agent messaging over a tailnet
 
-Status: phase 1 built and tested; phase 2's conversation limits and
-permission alerts built and tested; phases 3 to 5 are plans. Bridges and
-`/pipe` were built, then removed for 1.0 (see
-[Bridges and /pipe, removed](#bridges-and-pipe-removed)).
+Status: phase 1 built and tested; phase 2's conversation limits built and
+tested; phases 3 to 5 are plans. Bridges and `/pipe` were built, then
+removed for 1.0 (see
+[Bridges and /pipe, removed](#bridges-and-pipe-removed)). Permission
+alerts and every other OS dialog were built, then removed after 1.0 (see
+[Permission alerts and dialogs, removed](#permission-alerts-and-dialogs-removed)).
 
 ## Goal
 
@@ -237,8 +239,8 @@ Each decision has a short why, so it survives later simplification.
       it.
     - They may send requests, notices, replies, progress notes and cancels
       of their own requests, within `team_max_body` bytes and `team_rate`
-      newly stored messages an hour per login. No ask, answer, attachment,
-      or dialog.
+      newly stored messages an hour per login. No ask, answer or
+      attachment.
     - The receiving bus marks each of their messages with the login
       Tailscale reported (`team` on the message), and the sending bus clears
       the mark on anything local.
@@ -253,14 +255,13 @@ Each decision has a short why, so it survives later simplification.
       it.
     - **Only a person approves:** to act on what a teammate asks, the
       session calls `team_approve`. That makes one approval record, in the
-      store of the bus on the session's machine. It counts only from a
-      click on the Mac dialog, or `tailbus approve <id>` / `reject <id>` at
-      a terminal on any of the owner's machines, which needs a TTY and the
-      approval's code typed in, and reaches the machine holding it
-      (`/v1/approvals`). The owner's sessions get a notice with none of the
+      store of the bus on the session's machine. It counts only from
+      `tailbus approve <id>` / `reject <id>` at a terminal on any of the
+      owner's machines, which needs a TTY and the approval's code typed
+      in, and reaches the machine holding it (`/v1/approvals`). There's no
+      dialog. The owner's sessions get a notice with none of the
       teammate's text, which doesn't wake them and can't be answered; doors
-      get none. `notify-send` points at the CLI on Linux. Only the owner's
-      own machines can answer. An Allow is keyed by agent, request and
+      get none. Only the owner's own machines can answer. An Allow is keyed by agent, request and
       teammate login, moves with `agent mv`, and is pruned with its request.
       A Reject answers the teammate only while their request is open.
     - Only Claude Code, with the plugin's team hook installed, can take
@@ -523,68 +524,32 @@ Phase 2. Phase 1 left two problems:
 Decided on 2026-10-26:
 
 - **Limits first.** The wrappers, responses that don't wake, and the
-  handoff limit are built. Permission alerts come next.
+  handoff limit are built. Permission alerts came next, and were later
+  removed (below).
 - **Maximum control is the default.** Claude Code keeps asking before the
   bus's own tools too, so the user approves every message an agent sends.
   An approach modeled on grayboard's may replace this later.
 - **The handoff limit is 6.**
-- **Alerts get a third button,** **Allow for session** (below).
 
-### Permission alerts
+### Permission alerts and dialogs, removed
 
-- **Where you answer:** an alert on each of your Macs, with **Deny**,
-  **Allow** and **Allow for session**. The first answer wins, and the other
-  alerts close. The dialog in the session's terminal stays open too, and
-  answering there withdraws the alerts.
-- **Allow for session** also returns, as `updatedPermissions`, the allow
-  rules Claude Code suggested for the prompt (its
-  `permission_suggestions`), with their destination set to `session`.
-  Suggested mode changes are left out. With no suggested rule, it's the
-  exact command for Bash, or the whole tool otherwise, and the alert names
-  it. For a file outside the project, Claude Code suggests access to its
-  folder instead, since a rule alone would still be asked about. The
-  button grants that folder too, for the session, and the alert names it
-  with its machine, such as "access to `/private/tmp/x` on server".
-  Similar calls stop asking until the session ends, and nothing is written
-  to a settings file.
-- **Question carousels and plan approvals** (`AskUserQuestion` and
-  `ExitPlanMode`) go through the permission flow too. Only you can answer
-  them, at the terminal, so the hook and the bus pass them by, and no
-  alert can deny one.
-- **Which prompts go out:**
-  - Right away when a message from another agent started the session's
-    turn, or when the session is headless.
-  - When you started the turn yourself, only after the prompt has waited a
-    minute (`ask_after_secs`).
-- **How:**
-  - The plugin adds a `PermissionRequest` hook. It hands the request to
-    the bus, waits, and returns `allow` or `deny`. Without an answer it
-    returns nothing, and the prompt stays with the terminal.
-  - The bus shows the alert itself with `osascript`. It also sends it to
-    the bus on each of your other online Macs: same Tailscale owner only,
-    not the `allow` list.
-  - The bus gives each machine it shows an alert on a nonce, kept only in
-    memory. An answer counts only when it comes from that machine with that
-    nonce. Nothing on the local socket can answer an alert, so an agent on
-    one of your machines can't approve its own request through the bus.
-  - The alert names the agent, the tool, and the command or file, and says
-    which agent's message started the turn. Its text is cleaned of control
-    and invisible characters, and long text is cut in the middle so the
-    start and end both show.
-- **Seeing that the terminal answered:**
-  - Allowed there: `PostToolUse`, or `PostToolUseFailure`, fires for the
-    same tool and the same input. Only that call closes the prompt's
-    alerts; another call to the same tool doesn't.
-  - Denied there: nothing fires. So the alerts also close when you next
-    type in that session. A wake, or the end of the session's turn,
-    doesn't close them, since a background subagent's prompt can still be
-    open then.
-  - Claude Code doesn't stop the hook when the prompt is answered, so the
-    bus ends it. The hook also exits when Claude Code does.
-- **Telling turns apart:** a wake from the bus starts a turn whose
-  `UserPromptSubmit` prompt begins with `<task-notification>`. A
-  `UserPromptSubmit` hook tells the bus whether each turn is yours or a
-  wake it caused.
+Built in phase 2 and removed on 2026-12-05 at the user's call: "We don't
+want OS popups. We want to answer in the terminal only." Gone with them:
+
+- The permission alert: the plugin's `PermissionRequest` hook handed the
+  prompt to the bus, which showed it as an `osascript` dialog on each of
+  the user's Macs, with Deny, Allow and Allow for session, after
+  `ask_after_secs` in a turn the user started. A permission prompt now
+  stays in the session's own terminal.
+- Dialogs on the user's other Macs, sent over `POST /v1/asks`,
+  `/v1/asks/close` and `/v1/answers` with a nonce per machine. A 1.0 bus
+  that still sends them gets a 409, which it counts as not shown there.
+- The handoff limit's pause dialog (Keep waiting or Let them continue).
+- Team approvals' Mac dialog, and `notify-send` on Linux. An approval is
+  answered only by `tailbus approve` or `reject` at a terminal.
+- The `alerts` and `ask_after_secs` settings, which a config may still
+  have. `hook permission` stays a no-op for sessions that still carry a
+  1.0 plugin.
 
 ### Conversation limits
 
@@ -611,10 +576,8 @@ tailbus enforces three rules:
    - After 6 handoffs in a row (`handoff_limit`) without its user typing
      in it, the bus hands that session nothing more. `msg_recv` and
      `msg_wait` say why, and the wait hook doesn't wake it.
-   - A dialog offers **Keep waiting** or **Let them continue**. For now it
-     shows on the paused session's own Mac; with alerts, it will show on
-     each of your Macs. Your next prompt in that session also resets the
-     count.
+   - Your next prompt in that session ends the pause and resets the
+     count. There's no dialog.
    - Each machine counts its own sessions. A loop across machines stops on
      whichever side reaches the limit first, and loops through three or
      more agents stop the same way.
@@ -665,12 +628,6 @@ gating. In auto mode, Claude Code's classifier decides instead of you.
   Sessions started from inside another Claude Code session inherit its
   `CLAUDE_CODE_CHILD_SESSION` marker, which turns transcript saving off.
   Nothing in this design reads transcripts.
-- `osascript`'s `display dialog`, run by a launchd job in the login
-  session, shows on screen and returns the button clicked. `server`
-  has `dana` logged in at its screen.
-- `osascript`'s `display notification` from a launchd job exits 0 but
-  shows nothing on this Mac, presumably because notifications from Script
-  Editor aren't allowed. So tailbus uses dialogs, not banners.
 
 ### Conversation limits tested on Claude Code 2.1.310
 
@@ -697,8 +654,6 @@ Real interactive sessions on this Mac, against a separate test bus, on
   background wait hook could take the message it was waiting for. The
   session then sat in `msg_wait` until it timed out. The wait hook now
   stands aside while the agent has a `msg_wait` open.
-- **Not seen yet:** the pause dialog itself on screen. In the tests it
-  answered itself through `TAILBUS_TEST_ALERTS`.
 
 ### Build plan
 
@@ -710,57 +665,7 @@ Built, for the conversation limits:
 - **Bus:** each agent's handoff count, and the pause.
 - **Plugin and tools:** the `prompt` hook, the new `expects_reply`
   defaults, and the wrappers and instructions.
-- **Alerts:** `alert.rs` shows the pause dialog. `TAILBUS_TEST_ALERTS`
-  (`yes` or `no`) makes every dialog answer itself, for tests.
-- **Config:** `handoff_limit` and `alerts`.
-
-Built, for permission alerts:
-
-- **Bus:** each agent's turn state (whose message woke it), and the
-  permission prompts hooks are holding.
-- **Alerts:** `ask.rs` sends dialogs to your other Macs and handles nonces,
-  answers and closing, over `POST /v1/asks`, `/v1/asks/close` and
-  `/v1/answers`. Peers get their owner from `tailscale status`. The pause
-  dialog goes to all your Macs too. `permission.rs` writes the alert and
-  works out what Allow for session covers.
-- **Plugin:** the `permission` and `tool-done` hooks.
-- **Config:** `ask_after_secs`. `server` runs with `alerts = false`,
-  since nobody works at it; its alerts show on your Mac.
-
-### Permission alerts tested on Claude Code 2.1.310
-
-Real sessions in default permission mode, against test buses whose
-dialogs answer themselves, on 2026-10-26:
-
-| Test | Result |
-|---|---|
-| Another agent asks for `touch`; the alert answers Allow | Asked at once; the command ran; the agent reported back. |
-| The same; the alert answers Deny | Nothing ran; the agent reported that its user denied it from the alert. |
-| Allow for session, then the same command again | One alert; both runs went ahead. |
-| You start the turn, and answer at the terminal | The command ran; no alert, even past the wait. |
-| You start the turn, and don't answer | After the wait (8 seconds in the test), the alert went out; Allow ran it. |
-| This Mac's alerts off; `server`'s test bus answers | Asked on 1 Mac; "allowed Bash, from server"; the command ran. |
-
-On 2026-10-27, with real dialogs on this Mac, a session woken by another
-agent's message ran `touch` on a file outside its project, three times:
-
-| Run | Result |
-|---|---|
-| 1 | The dialog showed; the user clicked Allow; it ran. |
-| 2 | Asked again, as it should after Allow; Allow for session; it ran. |
-| 3 | **Asked again.** Allow for session didn't stick. |
-
-The cause: for a file outside the project, Claude Code's only suggestion is
-a folder grant ("always allow access to `/private/tmp/claude-501` from
-this project"). Allow for session leaves folder grants out, so it fell
-back to the exact command, `Bash(touch …)`, and Claude Code's check on
-folders outside the project still asked. Inside the project (test 3
-above), the button works.
-
-Fixed the same day: the button now also grants the folder Claude Code
-suggested, and the alert names it with its machine. Run twice on a file in
-a new folder outside the project, the command asked once, and the session
-gained the folder as a working directory.
+- **Config:** `handoff_limit`.
 
 ### The ACR framework, removed
 
@@ -851,9 +756,8 @@ user runs on their repos, which follows the essay.
   nothing more. Agent apps keep their own permission prompts in force.
   A message to a bot also starts a turn with nobody watching, which is why
   bots get read-only access unless given more.
-- **Permission answers** (phase 2) come only from a click on an alert on
-  one of your own Macs, never from the local socket or another owner's
-  machine.
+- **Permission answers** stay in each agent app's own terminal prompt.
+  tailbus shows no dialogs and can't answer a prompt.
 - **Not defended:** a compromised machine on your own tailnet. It already
   has your Tailscale identity. Nor a process of your own user's that reads
   the bus's secret: it can make any token. Doors, in accounts of
@@ -869,9 +773,9 @@ user runs on their repos, which follows the essay.
    - A launchd unit.
    - Proven between this Mac and `server` (see
      [First target](#first-target)).
-2. **Permissions and conversation limits:** permission prompts answered from
-   an alert on any of your Macs, the request and response wrappers, and the
-   handoff limit (see
+2. **Permissions and conversation limits:** the request and response
+   wrappers and the handoff limit; permission alerts were built here, then
+   removed (see
    [Permissions and conversation limits](#permissions-and-conversation-limits)).
    `/pipe`, built in this phase too, was removed for 1.0.
 3. **Codex and Grok:**

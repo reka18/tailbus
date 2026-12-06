@@ -17,17 +17,17 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 
-use crate::ask;
 use crate::bus::{Bus, Trust};
 use crate::config::APP_NAME;
 use crate::network::Whois;
 use crate::proto::{
-    AgentList, Approval, ApprovalAnswer, ApprovalClose, AskAnswer, AskClose, AskShow, Attachment,
-    MessageBatch, ReceiptBatch,
+    AgentList, Approval, ApprovalAnswer, ApprovalClose, Attachment, MessageBatch, ReceiptBatch,
 };
 
 /// A full batch of the largest messages, with room for JSON escaping.
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
+/// What a 1.0 bus that asks for a dialog here is told.
+const NO_DIALOGS: &str = "this machine shows no dialogs: everything is answered in the terminal";
 const STATUS_EVERY: Duration = Duration::from_secs(15);
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
@@ -280,22 +280,11 @@ fn route(bus: &Bus, req: &mut tiny_http::Request) -> Result<Value, Reject> {
             bus.close_approval_here(&close.id);
             Ok(json!({}))
         }
-        // Dialogs for the user's other Macs. `ask` refuses machines with
-        // another owner, even allowed ones.
-        (Method::Post, "/v1/asks") => {
-            let req: AskShow = read_json(req)?;
-            ask::show(bus, &who, req).map_err(|why| (409, why))?;
-            Ok(json!({}))
-        }
-        (Method::Post, "/v1/asks/close") => {
-            let req: AskClose = read_json(req)?;
-            ask::closed(bus, &who, req);
-            Ok(json!({}))
-        }
-        (Method::Post, "/v1/answers") => {
-            let req: AskAnswer = read_json(req)?;
-            ask::answered(bus, &who, req).map_err(|why| (404, why))?;
-            Ok(json!({}))
+        // A 1.0 bus asking this machine to show its dialogs, or closing or
+        // answering one. There are none: everything is answered in the
+        // terminal. The asking bus counts a refusal as nowhere shown.
+        (Method::Post, "/v1/asks" | "/v1/asks/close" | "/v1/answers") => {
+            Err((409, NO_DIALOGS.into()))
         }
         _ => Err((404, format!("no {} {}", req.method(), req.url()))),
     }
@@ -318,7 +307,7 @@ fn owner_only(bus: &Bus, who: &Whois) -> Result<(), Reject> {
 
 /// What a teammate's machine may do: send messages, which [`Bus::accept`]
 /// holds to team mode's rules, pass on receipts, and list the `--team`
-/// sessions here. No attachments, and no dialogs or answers to them.
+/// sessions here. No attachments or approvals.
 fn team_route(bus: &Bus, who: &Whois, req: &mut tiny_http::Request) -> Result<Value, Reject> {
     match (req.method(), req.url()) {
         (Method::Post, "/v1/messages" | "/v2/messages") => {
@@ -543,6 +532,31 @@ mod tests {
         assert!(text.contains("hash"), "{text}");
         assert!(there.db().open_incoming("api").unwrap().is_empty());
         assert!(!there.attachments.path(&a.sha256).exists());
+    }
+
+    #[test]
+    fn a_dialog_from_an_old_bus_is_refused_harmlessly() {
+        let (here, there) = two_machines("");
+        let http = http_agent(Duration::from_secs(3), Duration::from_secs(5));
+        // What a 1.0 bus sent to show, close and answer a dialog.
+        let show = json!({"id": new_id(), "nonce": new_id(), "title": "t", "text": "x",
+                          "buttons": ["Deny", "Allow"]});
+        let close = json!({"id": new_id()});
+        let answer = json!({"id": new_id(), "nonce": new_id(), "choice": 1});
+        for (path, body) in [
+            ("/v1/asks", show),
+            ("/v1/asks/close", close),
+            ("/v1/answers", answer),
+        ] {
+            let err = post::<_, Value>(&http, LOOPBACK, there.cfg.port, path, &body).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains("shows no dialogs"), "{path}: {err}");
+        }
+        // The bus carries on.
+        send(&here, None).unwrap();
+        until("the message", || {
+            (!there.db().open_incoming("api").unwrap().is_empty()).then_some(())
+        });
     }
 
     #[test]

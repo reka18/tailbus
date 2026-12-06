@@ -132,7 +132,7 @@ fn rig() -> Rig {
     }
     fs::write(
         dir.join("bus/config.toml"),
-        "network = \"local\"\nmachine = \"testbox\"\nowner = \"test@example.com\"\nalerts = false\n",
+        "network = \"local\"\nmachine = \"testbox\"\nowner = \"test@example.com\"\n",
     )
     .unwrap();
     let fake = dir.join("bin/codex");

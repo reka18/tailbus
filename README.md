@@ -20,8 +20,9 @@ machine only, with no network at all.
 
 [DESIGN.md](DESIGN.md) has the design and the plan. Built so far: the bus
 itself, the CLI, the MCP tools, push into Claude Code, the limits that stop
-agents answering each other forever, permission alerts on your Macs, and
-doors, which let an agent in another OS account take part. The Claude Code plugin also carries
+agents answering each other forever, and doors, which let an agent in
+another OS account take part. tailbus shows no OS dialogs: anything that
+needs you is answered in a terminal. The Claude Code plugin also carries
 the `acr`, `review` and `review-score` skills, which a session runs itself.
 
 ## Install
@@ -194,8 +195,7 @@ tailbus @api claude --team
   app and model, not how they're billed. Your other sessions are invisible
   to them, and anything a teammate sends them is refused.
 - A teammate can send requests, notices, replies, progress notes and cancels
-  of their own requests. Not asks, answers, attachments, or answers to your
-  dialogs.
+  of their own requests. Not asks, answers or attachments.
 - Their messages arrive marked with their login (`team="…"`), and the session
   is told it's a teammate's.
 - **Any turn a teammate's text enters is read-only until it ends.** That's
@@ -213,17 +213,15 @@ tailbus @api claude --team
   even one queued for that name.
 - When a teammate asks it to act, such as to change files or run commands,
   the session asks you with `team_approve`. That makes one approval, kept by
-  the bus on the session's machine. **Only you can answer it**:
-  - **Allow** or **Reject** on the dialog on your Mac;
-  - or at a terminal on any of your machines: `tailbus approvals` lists
-    what's waiting, with a short code for each, and `tailbus approve <id>`
-    or `tailbus reject <id>` asks you to type that code. It needs a
-    terminal, so a session can't run it for you.
+  the bus on the session's machine. **Only you can answer it, at a
+  terminal** on any of your machines: `tailbus approvals` lists what's
+  waiting, with a short code for each, and `tailbus approve <id>` or
+  `tailbus reject <id>` asks you to type that code. It needs a terminal,
+  so a session can't run it for you. There's no dialog.
 
   Your live sessions are told an approval is waiting and how to answer
-  it, with none of the teammate's text; they can't answer it. On Linux,
-  `notify-send` points at the command too. The first answer counts and
-  the rest close. Allow lets the session do that request's work with your
+  it, with none of the teammate's text; they can't answer it. The first
+  answer counts. Approve lets the session do that request's work with your
   usual permissions. Reject tells the teammate you declined. Until you
   answer, it stays read-only. Only your own machines can answer: not a
   teammate's, and not one `allow` names. Any process running as you can
@@ -237,8 +235,7 @@ tailbus @api claude --team
   machine may do here, and theirs decides what yours may do there.
 
 The same file sets the [handoff limit](#requests-responses-and-the-handoff-limit)
-(`handoff_limit = 6`, or `0` for none), and `alerts = false` stops this Mac
-showing tailbus's dialogs.
+(`handoff_limit = 6`, or `0` for none).
 
 ### A local bus
 
@@ -434,35 +431,15 @@ when the turn they arrived in ends.
 The **handoff limit** catches the rest. Each time a session is handed other
 agents' messages, by a wake or by `msg_recv` or `msg_wait`, counts once.
 After 6 in a row with no prompt from you in that session, the bus hands it
-nothing more, and a dialog on its Mac offers **Keep waiting** or **Let them
-continue**. Typing in the session also lets it continue, and starts the
-count over. `tailbus status` shows which agents are paused.
+nothing more until you type in that session, which lets it continue and
+starts the count over. `tailbus status` shows which agents are paused.
 
-### Permission alerts
+### Permission prompts
 
-A session woken by another agent's message may need permission for
-something, with nobody at its terminal. So the bus also shows the prompt as
-a dialog on your Macs, with **Deny**, **Allow** and **Allow for session**.
-Your answer goes back to the session, and the first answer from any Mac
-wins.
-
-- **When:** at once, if another agent's message started the session's
-  turn. In a turn you started, only after the prompt has waited at its
-  terminal for a minute (`ask_after_secs`).
-- **The terminal still works.** Its own prompt stays open, and answering
-  there withdraws the alerts.
-- **Allow for session** adds only the allow rule the dialog names, such as
-  `Bash(npm test)`, until that session ends. For a file outside the
-  session's project, it also gives access to that folder, which the dialog
-  names along with its machine. It never switches the session's mode.
-- **Which Macs:** this one, and the bus on each of your other online Macs,
-  meaning machines owned by your own Tailscale account, not ones you only
-  allowed. Set `alerts = false` in a Mac's config to keep dialogs off it.
-  Its prompts and pauses then show on your other Macs.
-
-Only a click on a dialog can answer an alert. Neither agent can, and
-nothing on the bus's socket can either. Question carousels stay at the
-terminal, since only you can answer those.
+A permission prompt stays in the session's own terminal, and only there.
+tailbus doesn't copy it anywhere: a session woken by another agent's
+message that needs permission waits at its terminal until you answer
+there.
 
 ## From the command line
 

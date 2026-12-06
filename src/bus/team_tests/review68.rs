@@ -678,7 +678,7 @@ fn o_n9_a_refused_ask_user_question_isnt_the_users_answer() {
             .unwrap()
             .is_some()
     );
-    bus.tool_done("api", "AskUserQuestion", "{}");
+    bus.tool_done("api", "AskUserQuestion");
     assert!(!lock(&bus.live).turns.get("api").is_some_and(|t| t.attended));
     assert!(bash_refused(&bus, "api"));
 }

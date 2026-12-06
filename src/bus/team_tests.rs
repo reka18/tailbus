@@ -17,7 +17,7 @@ pub const BOB: &str = "bob@example.com";
 /// session and `own` by one without it.
 pub fn team_bus() -> Arc<Bus> {
     let cfg: Config = toml::from_str(&format!(
-        "alerts = false\nteam = [\"{BOB}\"]\nallow = [\"full@example.com\"]\n\
+        "team = [\"{BOB}\"]\nallow = [\"full@example.com\"]\n\
          team_rate = 3\nteam_max_body = 100"
     ))
     .unwrap();
@@ -447,7 +447,7 @@ fn only_the_owners_own_machines_can_answer() {
             .unwrap(),
     );
     let answer = typed(&bus, &id, true);
-    for owner in [BOB, "full@example.com", crate::ask::TAGGED] {
+    for owner in [BOB, "full@example.com", crate::network::TAGGED] {
         let err = bus.answer_from(&mini(owner), &answer).unwrap_err();
         assert!(err.contains("isn't one of this owner's machines"), "{err}");
     }
@@ -476,25 +476,6 @@ fn sessions_are_told_but_cant_answer_and_the_first_answer_closes_the_rest() {
     let late = typed(&bus, &id, false);
     assert_eq!(bus.answer_from(&mini("o"), &late), Ok(false));
     assert!(bus.db().approved("api", &rid, BOB).unwrap());
-}
-
-#[test]
-fn a_click_on_the_mac_dialog_answers_and_closes_the_rest() {
-    let bus = team_bus();
-    let rid = serving(&bus);
-    let id = waiting_id(
-        bus.team_approve("api", &rid, "edit", Duration::ZERO)
-            .unwrap(),
-    );
-    let ask = crate::ask::fake(&bus);
-    lock(&bus.live)
-        .approval_dialogs
-        .insert(id.clone(), ask.clone());
-    crate::ask::answer_for_test(&bus, &ask, 1);
-    bus.watch_dialog(&id, &ask);
-    assert!(!bash_refused(&bus, "api"));
-    assert!(notice_of(&bus, "own", &id).is_none());
-    assert!(lock(&bus.live).approval_dialogs.is_empty());
 }
 
 #[test]

@@ -42,3 +42,40 @@ fn an_old_plugins_subagent_hook_exits_0_and_says_nothing() {
     );
     assert!(stderr.is_empty(), "{stderr}");
 }
+
+/// A plugin written by 1.0 runs `<exe> hook permission` on every
+/// permission prompt. Prompts are answered in the app's own terminal now,
+/// so the command stays a no-op that exits 0 and prints nothing, which
+/// leaves the prompt where it is.
+#[test]
+fn an_old_plugins_permission_hook_exits_0_and_says_nothing() {
+    let home = std::env::temp_dir().join(format!("tailbus_old_perm_{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(BIN)
+        .args(["hook", "permission"])
+        .env("CLAUDECODE", "1")
+        .env("HOME", &home)
+        .env("TAILBUS_HOME", home.join("tb"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"session_id":"s","transcript_path":"/nonexistent","cwd":"/tmp","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "no decision: the prompt stays in the terminal"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+}
