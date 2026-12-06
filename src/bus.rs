@@ -125,8 +125,6 @@ struct Live {
     runs: HashMap<String, Run>,
     /// How each agent's current turn started.
     turns: HashMap<String, Turn>,
-    /// Permission prompts the agents' hooks are holding, by ID.
-    perms: HashMap<String, Perm>,
     /// What each teammate sent in the last hour.
     team_rates: crate::team::Rates,
     /// The Mac dialog showing each approval held here, while it's up.
@@ -148,11 +146,6 @@ struct Run {
 
 #[derive(Default)]
 struct Turn {
-    /// The wait hook woke the session with a message from this agent, and
-    /// the turn that starts hasn't begun yet.
-    woke: Option<String>,
-    /// The current turn was started by a message from this agent.
-    by: Option<String>,
     /// The user is in the loop: they typed the prompt that started the
     /// turn, or answered a question carousel in it.
     attended: bool,
@@ -172,16 +165,6 @@ pub struct TeamText {
     pub login: String,
     /// It's a request, which an Allow can cover.
     pub request: bool,
-}
-
-/// A permission prompt, until it's answered or withdrawn.
-struct Perm {
-    agent: String,
-    tool: String,
-    /// The tool's input, as JSON.
-    input: String,
-    /// Answered at the terminal, or the session moved on.
-    done: bool,
 }
 
 /// How messages reached a session, for the handoff limit.
@@ -1181,14 +1164,6 @@ impl Bus {
                 preview(&msg.body)
             ));
         }
-        if how == Handoff::Wake {
-            let from = found.iter().find(|m| m.wakes).map(|m| m.msg.from.clone());
-            lock(&self.live)
-                .turns
-                .entry(agent.to_string())
-                .or_default()
-                .woke = from;
-        }
         // A batch sent entirely with its senders' users in the loop isn't a
         // run of agents talking among themselves.
         if how != Handoff::Free
@@ -1335,30 +1310,18 @@ impl Bus {
         if typed {
             self.resume(agent, "its user typed in its session");
         }
-        {
-            let mut live = lock(&self.live);
-            let turn = live.turns.entry(agent.to_string()).or_default();
-            turn.by = if typed { None } else { turn.woke.take() };
-            turn.attended = typed;
-            if typed {
-                turn.woke = None;
-            }
-        }
-        // A prompt the user typed means they're at the terminal, where any
-        // open prompt is. A wake doesn't: a background subagent's prompt may
-        // still be waiting.
-        if typed {
-            self.perms_done(agent);
-        }
+        lock(&self.live)
+            .turns
+            .entry(agent.to_string())
+            .or_default()
+            .attended = typed;
         Some(session)
     }
 
     /// A turn of `agent`'s ended: the responses and notices it was handed
     /// are handled now.
     pub fn turn_ended(&self, agent: &str) -> Result<()> {
-        // Open prompts stay open: background subagents outlive the turn.
         if let Some(turn) = lock(&self.live).turns.get_mut(agent) {
-            turn.by = None;
             turn.attended = false;
             turn.team.clear();
         }
@@ -1369,42 +1332,9 @@ impl Bus {
         Ok(())
     }
 
-    /// The agent whose message started `agent`'s current turn, if one did.
-    pub fn woken_by(&self, agent: &str) -> Option<String> {
-        lock(&self.live).turns.get(agent).and_then(|t| t.by.clone())
-    }
-
-    // Permission prompts.
-
-    /// Notes a permission prompt a hook is holding. Returns its ID.
-    pub fn perm_open(&self, agent: &str, tool: &str, input: &str) -> String {
-        let id = new_id();
-        lock(&self.live).perms.insert(
-            id.clone(),
-            Perm {
-                agent: agent.to_string(),
-                tool: tool.to_string(),
-                input: input.to_string(),
-                done: false,
-            },
-        );
-        id
-    }
-
-    /// Whether the prompt was answered at the terminal, or its session
-    /// moved on.
-    pub fn perm_done(&self, id: &str) -> bool {
-        lock(&self.live).perms.get(id).is_none_or(|p| p.done)
-    }
-
-    pub fn perm_close(&self, id: &str) {
-        lock(&self.live).perms.remove(id);
-    }
-
-    /// A tool call ran, so a prompt for it was answered at the terminal.
-    /// Matched on the tool and its exact input: subagents run calls in
-    /// parallel, so anything looser could settle someone else's prompt.
-    pub fn tool_done(&self, agent: &str, tool: &str, input: &str) {
+    /// A tool call ran. A question carousel it answered puts its user in
+    /// the loop for the rest of the turn.
+    pub fn tool_done(&self, agent: &str, tool: &str) {
         // The team hook refuses a question carousel in a held turn, so a
         // report of one then isn't the user's answer.
         let held = self.team_restricting(agent).is_ok_and(|r| !r.is_empty());
@@ -1412,32 +1342,6 @@ impl Bus {
         // Only the user answers a question carousel.
         if tool == "AskUserQuestion" && !held {
             live.turns.entry(agent.to_string()).or_default().attended = true;
-        }
-        let mut any = false;
-        for p in live
-            .perms
-            .values_mut()
-            .filter(|p| p.agent == agent && p.tool == tool && p.input == input && !p.done)
-        {
-            p.done = true;
-            any = true;
-        }
-        drop(live);
-        if any {
-            self.notify();
-        }
-    }
-
-    fn perms_done(&self, agent: &str) {
-        let mut live = lock(&self.live);
-        let mut any = false;
-        for p in live.perms.values_mut().filter(|p| p.agent == agent) {
-            any |= !p.done;
-            p.done = true;
-        }
-        drop(live);
-        if any {
-            self.notify();
         }
     }
 
@@ -3497,52 +3401,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remembers_which_message_started_a_turn() {
-        let bus = bus();
-        arrive(&bus, "r", true);
-        let found = bus.take("api", "s1", 10, true).unwrap();
-        bus.deliver("api", &found, "s1", Handoff::Wake).unwrap();
-        // Not until the turn the wake starts.
-        assert_eq!(bus.woken_by("api"), None);
-        bus.turn("api", "s1", 1, false).unwrap();
-        assert_eq!(bus.woken_by("api").as_deref(), Some("sim@here"));
-        bus.turn_ended("api").unwrap();
-        assert_eq!(bus.woken_by("api"), None);
-        // A prompt the user types starts a turn of their own.
-        arrive(&bus, "r2", true);
-        let found = bus.take("api", "s1", 10, true).unwrap();
-        bus.deliver("api", &found, "s1", Handoff::Wake).unwrap();
-        bus.turn("api", "s1", 1, true).unwrap();
-        assert_eq!(bus.woken_by("api"), None);
-    }
-
-    #[test]
-    fn prompts_settle_when_their_tool_runs_or_the_session_moves_on() {
-        let bus = bus();
-        let a = bus.perm_open("api", "Bash", r#"{"command":"ls"}"#);
-        let b = bus.perm_open("api", "Bash", r#"{"command":"pwd"}"#);
-        let c = bus.perm_open("api", "Write", r#"{"file_path":"/x"}"#);
-        bus.tool_done("api", "Bash", r#"{"command":"ls"}"#);
-        assert!(bus.perm_done(&a) && !bus.perm_done(&b) && !bus.perm_done(&c));
-        // Another call to the same tool, as a subagent running in parallel
-        // makes, doesn't settle it.
-        bus.tool_done("api", "Write", r#"{"file_path":"/y"}"#);
-        assert!(!bus.perm_done(&c));
-        bus.tool_done("other", "Bash", r#"{"command":"pwd"}"#);
-        assert!(!bus.perm_done(&b));
-        // Neither does a wake, or the end of the turn, which background
-        // subagents outlive.
-        bus.turn("api", "s1", 1, false).unwrap();
-        bus.turn_ended("api").unwrap();
-        assert!(!bus.perm_done(&b) && !bus.perm_done(&c));
-        // A prompt the user types does: they're at the terminal.
-        bus.turn("api", "s1", 1, true).unwrap();
-        assert!(bus.perm_done(&b) && bus.perm_done(&c));
-        bus.perm_close(&b);
-        assert!(bus.perm_done(&b), "a closed prompt counts as settled");
-    }
-
-    #[test]
     fn messages_sent_with_the_user_in_the_loop_dont_count() {
         let bus = bus();
         bus.db().add_agent("sim", 1).unwrap();
@@ -3569,7 +3427,7 @@ pub(crate) mod tests {
         // In a woken turn, the user answering a carousel puts them in the
         // loop, until the turn ends.
         bus.turn("api", "s1", 1, false).unwrap();
-        bus.tool_done("api", "AskUserQuestion", "{}");
+        bus.tool_done("api", "AskUserQuestion");
         let answers = bus
             .send("api", "sim", "answers".into(), None, None)
             .unwrap();

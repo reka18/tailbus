@@ -19,9 +19,6 @@ use crate::local::{self, Hello, Request};
 /// The wait hook's timeout. Claude Code enforces it on `asyncRewake` hooks,
 /// and once it passes an idle session can't be woken until its next turn.
 const WAIT_HOOK_TIMEOUT_SECS: u64 = 7 * 86_400;
-/// How long the permission hook holds a prompt for an alert's answer. If it
-/// passes, the prompt stays with the terminal.
-const PERMISSION_HOOK_TIMEOUT_SECS: u64 = 86_400;
 /// How long launchd gives a job to stop, unless it says otherwise.
 const LAUNCHD_EXIT_TIMEOUT: u64 = 20;
 
@@ -343,10 +340,6 @@ fn write_plugin_at(root: &Path, exe: &Path) -> Result<PathBuf> {
                 ]}],
                 "UserPromptSubmit": [{"hooks": [
                     {"type": "command", "command": exe, "args": ["hook", "prompt"], "timeout": 10}
-                ]}],
-                "PermissionRequest": [{"hooks": [
-                    {"type": "command", "command": exe, "args": ["hook", "permission"],
-                     "timeout": PERMISSION_HOOK_TIMEOUT_SECS}
                 ]}],
                 // Holds a --team session to reading while it serves a
                 // teammate. Any other session returns at once.

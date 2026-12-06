@@ -224,11 +224,6 @@ pub struct Config {
     /// paused sessions, from any of the user's machines.
     #[serde(default = "default_alerts")]
     pub alerts: bool,
-    /// How long a permission prompt in a turn the user started waits at its
-    /// own terminal before going out as an alert. Prompts in turns another
-    /// agent's message started go out at once.
-    #[serde(default = "default_ask_after")]
-    pub ask_after_secs: u64,
     /// The largest attachment, sent or received.
     #[serde(default = "default_max_attachment")]
     pub max_attachment_bytes: u64,
@@ -307,10 +302,6 @@ fn default_alerts() -> bool {
     true
 }
 
-fn default_ask_after() -> u64 {
-    60
-}
-
 /// Settings an earlier version read and this one doesn't, such as ACR's
 /// Grayboard server, or the bridges and `/pipe`'s workers and subagent cap
 /// that 1.0 removed: one left in config.toml is ignored, so an update never
@@ -320,7 +311,14 @@ fn default_ask_after() -> u64 {
 /// `--team` is refused.
 pub const TEAM_MODE: bool = cfg!(feature = "team");
 
-pub const RETIRED: [&str; 4] = ["grayboard", "bridges", "clients", "max_subagents"];
+/// Settings of features that are gone, which a config may still have.
+pub const RETIRED: [&str; 5] = [
+    "grayboard",
+    "bridges",
+    "clients",
+    "max_subagents",
+    "ask_after_secs",
+];
 
 impl Config {
     /// Reads the config, if there is one.
@@ -454,7 +452,6 @@ mod tests {
         assert!(cfg.allow.is_empty());
         assert_eq!(cfg.handoff_limit, 6);
         assert!(cfg.alerts);
-        assert_eq!(cfg.ask_after_secs, 60);
         assert!(cfg.doors.is_empty());
         assert_eq!(cfg.network, None, "the program's own network");
         assert!(cfg.machine.is_none() && cfg.owner.is_none());

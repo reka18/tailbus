@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::ask;
 use crate::auth::{self, Scope, Secret};
 use crate::bus::{Bus, Claim, Draft, Handoff, Waited};
 use crate::config::APP_NAME;
@@ -24,7 +23,6 @@ use crate::local::{
     Verdict, Waiting, Waits, Woken,
 };
 use crate::net;
-use crate::permission;
 use crate::proto::MAX_BATCH;
 use crate::store::{Incoming, Store};
 use crate::util::{now_ms, valid_name};
@@ -35,9 +33,6 @@ const CONFIRM_WITHIN: Duration = Duration::from_secs(30);
 const MAX_WAIT: u64 = 3600;
 /// The longest a blocking call waits.
 const MAX_CALL_WAIT: u64 = 7 * 86_400;
-/// The longest a permission prompt waits for an alert's answer: the
-/// permission hook's own timeout.
-const MAX_PERMISSION_WAIT: Duration = Duration::from_secs(86_400);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How often the daemon's own log is looked at, to be cut back.
@@ -611,37 +606,9 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             };
             conn.hand_over(bus, &agent, &session, reply, &found, Handoff::Free)?;
         }
-        Request::Permission {
-            agent,
-            session: _,
-            tool,
-            input,
-            cwd,
-            suggestions,
-            unattended,
-        } => {
-            check_name(&agent)?;
-            if permission::ANSWERED_AT_TERMINAL.contains(&tool.as_str()) {
-                return Ok(conn.write(&Verdict::default())?);
-            }
-            let key = serde_json::to_string(&input)?;
-            let id = bus.perm_open(&agent, &tool, &key);
-            let asked = Asked {
-                agent: &agent,
-                tool: &tool,
-                input: &input,
-                cwd: &cwd,
-                suggestions: &suggestions,
-                unattended,
-            };
-            let verdict = permission(bus, conn, &id, &asked);
-            bus.perm_close(&id);
-            conn.write(&Verdict { output: verdict? })?;
-        }
         Request::ToolDone {
             agent,
             tool,
-            input,
             session,
             client_pid,
             model,
@@ -650,7 +617,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             if let Some(seen) = model {
                 bus.saw_model(&agent, &session, client_pid, seen);
             }
-            bus.tool_done(&agent, &tool, &serde_json::to_string(&input)?);
+            bus.tool_done(&agent, &tool);
             conn.write(&serde_json::json!({}))?;
         }
         Request::Model {
@@ -672,7 +639,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             check_name(&agent)?;
             let refused = bus.team_tool_refused(&agent, &tool, &input, &cwd)?;
             conn.write(&Verdict {
-                output: refused.map(|why| permission::refuse_tool(&why)),
+                output: refused.map(|why| local::refuse_tool(&why)),
             })?;
         }
         Request::Approvals => conn.write(&bus.approvals()?)?,
@@ -785,104 +752,6 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
         }
     }
     Ok(())
-}
-
-struct Asked<'a> {
-    agent: &'a str,
-    tool: &'a str,
-    input: &'a serde_json::Value,
-    cwd: &'a str,
-    suggestions: &'a serde_json::Value,
-    unattended: bool,
-}
-
-/// Holds a permission prompt until the user answers it, on a Mac or at the
-/// terminal. Returns what the hook prints, if the answer came from an
-/// alert.
-fn permission(
-    bus: &Bus,
-    conn: &Conn,
-    id: &str,
-    asked: &Asked,
-) -> Result<Option<serde_json::Value>> {
-    let agent = asked.agent;
-    let woken_by = bus.woken_by(agent);
-    // In a turn the user started, they're likely at the terminal: give
-    // them a while to answer there first.
-    if !asked.unattended && woken_by.is_none() {
-        let wait = Duration::from_secs(bus.cfg.ask_after_secs);
-        bus.wait_until(
-            Instant::now() + wait,
-            || Ok(bus.perm_done(id).then_some(())),
-            || conn.gone(),
-        )?;
-        if bus.perm_done(id) {
-            bus.event(format!(
-                "{agent}: {} was answered at its terminal",
-                asked.tool
-            ));
-        }
-        if bus.perm_done(id) || conn.gone() {
-            return Ok(None);
-        }
-    }
-    let me = bus.me()?;
-    let rules = permission::session_rules(asked.tool, asked.input, asked.suggestions);
-    let prompt = permission::prompt(&permission::Request {
-        agent: &format!("{agent}@{}", me.machine),
-        tool: asked.tool,
-        input: asked.input,
-        cwd: asked.cwd,
-        woken_by: woken_by.as_deref(),
-        rules: &rules,
-    });
-    let (ask_id, shown) = ask::ask(bus, prompt)?;
-    if shown == 0 {
-        ask::close(bus, &ask_id);
-        bus.event(format!(
-            "{agent}: no Mac could show the permission alert for {}",
-            asked.tool
-        ));
-        return Ok(None);
-    }
-    bus.event(format!(
-        "{agent}: asking you, on {shown} Mac(s), to allow {}",
-        asked.tool
-    ));
-    let answer = bus.wait_until(
-        Instant::now() + MAX_PERMISSION_WAIT,
-        || {
-            if bus.perm_done(id) {
-                return Ok(Some(None));
-            }
-            Ok(ask::answer(bus, &ask_id).map(Some))
-        },
-        || conn.gone(),
-    )?;
-    ask::close(bus, &ask_id);
-    let Some(Some(answer)) = answer else {
-        if bus.perm_done(id) {
-            bus.event(format!(
-                "{agent}: {} was answered at its terminal; alert withdrawn",
-                asked.tool
-            ));
-        }
-        return Ok(None);
-    };
-    let tool = asked.tool;
-    let what = match answer.choice {
-        permission::ALLOW => format!("allowed {tool}"),
-        permission::ALLOW_FOR_SESSION => format!("allowed {tool} for the session"),
-        permission::DENY => format!("denied {tool}"),
-        // The dialog's buttons are the ones above; anything else is a deny.
-        _ => format!("denied {tool}"),
-    };
-    bus.event(format!("{agent}: you {what}, from {}", answer.machine));
-    Ok(Some(permission::decision(
-        answer.choice,
-        &answer.machine,
-        &rules,
-    )))
 }
 
 fn status(bus: &Bus) -> Result<Status> {

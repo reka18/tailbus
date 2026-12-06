@@ -110,28 +110,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<Seen>,
     },
-    /// The permission hook's prompt: held until the user answers an alert
-    /// on one of their Macs, or answers at the terminal. The reply is a
-    /// `Verdict`.
-    Permission {
-        agent: String,
-        session: String,
-        tool: String,
-        input: serde_json::Value,
-        #[serde(default)]
-        cwd: String,
-        /// Claude Code's suggested permission updates.
-        #[serde(default)]
-        suggestions: serde_json::Value,
-        /// A session nobody's attending, such as `claude -p`.
-        #[serde(default)]
-        unattended: bool,
-    },
-    /// A tool call ran, so any prompt for it was answered at the terminal.
+    /// A tool call ran: the session's model, and whether its user answered
+    /// a question carousel.
     ToolDone {
         agent: String,
         tool: String,
-        input: serde_json::Value,
         #[serde(default)]
         session: String,
         #[serde(default)]
@@ -261,7 +244,6 @@ impl Request {
             | Request::Recv { agent, .. }
             | Request::Wait { agent, .. }
             | Request::Turn { agent, .. }
-            | Request::Permission { agent, .. }
             | Request::ToolDone { agent, .. }
             | Request::Model { agent, .. }
             | Request::TeamTool { agent, .. }
@@ -439,13 +421,21 @@ pub enum Awaited {
     TimedOut,
 }
 
-/// The answer to a `Permission` request.
+/// The answer to a `TeamTool` request.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Verdict {
-    /// What the hook prints, or nothing when the prompt was settled at the
-    /// terminal or no alert could be shown.
+    /// What the hook prints, or nothing when the call may go ahead.
     #[serde(default)]
     pub output: Option<serde_json::Value>,
+}
+
+/// A `PreToolUse` hook's output that stops a tool call, telling Claude why.
+pub fn refuse_tool(why: &str) -> serde_json::Value {
+    serde_json::json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": why,
+    }})
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

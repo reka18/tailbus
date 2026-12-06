@@ -21,7 +21,6 @@ mod mcp;
 mod native;
 mod net;
 pub mod network;
-mod permission;
 mod proto;
 mod refresh;
 mod setup;

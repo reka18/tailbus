@@ -198,6 +198,11 @@ enum HookCmd {
     SessionStart,
     Prompt,
     Wait,
+    /// For sessions started before the upgrade from 1.0: they keep its
+    /// plugin's `PermissionRequest` hook, which runs `hook permission`. The
+    /// prompt stays in the app's own terminal, so this is a no-op that
+    /// exits 0 and prints nothing.
+    #[command(hide = true)]
     Permission,
     ToolDone,
     /// For sessions started before the upgrade to 1.0: they keep the 0.3
@@ -323,7 +328,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Cmd::Hook {
-        command: HookCmd::Subagent,
+        command: HookCmd::Subagent | HookCmd::Permission,
     } = &cli.command
     {
         // Drained so the app never sees a broken pipe; nothing to check.
@@ -356,11 +361,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 HookCmd::SessionStart => hook::session_start(&socket, explicit),
                 HookCmd::Prompt => hook::prompt(&socket, explicit),
                 HookCmd::Wait => hook::wait(&socket, explicit),
-                HookCmd::Permission => hook::permission(&socket, explicit),
                 HookCmd::ToolDone => hook::tool_done(&socket, explicit),
                 HookCmd::Team => hook::team(&socket, explicit),
                 HookCmd::ModelSwitch => hook::model_switch(&socket, explicit),
-                HookCmd::Wrap { .. } | HookCmd::Native | HookCmd::Subagent => {
+                HookCmd::Wrap { .. }
+                | HookCmd::Native
+                | HookCmd::Subagent
+                | HookCmd::Permission => {
                     unreachable!("handled above")
                 }
             };
