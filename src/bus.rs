@@ -29,6 +29,7 @@ mod approvals;
 pub use approvals::describe as describe_approval;
 
 const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
 /// Why a request's recipient can't answer it, or ask about it.
 pub const CANCELLED: &str =
     "the request was cancelled by its sender, so don't answer it or ask about it";
@@ -992,8 +993,7 @@ impl Bus {
         max: usize,
         to_wake: bool,
     ) -> Result<Vec<Incoming>> {
-        let sessions = self.live_sessions(agent);
-        let found = self.db().takeable(agent, session, &sessions, usize::MAX)?;
+        let found = self.takeable_now(agent, session)?;
         let mut live = lock(&self.live);
         let team = live.holders.get(agent).is_some_and(|h| h.team);
         let found: Vec<Incoming> = Self::free(&live, found)
@@ -1006,6 +1006,71 @@ impl Bus {
         live.in_flight
             .extend(found.iter().map(|m| m.msg.id.clone()));
         Ok(found)
+    }
+
+    /// What the store would hand `session` of `agent` now, once what no
+    /// session took in time has expired: both under one hold of the
+    /// database, so nothing can expire between them.
+    fn takeable_now(&self, agent: &str, session: &str) -> Result<Vec<Incoming>> {
+        let sessions = self.live_sessions(agent);
+        let expiring = self.expiring();
+        let (gone, found) = {
+            let db = self.db();
+            let gone = match &expiring {
+                Some((before, keep)) => db.expire_untaken(Some(agent), *before, keep, now_ms())?,
+                None => Vec::new(),
+            };
+            (gone, db.takeable(agent, session, &sessions, usize::MAX)?)
+        };
+        self.tell_expired(&gone);
+        Ok(found)
+    }
+
+    /// When a request or notice no session has taken by now was sent
+    /// before to expire, and what's being handed over right now, which
+    /// doesn't. None if `undelivered_hours` is 0.
+    fn expiring(&self) -> Option<(i64, HashSet<String>)> {
+        let hours = self.cfg.undelivered_hours;
+        (hours > 0).then(|| {
+            let keep = lock(&self.live).in_flight.clone();
+            (now_ms() - i64::from(hours) * HOUR_MS, keep)
+        })
+    }
+
+    /// Expires the requests and notices that no session of `agent`, or of
+    /// any agent, took within `undelivered_hours`. Everything that hands a
+    /// session a message, or lists one, runs this first, so a session that
+    /// takes the name later never sees one; the hourly cleanup runs it too.
+    fn expire_untaken(&self, agent: Option<&str>) -> Result<()> {
+        let Some((before, keep)) = self.expiring() else {
+            return Ok(());
+        };
+        let gone = self.db().expire_untaken(agent, before, &keep, now_ms())?;
+        self.tell_expired(&gone);
+        Ok(())
+    }
+
+    /// Tells the senders of expired requests that they were never
+    /// delivered. A notice's sender waits for nothing, so isn't told.
+    fn tell_expired(&self, gone: &[Incoming]) {
+        let hours = self.cfg.undelivered_hours;
+        for m in gone {
+            let to = name_part(&m.msg.to);
+            if m.msg.expects_reply
+                && let Err(e) =
+                    self.receipt_with(&m.msg.from, &m.msg.id, SendState::Stale, Some(hours))
+            {
+                self.event(format!(
+                    "couldn't tell {} that {} expired: {e:#}",
+                    m.msg.from, m.msg.id
+                ));
+            }
+            self.event(format!(
+                "{} -> {to}: expired, no session took it within {hours} hours: {}",
+                m.msg.from,
+                preview(&m.msg.body)
+            ));
+        }
     }
 
     /// Of messages the store would hand to a session, the ones no other
@@ -1035,8 +1100,7 @@ impl Bus {
         if lock(&self.live).receivers.contains_key(agent) || self.paused(agent).is_some() {
             return Ok(Vec::new());
         }
-        let sessions = self.live_sessions(agent);
-        let found = self.db().takeable(agent, session, &sessions, usize::MAX)?;
+        let found = self.takeable_now(agent, session)?;
         let live = lock(&self.live);
         let team = live.holders.get(agent).is_some_and(|h| h.team);
         Ok(Self::free(&live, found)
@@ -1357,12 +1421,25 @@ impl Bus {
     }
 
     fn receipt(&self, sender: &str, id: &str, state: SendState) -> Result<()> {
+        self.receipt_with(sender, id, state, None)
+    }
+
+    /// A receipt that may say a stale message expired with no session
+    /// taking it in `undelivered_hours`.
+    fn receipt_with(
+        &self,
+        sender: &str,
+        id: &str,
+        state: SendState,
+        undelivered_hours: Option<u32>,
+    ) -> Result<()> {
         let me = self.me()?;
         let machine = machine_part(sender);
         let receipt = Receipt {
             id: id.to_string(),
             state,
             at: now_ms(),
+            undelivered_hours,
         };
         if machine == me.machine {
             self.db().apply_receipt(machine, &receipt, now_ms())?;
@@ -2342,6 +2419,7 @@ impl Bus {
 
     pub fn inbox(&self, agent: &str) -> Result<Inbox> {
         let me = self.me()?;
+        self.expire_untaken(Some(agent))?;
         let team = self.team_live(agent);
         let open: Vec<Incoming> = self
             .db()
@@ -2378,6 +2456,7 @@ impl Bus {
     }
 
     pub fn thread(&self, id: &str) -> Result<Vec<Item>> {
+        self.expire_untaken(None)?;
         let entries = self.db().thread(id)?;
         if entries.is_empty() {
             bail!("this machine has no message {id}");
@@ -2496,6 +2575,24 @@ impl Bus {
                 }
             }
             Err(e) => self.event(format!("expiring messages failed: {e:#}")),
+        }
+        // Requests and notices no session took in time expire, here and
+        // still on their way out from here.
+        if let Err(e) = self.expire_untaken(None) {
+            self.event(format!("expiring untaken messages failed: {e:#}"));
+        }
+        let hours = self.cfg.undelivered_hours;
+        if hours > 0 {
+            let before = now - i64::from(hours) * HOUR_MS;
+            let why = crate::store::never_taken(hours);
+            let expired = self.db().expire_unsent_requests(before, &why, now);
+            match expired {
+                Ok(0) => {}
+                Ok(n) => self.event(format!(
+                    "{n} request(s) couldn't reach their machine within {hours} hours and expired"
+                )),
+                Err(e) => self.event(format!("expiring unsent requests failed: {e:#}")),
+            }
         }
         let twice = now - 2 * i64::from(self.cfg.retention_days) * DAY_MS;
         let expired = self.db().expire_outgoing(before, twice, now);
@@ -2895,6 +2992,201 @@ pub(crate) mod tests {
         assert!(bus.db().outgoing(&sent.id).unwrap().is_none());
     }
 
+    /// `hours` hours before now, give or take a minute.
+    fn hours_ago(hours: i64) -> i64 {
+        now_ms() - hours * HOUR_MS
+    }
+
+    #[test]
+    fn a_request_no_session_took_in_time_expires_at_hand_off_and_its_sender_hears() {
+        let bus = bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        let sent = bus
+            .send("sim", "api", "the old one".into(), None, Some(true))
+            .unwrap();
+        bus.db().backdate(&sent.id, hours_ago(25));
+        // No cleanup has run: a session starting now still gets nothing,
+        // however it looks.
+        assert!(bus.waking("api", "s-new").unwrap().is_empty());
+        assert!(bus.take("api", "s-new", 10, false).unwrap().is_empty());
+        assert!(bus.inbox("api").unwrap().incoming.is_empty());
+        let row = bus.db().incoming(&sent.id).unwrap().unwrap();
+        assert!(row.delivered_at.is_none() && row.acked_at.is_some());
+        // Its sender is told, in its inbox and in a waiting call.
+        let never = "never delivered: no session took it within 24 hours";
+        let out = bus.own_outgoing("sim", &sent.id).unwrap();
+        assert_eq!(out.state, SendState::Stale);
+        assert_eq!(out.error.as_deref(), Some(never));
+        let listed = bus.inbox("sim").unwrap().outgoing;
+        assert_eq!(listed.len(), 1);
+        assert!(
+            matches!(bus.check_awaited("sim", &sent.id, &mut None).unwrap(),
+                Some(Awaited::Undelivered { why }) if why == never)
+        );
+    }
+
+    #[test]
+    fn a_request_sent_within_the_window_is_still_delivered() {
+        let bus = bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        let sent = bus
+            .send("sim", "api", "still fresh".into(), None, Some(true))
+            .unwrap();
+        bus.db().backdate(&sent.id, hours_ago(23));
+        bus.prune();
+        let got = bus.take("api", "s1", 10, false).unwrap();
+        assert_eq!(ids(&got), [sent.id.as_str()]);
+        bus.deliver("api", &got, "s1", Handoff::Tool).unwrap();
+        bus.unreserve(&got);
+        assert_eq!(
+            bus.own_outgoing("sim", &sent.id).unwrap().state,
+            SendState::Delivered
+        );
+        // Once a session has it, it no longer expires: the agent's next
+        // session gets it again if this one ends unanswered.
+        bus.db().backdate(&sent.id, hours_ago(48));
+        bus.prune();
+        assert_eq!(
+            ids(&bus.take("api", "s2", 10, false).unwrap()),
+            [sent.id.as_str()]
+        );
+    }
+
+    #[test]
+    fn the_hours_are_set_in_config_and_zero_keeps_messages() {
+        let bus = bus_on("here", 1, "undelivered_hours = 2");
+        bus.db().add_agent("api", 1).unwrap();
+        bus.db().add_agent("sim", 1).unwrap();
+        let send = |body: &str, hours: i64| {
+            let id = bus
+                .send("sim", "api", body.into(), None, Some(true))
+                .unwrap()
+                .id;
+            bus.db().backdate(&id, hours_ago(hours));
+            id
+        };
+        let fresh = send("one hour", 1);
+        let old = send("three hours", 3);
+        assert_eq!(
+            ids(&bus.take("api", "s1", 10, false).unwrap()),
+            [fresh.as_str()]
+        );
+        assert_eq!(
+            bus.own_outgoing("sim", &old).unwrap().error.as_deref(),
+            Some("never delivered: no session took it within 2 hours")
+        );
+        let off = bus_on("here", 1, "undelivered_hours = 0");
+        off.db().add_agent("api", 1).unwrap();
+        off.db().add_agent("sim", 1).unwrap();
+        let id = off
+            .send("sim", "api", "kept".into(), None, Some(true))
+            .unwrap()
+            .id;
+        off.db().backdate(&id, hours_ago(24 * 20));
+        off.prune();
+        assert_eq!(
+            ids(&off.take("api", "s1", 10, false).unwrap()),
+            [id.as_str()]
+        );
+    }
+
+    #[test]
+    fn responses_keep_flowing_and_notices_expire_untold() {
+        let bus = bus();
+        bus.db().add_agent("sim", 1).unwrap();
+        // api asked sim; sim's answer and progress note wait for api past
+        // the limit, and still reach it.
+        let ask = bus
+            .send("api", "sim", "review it".into(), None, None)
+            .unwrap();
+        let got = bus.take("sim", "s-sim", 10, false).unwrap();
+        bus.deliver("sim", &got, "s-sim", Handoff::Tool).unwrap();
+        bus.unreserve(&got);
+        let progress = bus
+            .send_draft(
+                "sim",
+                "",
+                "half done".into(),
+                Draft {
+                    reply_to: Some(ask.id.clone()),
+                    ext: Some(Box::new(crate::proto::Extras {
+                        progress: true,
+                        ..Default::default()
+                    })),
+                    ..Draft::default()
+                },
+            )
+            .unwrap();
+        let answer = bus
+            .send("sim", "", "done".into(), Some(ask.id.clone()), None)
+            .unwrap();
+        assert_eq!(answer.kind, "response");
+        let notice = bus
+            .send("sim", "api", "fyi".into(), None, Some(false))
+            .unwrap();
+        for id in [&progress.id, &answer.id, &notice.id] {
+            bus.db().backdate(id, hours_ago(30));
+        }
+        bus.prune();
+        let got = bus.take("api", "s-api", 10, false).unwrap();
+        assert_eq!(ids(&got), [progress.id.as_str(), answer.id.as_str()]);
+        // A blocking call waiting on the request gets its answer too.
+        assert!(matches!(
+            bus.check_awaited("api", &ask.id, &mut None).unwrap(),
+            Some(Awaited::Reply { .. })
+        ));
+        // The notice expired, and its sender, waiting on nothing, isn't
+        // told.
+        assert!(
+            bus.db()
+                .incoming(&notice.id)
+                .unwrap()
+                .unwrap()
+                .acked_at
+                .is_some()
+        );
+        assert_ne!(
+            bus.own_outgoing("sim", &notice.id).unwrap().state,
+            SendState::Stale
+        );
+    }
+
+    #[test]
+    fn a_restarted_daemon_expires_what_waited_through_it() {
+        let dir = std::env::temp_dir().join(format!("tb-expire-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tailbus.db");
+        let start = || {
+            let cfg: Config = toml::from_str("alerts = false").unwrap();
+            let bus = Bus::start(cfg, tailnet(), Store::open(&path).unwrap(), dir.join("att"));
+            *bus.me.write().unwrap() = Some(Me {
+                machine: "here".into(),
+                owner: "o".into(),
+                ipv4: None,
+            });
+            bus
+        };
+        let id = {
+            let bus = start();
+            bus.db().add_agent("api", 1).unwrap();
+            bus.db().add_agent("sim", 1).unwrap();
+            let id = bus
+                .send("sim", "api", "before the restart".into(), None, Some(true))
+                .unwrap()
+                .id;
+            bus.db().backdate(&id, hours_ago(25));
+            id
+        };
+        let bus = start();
+        assert!(bus.take("api", "s-after", 10, false).unwrap().is_empty());
+        assert_eq!(
+            bus.own_outgoing("sim", &id).unwrap().state,
+            SendState::Stale
+        );
+        drop(bus);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn arrive(bus: &Bus, id: &str, expects_reply: bool) {
         let msg = Message {
             id: id.into(),
@@ -2903,11 +3195,11 @@ pub(crate) mod tests {
             body: format!("body of {id}"),
             reply_to: None,
             expects_reply,
-            created_at: 1,
+            created_at: now_ms(),
             attended: false,
             ext: None,
         };
-        bus.db().store_incoming(&msg, "o", 1).unwrap();
+        bus.db().store_incoming(&msg, "o", now_ms()).unwrap();
     }
 
     fn ids(found: &[Incoming]) -> Vec<&str> {

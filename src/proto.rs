@@ -320,9 +320,9 @@ pub enum SendState {
     Acknowledged,
     /// It can't be delivered, for example because there's no such agent.
     Failed,
-    /// It expired, undelivered or unanswered after `retention_days`, and
-    /// evaporates after `stale_days`. A recipient's bus says so with a
-    /// receipt.
+    /// It expired: no session took it within `undelivered_hours`, or it
+    /// went undelivered or unanswered after `retention_days`. It evaporates
+    /// after `stale_days`. A recipient's bus says so with a receipt.
     Stale,
 }
 
@@ -358,6 +358,12 @@ pub struct Receipt {
     pub id: String,
     pub state: SendState,
     pub at: i64,
+    /// On a stale receipt: the message expired because no session of its
+    /// agent took it within this many hours. The sender's bus words the
+    /// reason itself, so no text from the other machine reaches its agent.
+    /// A bus from before this ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered_hours: Option<u32>,
 }
 
 /// A teammate's request a session asks its owner to let it act on, held

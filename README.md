@@ -535,6 +535,16 @@ session gets its local path in the message.
   in `~/.local/state/tailbus/`, readable only by you. A message handed to a
   session stays pending until it's answered or acknowledged. If that session
   ends first, the agent's next session gets it again.
+- **Undelivered requests expire.** A request or notice that no session of
+  its agent takes within `undelivered_hours` (default 24) expires. A
+  session that takes the name later never sees it, and a request's sender
+  is told "never delivered: no session took it within 24 hours". Responses,
+  progress notes, asks, answers and cancels still reach whoever's waiting.
+  Set it in `config.toml`; `0` keeps messages until `retention_days`:
+
+  ```toml
+  undelivered_hours = 72
+  ```
 - **Cleaning up.** Every hour the bus makes undelivered and unanswered
   messages stale, deletes stale ones after `stale_days` and finished ones
   older than `retention_days` (default 30) and attachments no open message needs, gives
@@ -547,7 +557,8 @@ session gets its local path in the message.
   machine is asleep or offline.
 - **Receipts.** The sender sees each message go from `queued` to `stored`,
   then `delivered` once a session has it, then `acknowledged` once the
-  recipient answers or marks it handled. One nobody answers or acknowledges
+  recipient answers or marks it handled. A request no session took within
+  `undelivered_hours` goes `stale` with that reason. One nobody answers or acknowledges
   in `retention_days` goes `stale`: it leaves the recipient's queue, its
   sender gets a `stale` receipt, and whoever's waiting on it hears why. One
   still in the outbox then goes stale too, and one stored but unanswered

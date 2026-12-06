@@ -1109,6 +1109,37 @@ mod tests {
     }
 
     #[test]
+    fn no_way_in_hands_a_session_a_request_that_expired_untaken() {
+        let r = rig();
+        let id = r.ask("web", "api");
+        r.bus.db().backdate(&id, now_ms() - 25 * 3_600_000);
+        let api = r.token("api");
+        // A session starting now: its inbox at start, the native plugins'
+        // and terminals' watch, a turn's hand-off (the Stop and idle
+        // hooks), msg_recv, and the thread.
+        let inbox = ok(&r.call(json!({ "op": "inbox", "agent": "api" }), Some(&api))).clone();
+        assert_eq!(inbox["incoming"], json!([]));
+        let pending =
+            json!({ "op": "pending", "agent": "api", "session": "s", "known": [], "wait_secs": 0 });
+        assert_eq!(ok(&r.call(pending, Some(&api)))["messages"], json!([]));
+        let turn = json!({ "op": "turn", "agent": "api", "session": "s", "client_pid": 1, "typed": false });
+        assert_eq!(ok(&r.call(turn, Some(&api)))["messages"], json!([]));
+        let recv =
+            json!({ "op": "recv", "agent": "api", "session": "s", "max": 5, "wait_secs": 0 });
+        assert_eq!(ok(&r.call(recv, Some(&api)))["messages"], json!([]));
+        // Its sender sees why, in its own inbox.
+        let web = r.token("web");
+        let inbox = ok(&r.call(json!({ "op": "inbox", "agent": "web" }), Some(&web))).clone();
+        assert_eq!(inbox["outgoing"][0]["id"], id.as_str());
+        assert_eq!(inbox["outgoing"][0]["state"], "stale");
+        let shown = inbox["outgoing"][0].to_string();
+        assert!(
+            shown.contains("never delivered: no session took it within 24 hours"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn an_agent_takes_reads_and_answers_its_own_messages() {
         let r = rig();
         let id = r.ask("web", "api");

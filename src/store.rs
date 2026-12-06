@@ -243,6 +243,20 @@ pub fn name_part(addr: &str) -> &str {
 /// Why a message is stale when its recipient's machine gave up on it.
 pub const GAVE_UP: &str = "the recipient's machine gave up waiting for it to be answered";
 
+/// Why a message is stale when no session of its agent took it within
+/// `hours`.
+pub fn never_taken(hours: u32) -> String {
+    let unit = if hours == 1 { "hour" } else { "hours" };
+    format!("never delivered: no session took it within {hours} {unit}")
+}
+
+/// Whether a message expires when no session takes it in time: a request,
+/// or a notice. Responses, progress notes, asks, answers and cancels keep
+/// flowing to a sender that may still be waiting on them.
+pub fn expires_untaken(msg: &Message) -> bool {
+    matches!(msg.kind(), "request" | "notice")
+}
+
 /// SQLite's `auto_vacuum = INCREMENTAL`.
 const INCREMENTAL: i64 = 2;
 /// The most a WAL file keeps once it's emptied, in bytes.
@@ -293,6 +307,7 @@ impl Store {
             ("inbox", "stale_at", "INTEGER"),
             ("agents", "session", "TEXT"),
             ("inbox", "cancelled_at", "INTEGER"),
+            ("receipts", "undelivered_hours", "INTEGER"),
         ] {
             let has = db
                 .prepare(&format!(
@@ -967,8 +982,11 @@ impl Store {
         if receipt.state == SendState::Stale && sent.state == SendState::Acknowledged {
             return Ok(false);
         }
-        let why = (receipt.state == SendState::Stale).then_some(GAVE_UP);
-        self.set_send_state(&receipt.id, receipt.state, why, now)?;
+        let why = (receipt.state == SendState::Stale).then(|| match receipt.undelivered_hours {
+            Some(hours) => never_taken(hours),
+            None => GAVE_UP.to_string(),
+        });
+        self.set_send_state(&receipt.id, receipt.state, why.as_deref(), now)?;
         Ok(true)
     }
 
@@ -990,6 +1008,86 @@ impl Store {
             params![before, now],
         )?;
         Ok(gone)
+    }
+
+    /// Moves message `id`'s sending and storing back to `at`, here and in
+    /// the sent history, as if it had waited since.
+    #[cfg(test)]
+    pub fn backdate(&self, id: &str, at: i64) {
+        self.db
+            .execute(
+                "UPDATE inbox SET created_at = ?2, stored_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )
+            .unwrap();
+        self.db
+            .execute(
+                "UPDATE sent SET created_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )
+            .unwrap();
+    }
+
+    /// Makes stale the requests and notices waiting here, for `agent` or
+    /// for every agent, that no session has taken and that were sent or
+    /// stored before `before`, except those in `keep` (being handed over
+    /// right now). They leave the queue as if acknowledged, and evaporate
+    /// later. Returns them, so the requests' senders can be told.
+    pub fn expire_untaken(
+        &self,
+        agent: Option<&str>,
+        before: i64,
+        keep: &HashSet<String>,
+        now: i64,
+    ) -> Result<Vec<Incoming>> {
+        // The older of when it was sent and when it got here: a sender's
+        // clock running ahead can't keep a message longer.
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {INCOMING} FROM inbox
+             WHERE (?1 IS NULL OR agent = ?1) AND acked_at IS NULL
+               AND delivered_at IS NULL AND stale_at IS NULL
+               AND min(created_at, stored_at) < ?2
+             ORDER BY seq"
+        ))?;
+        let gone = stmt
+            .query_map(params![agent, before], incoming)?
+            .collect::<rusqlite::Result<Vec<Incoming>>>()?
+            .into_iter()
+            .filter(|m| expires_untaken(&m.msg) && !keep.contains(&m.msg.id))
+            .collect::<Vec<_>>();
+        for m in &gone {
+            self.db.execute(
+                "UPDATE inbox SET stale_at = ?2, acked_at = ?2
+                 WHERE id = ?1 AND acked_at IS NULL AND delivered_at IS NULL",
+                params![m.msg.id, now],
+            )?;
+        }
+        Ok(gone)
+    }
+
+    /// Makes stale the requests still in this machine's outbox, sent before
+    /// `before`: their recipient's bus would expire them on arrival, so
+    /// they stop being retried and their senders hear now. Returns how many.
+    pub fn expire_unsent_requests(&self, before: i64, why: &str, now: i64) -> Result<usize> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {OUTGOING} FROM sent
+             WHERE state = 'queued' AND expects_reply AND created_at < ?1"
+        ))?;
+        let ids = stmt
+            .query_map([before], outgoing)?
+            .collect::<rusqlite::Result<Vec<Outgoing>>>()?
+            .into_iter()
+            .filter(|o| o.msg.kind() == "request")
+            .map(|o| o.msg.id)
+            .collect::<Vec<_>>();
+        for id in &ids {
+            self.db.execute(
+                "UPDATE sent SET state = 'stale', error = ?2, updated_at = ?3
+                 WHERE id = ?1 AND state = 'queued'",
+                params![id, why, now],
+            )?;
+        }
+        Ok(ids.len())
     }
 
     /// Makes stale the messages from here that never reached their machine,
@@ -1023,15 +1121,22 @@ impl Store {
 
     pub fn queue_receipt(&self, machine: &str, receipt: &Receipt) -> Result<()> {
         self.db.execute(
-            "INSERT INTO receipts (machine, id, state, at) VALUES (?1, ?2, ?3, ?4)",
-            params![machine, receipt.id, receipt.state.as_str(), receipt.at],
+            "INSERT INTO receipts (machine, id, state, at, undelivered_hours)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                machine,
+                receipt.id,
+                receipt.state.as_str(),
+                receipt.at,
+                receipt.undelivered_hours
+            ],
         )?;
         Ok(())
     }
 
     pub fn due_receipts(&self, now: i64, limit: usize) -> Result<Vec<Due<OwedReceipt>>> {
         let mut stmt = self.db.prepare(
-            "SELECT seq, machine, id, state, at, attempts FROM receipts
+            "SELECT seq, machine, id, state, at, attempts, undelivered_hours FROM receipts
              WHERE next_try <= ?1 ORDER BY seq LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![now, limit as i64], |r| {
@@ -1043,6 +1148,7 @@ impl Store {
                         id: r.get(2)?,
                         state: SendState::parse(&r.get::<_, String>(3)?),
                         at: r.get(4)?,
+                        undelivered_hours: r.get(6)?,
                     },
                 },
                 attempts: r.get(5)?,
@@ -1288,6 +1394,7 @@ mod tests {
             id: "a".into(),
             state: SendState::Delivered,
             at: 3,
+            undelivered_hours: None,
         };
         // Only the recipient's machine can send a receipt.
         assert!(!s.apply_receipt("elsewhere", &delivered, 3).unwrap());
@@ -1601,6 +1708,7 @@ mod tests {
             id: id.into(),
             state: SendState::Stale,
             at: 5,
+            undelivered_hours: None,
         };
         assert!(!s.apply_receipt("elsewhere", &stale("a"), 5).unwrap());
         assert!(s.apply_receipt("there", &stale("a"), 5).unwrap());
@@ -1617,6 +1725,106 @@ mod tests {
         assert_eq!(
             s.outgoing("b").unwrap().unwrap().state,
             SendState::Acknowledged
+        );
+    }
+
+    #[test]
+    fn untaken_requests_and_notices_expire_and_the_rest_flow() {
+        let mut s = Store::memory();
+        s.add_agent("sim", 1).unwrap();
+        let at = |id: &str, reply_to: Option<&str>, expects: bool, t: i64| Message {
+            expects_reply: expects,
+            created_at: t,
+            ..msg(id, "api@box", "sim@here", reply_to)
+        };
+        let keep = HashSet::new();
+        for m in [
+            at("old-req", None, true, 10),
+            at("old-notice", None, false, 10),
+            at("old-reply", Some("x"), false, 10),
+            at("new-req", None, true, 90),
+            at("taken", None, true, 10),
+            at("reserved", None, true, 10),
+        ] {
+            s.store_incoming(&m, "o", m.created_at).unwrap();
+        }
+        s.mark_delivered(&["taken".into()], "s1", 20).unwrap();
+        let keep_reserved: HashSet<String> = ["reserved".to_string()].into();
+        let gone = s
+            .expire_untaken(Some("sim"), 50, &keep_reserved, 60)
+            .unwrap();
+        assert_eq!(ids(&gone), ["old-req", "old-notice"]);
+        // Gone from the queue, and only once.
+        assert_eq!(
+            ids(&s.open_incoming("sim").unwrap()),
+            ["old-reply", "new-req", "taken", "reserved"]
+        );
+        assert!(s.expire_untaken(None, 50, &keep, 60).unwrap().len() == 1);
+        // Another agent's call leaves this one's queue alone.
+        s.store_incoming(&at("later", None, true, 10), "o", 10)
+            .unwrap();
+        assert!(
+            s.expire_untaken(Some("api"), 50, &keep, 60)
+                .unwrap()
+                .is_empty()
+        );
+        // A sender's clock running ahead doesn't keep it: it got here early.
+        s.store_incoming(&at("ahead", None, true, 1_000), "o", 10)
+            .unwrap();
+        let gone = s.expire_untaken(None, 50, &keep, 60).unwrap();
+        assert_eq!(ids(&gone), ["later", "ahead"]);
+    }
+
+    #[test]
+    fn requests_that_never_left_expire_with_the_reason_and_a_receipt_says_it() {
+        let s = Store::memory();
+        let at = |id: &str, expects: bool, t: i64| Message {
+            expects_reply: expects,
+            created_at: t,
+            ..msg(id, "api@here", "sim@there", None)
+        };
+        s.record_sent(&at("old", true, 10), SendState::Queued, 10)
+            .unwrap();
+        s.record_sent(&at("notice", false, 10), SendState::Queued, 10)
+            .unwrap();
+        s.record_sent(&at("new", true, 90), SendState::Queued, 90)
+            .unwrap();
+        s.record_sent(&at("stored", true, 10), SendState::Stored, 10)
+            .unwrap();
+        let why = never_taken(24);
+        assert_eq!(s.expire_unsent_requests(50, &why, 60).unwrap(), 1);
+        let old = s.outgoing("old").unwrap().unwrap();
+        assert_eq!(old.state, SendState::Stale);
+        assert_eq!(
+            old.error.as_deref(),
+            Some("never delivered: no session took it within 24 hours")
+        );
+        for id in ["notice", "new"] {
+            assert_eq!(s.outgoing(id).unwrap().unwrap().state, SendState::Queued);
+        }
+        // The recipient's bus says why it expired, and the sender words it.
+        let receipt = Receipt {
+            id: "stored".into(),
+            state: SendState::Stale,
+            at: 70,
+            undelivered_hours: Some(1),
+        };
+        assert!(s.apply_receipt("there", &receipt, 70).unwrap());
+        assert_eq!(
+            s.outgoing("stored").unwrap().unwrap().error.as_deref(),
+            Some("never delivered: no session took it within 1 hour")
+        );
+        // Owed receipts keep it through a restart's queue.
+        s.queue_receipt("there", &receipt).unwrap();
+        let owed = s.due_receipts(i64::MAX, 10).unwrap();
+        assert_eq!(owed[0].item.receipt, receipt);
+        // It travels only when set, and a receipt without it still reads.
+        let plain: Receipt = serde_json::from_str(r#"{"id":"a","state":"stale","at":1}"#).unwrap();
+        assert_eq!(plain.undelivered_hours, None);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("undelivered")
         );
     }
 

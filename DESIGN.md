@@ -66,6 +66,11 @@ Each decision has a short why, so it survives later simplification.
      goes on a *pending* list until it's acknowledged.
    - Messages still pending when a session ends are redelivered to the
      agent's next session.
+   - A request or notice that no session of its agent takes within
+     `undelivered_hours` (default 24) expires: it goes stale, and a
+     session that takes the name later never sees it. A request's sender
+     is told it was never delivered. Responses, progress notes, asks,
+     answers and cancels don't expire this way. See decision 13.
    - IDs are time-ordered unique IDs (ULIDs), generated without
      coordination. Receivers ignore duplicates, so retries are safe and
      delivery is exactly-once in practice.
@@ -76,7 +81,7 @@ Each decision has a short why, so it survives later simplification.
    `sim@box`.
    - An agent subscribes when its session first connects, or ahead of time
      with `tailbus agent add <name>`. Either way a queue exists, so messages
-     can wait before the agent first runs.
+     can wait before the agent first runs, for up to `undelivered_hours`.
    - Sending to an unknown agent is an error that points to `peer_list`,
      never a silent drop.
    - The bus records each agent's app, from the name the app gives the MCP
@@ -168,7 +173,31 @@ Each decision has a short why, so it survives later simplification.
     - SQLite in WAL mode for storage.
     - State directory with permissions `0700`, files `0600`.
     - Acknowledged messages are pruned after 30 days, configurable.
-    - Messages are kept until acknowledged, however old.
+    - A message a session has taken is kept until it's acknowledged, or
+      until it goes unanswered for `retention_days` (default 30).
+    - A request or notice no session has taken expires after
+      `undelivered_hours` (default 24, 0 turns it off), counted from when
+      it was sent, or stored if that's earlier.
+      - The recipient's bus checks at every hand-off and listing (`msg_recv`,
+        `msg_wait`, `msg_inbox`, threads, the Stop and idle hooks, the
+        native plugins' and terminals' watch, doors), not only in the
+        hourly cleanup, so a session starting just after the limit can't
+        get it. A daemon restarting finds it expired the same way.
+      - The request's sender gets a stale receipt naming the hours, and
+        hears "never delivered: no session took it within 24 hours" in
+        `msg_inbox`, `msg_wait` and `tailbus call`. Its own bus also
+        expires a request still in its outbox past the limit.
+      - A notice expires without telling its sender, who waits for nothing.
+        Responses, progress notes, asks, answers and cancels don't expire
+        this way: someone may be waiting on them, and they answer something
+        the recipient sent.
+    - *Why:* a request sat 11 days for an agent named after a generic
+      folder, `downloads`, then reached an unrelated session started in
+      that folder, which acted on it. Names from folders collide, so a
+      queue can't wait indefinitely for whoever takes the name next.
+      ([Decision log, 2026-12-05](DECISIONLOG.md#2026-12-05-undelivered-requests-expire).)
+    - *Cost:* an agent offline longer than the limit misses requests sent
+      meanwhile, and their senders must resend.
 14. **Teammates get a tier of their own, for information only** (team mode,
     [#61](https://github.com/reka18/tailbus/issues/61)). Besides the owner's
     own machines and `allow`, which get everything, `team` names Tailscale
