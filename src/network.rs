@@ -58,6 +58,10 @@ pub struct Kind {
     pub settings: &'static [&'static str],
 }
 
+/// The owner a tailnet gives every machine tagged on it: not a person, so
+/// two such machines aren't the same user's.
+pub const TAGGED: &str = "tagged-devices";
+
 /// The network every program knows: this machine alone.
 pub const LOCAL: &str = "local";
 

@@ -3,18 +3,14 @@
 //!
 //! There's one record for each, kept in the store of the bus on the
 //! session's machine, so a restart doesn't forget it. Only a person's
-//! answer counts, and the first one closes the rest:
-//!
-//! - a click on the dialog on one of the owner's Macs, through the same
-//!   asks as permission alerts;
-//! - `tailbus approve <id>` or `tailbus reject <id>` at a terminal on any of
-//!   the owner's machines, which needs a TTY and the approval's short code
-//!   typed in, and reaches the machine holding it.
+//! answer counts, the first one: `tailbus approve <id>` or `tailbus reject
+//! <id>` at a terminal on any of the owner's machines, which needs a TTY
+//! and the approval's short code typed in, and reaches the machine holding
+//! it. There's no dialog: everything is answered in the terminal.
 //!
 //! Each of the owner's live Claude Code sessions (not door sessions) gets a
 //! notice that an approval is waiting and how to answer it, with none of
-//! the teammate's text. A session can't answer it. On Linux, `notify-send`
-//! points at the CLI too, when it's there.
+//! the teammate's text. A session can't answer it.
 //!
 //! Answers count only from the owner's own machines: the same Tailscale
 //! owner, never a teammate's or one `allow` names. Any process running as
@@ -61,7 +57,7 @@ impl Bus {
     /// owner, which is a person's. `allow` doesn't count.
     pub fn same_owner(&self, who: &Whois) -> Result<bool> {
         let me = self.me()?;
-        Ok(!me.owner.is_empty() && who.owner == me.owner && who.owner != crate::ask::TAGGED)
+        Ok(!me.owner.is_empty() && who.owner == me.owner && who.owner != crate::network::TAGGED)
     }
 
     /// Asks `agent`'s owner whether it may act on teammate's request
@@ -102,8 +98,8 @@ impl Bus {
                     agent: agent.to_string(),
                     request: request.to_string(),
                     teammate: m.msg.team().unwrap_or_default().to_string(),
-                    asked: crate::alert::clean(&m.msg.body, 600),
-                    action: crate::alert::clean(action, 400),
+                    asked: crate::util::clean(&m.msg.body, 600),
+                    action: crate::util::clean(action, 400),
                     created_at: now_ms(),
                     code: new_code(),
                 };
@@ -112,7 +108,8 @@ impl Bus {
                     "{agent}: asks its owner to act on {request} (approval {})",
                     approval.id
                 ));
-                self.show_approval(&approval);
+                self.show_approval_here(&approval);
+                self.tell_other_machines(approval.clone(), "/v1/approvals/show");
                 approval.id
             }
         };
@@ -128,65 +125,9 @@ impl Bus {
         }
     }
 
-    /// Puts a new approval on every surface: a dialog on the owner's Macs,
-    /// a notice in each live session here, a notification on Linux, and the
-    /// same on the owner's other machines.
-    fn show_approval(&self, a: &Approval) {
-        if self.cfg.alerts {
-            let prompt = crate::ask::Prompt {
-                title: format!("{APP_NAME}: a teammate asks {} to act", a.agent),
-                text: format!(
-                    "{}\n\nAllow lets {} do it now, with your usual permissions.",
-                    describe(a),
-                    a.agent
-                ),
-                buttons: vec!["Reject".into(), "Allow".into()],
-            };
-            match crate::ask::ask(self, prompt) {
-                Ok((ask, 0)) => crate::ask::close(self, &ask),
-                Ok((ask, _)) => {
-                    lock(&self.live)
-                        .approval_dialogs
-                        .insert(a.id.clone(), ask.clone());
-                    if let Some(bus) = self.arc() {
-                        let id = a.id.clone();
-                        thread::spawn(move || bus.watch_dialog(&id, &ask));
-                    }
-                }
-                Err(e) => self.event(format!("couldn't show approval {}: {e:#}", a.id)),
-            }
-        }
-        self.show_approval_here(a);
-        self.tell_other_machines(a.clone(), "/v1/approvals/show");
-    }
-
-    /// Waits for a click on approval `id`'s dialog, until someone answers
-    /// it some other way.
-    pub(super) fn watch_dialog(&self, id: &str, ask: &str) {
-        let machine = match self.me() {
-            Ok(me) => me.machine,
-            Err(_) => return,
-        };
-        loop {
-            if let Some(answer) = crate::ask::answer(self, ask) {
-                let by = format!("the dialog on {}", answer.machine);
-                if let Err(e) = self.answer_approval(id, answer.choice == 1, &by) {
-                    self.event(format!("approval {id}: {e:#}"));
-                }
-                return;
-            }
-            let found = self.db().approval(id, &machine);
-            match found {
-                Ok(Some((_, None))) => thread::sleep(Duration::from_millis(500)),
-                _ => return,
-            }
-        }
-    }
-
     /// Tells this machine's people about approval `a`, held by `a.machine`:
     /// a notice in each live Claude Code session that isn't a door, with
-    /// none of the teammate's text and nothing to answer, and a desktop
-    /// notification on Linux.
+    /// none of the teammate's text and nothing to answer.
     pub fn show_approval_here(&self, a: &Approval) {
         let me = match self.me() {
             Ok(me) => me,
@@ -209,10 +150,9 @@ impl Bus {
                 to: format!("{agent}@{}", me.machine),
                 body: format!(
                     "{NOTICE}{} is waiting for your user: {}@{} asks to act on a teammate's \
-                     request. Tell your user. Only they can answer it: Allow or Reject on the \
-                     dialog on their Mac, or `{APP_NAME} approve {}` (or reject) typed at a \
-                     terminal on any of their machines, with the code it shows. You can't \
-                     answer it.",
+                     request. Tell your user. Only they can answer it, by typing `{APP_NAME} \
+                     approve {}` (or reject) at a terminal on any of their machines, with the \
+                     code it shows. You can't answer it.",
                     a.id, a.agent, a.machine, a.id
                 ),
                 reply_to: None,
@@ -229,24 +169,6 @@ impl Bus {
             }
         }
         self.notify();
-        if cfg!(not(target_os = "macos"))
-            && self.cfg.alerts
-            && let Some(notify) = crate::setup::find_program("notify-send")
-        {
-            let _ = std::process::Command::new(notify)
-                .arg(format!("{APP_NAME}: a teammate asks {} to act", a.agent))
-                .arg(format!(
-                    "{}\n\nIn a terminal: {APP_NAME} approve {id}  or  {APP_NAME} reject {id}\n\
-                     Code: {code}",
-                    describe(a),
-                    id = a.id,
-                    code = a.code
-                ))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
     }
 
     /// Takes approval `id`'s notices off this machine's sessions.
@@ -287,9 +209,6 @@ impl Bus {
             "approval {id}: {word} by {by}, for {} on {}",
             a.agent, a.request
         ));
-        if let Some(ask) = lock(&self.live).approval_dialogs.remove(id) {
-            crate::ask::close(self, &ask);
-        }
         self.close_approval_here(id);
         self.tell_other_machines(ApprovalClose { id: id.to_string() }, "/v1/approvals/close");
         if !allow {

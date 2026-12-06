@@ -10,8 +10,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::alert;
-use crate::ask::{self, Asks, Prompt};
 use crate::attach::Attachments;
 use crate::config::APP_NAME;
 use crate::config::Config;
@@ -67,8 +65,6 @@ const MAX_EVENTS: usize = 1000;
 const REPLY_GRACE: Duration = Duration::from_secs(5);
 /// The longest an upload and the message after it can take.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
-/// How long the dialog about a paused session stays up.
-const PAUSE_DIALOG: Duration = Duration::from_secs(86_400);
 
 /// This machine as its network names it.
 #[derive(Debug, Clone)]
@@ -93,8 +89,6 @@ pub struct Bus {
     notes: Mutex<HashMap<String, String>>,
     /// The tailnet address the bus listens on, or why it isn't listening.
     pub listening: Mutex<Result<SocketAddr, String>>,
-    /// Dialogs out to the user's Macs, and shown here for theirs.
-    pub asks: Asks,
     pub attachments: Attachments,
     /// Messages going out with attachments or other extras, each on a thread of
     /// its own, so a large file doesn't hold up the rest of the outbox.
@@ -127,8 +121,6 @@ struct Live {
     turns: HashMap<String, Turn>,
     /// What each teammate sent in the last hour.
     team_rates: crate::team::Rates,
-    /// The Mac dialog showing each approval held here, while it's up.
-    approval_dialogs: HashMap<String, String>,
     /// For a test: whether the plugin's team hook is installed, in place of
     /// reading the plugin's hooks.json.
     team_hook: Option<bool>,
@@ -138,10 +130,8 @@ struct Live {
 #[derive(Default)]
 struct Run {
     handoffs: u32,
-    /// Set at the limit, until the user types or lets it continue.
+    /// Set at the limit, until the user types in the session.
     paused: bool,
-    /// The ask that says so, while it's out.
-    ask: Option<String>,
 }
 
 #[derive(Default)]
@@ -282,7 +272,6 @@ impl Bus {
             whois: Mutex::new(HashMap::new()),
             notes: Mutex::new(HashMap::new()),
             listening: Mutex::new(Err("starting".into())),
-            asks: Asks::default(),
         })
     }
 
@@ -397,7 +386,7 @@ impl Bus {
     pub fn trust(&self, who: &Whois) -> Result<Trust> {
         let me = self.me()?;
         let same_owner =
-            !me.owner.is_empty() && who.owner == me.owner && who.owner != crate::ask::TAGGED;
+            !me.owner.is_empty() && who.owner == me.owner && who.owner != crate::network::TAGGED;
         let named = |list: &[String], machine_too: bool| {
             list.iter().any(|a| {
                 a.eq_ignore_ascii_case(&who.owner)
@@ -406,7 +395,7 @@ impl Bus {
         };
         Ok(if same_owner || named(&self.cfg.allow, true) {
             Trust::Full
-        } else if who.owner != crate::ask::TAGGED && named(&self.cfg.team, false) {
+        } else if who.owner != crate::network::TAGGED && named(&self.cfg.team, false) {
             Trust::Team
         } else {
             Trust::None
@@ -1166,11 +1155,8 @@ impl Bus {
         }
         // A batch sent entirely with its senders' users in the loop isn't a
         // run of agents talking among themselves.
-        if how != Handoff::Free
-            && !found.iter().all(|m| m.msg.attended)
-            && let Some(last) = found.last()
-        {
-            self.count_handoff(agent, &last.msg);
+        if how != Handoff::Free && !found.iter().all(|m| m.msg.attended) {
+            self.count_handoff(agent);
         }
         Ok(())
     }
@@ -1185,7 +1171,7 @@ impl Bus {
             format!(
                 "{APP_NAME} has paused your messages. Other agents' messages have reached you {} \
                  times in a row without your user typing in this session, so new ones wait \
-                 until your user does, or lets them continue from the dialog on their Mac. \
+                 until your user does. \
                  Don't wait for replies now: finish what you're doing and tell your user \
                  where things stand.",
                 run.handoffs
@@ -1193,7 +1179,7 @@ impl Bus {
         })
     }
 
-    fn count_handoff(&self, agent: &str, latest: &Message) {
+    fn count_handoff(&self, agent: &str) {
         let limit = self.cfg.handoff_limit;
         let mut live = lock(&self.live);
         let run = live.runs.entry(agent.to_string()).or_default();
@@ -1206,77 +1192,6 @@ impl Bus {
         self.event(format!(
             "{agent}: paused after {limit} handoffs in a row from other agents without its user"
         ));
-        self.show_pause(agent, latest, limit);
-    }
-
-    /// Tells the user, in a dialog on each of their Macs, that `agent` is
-    /// paused, and lets it continue if they say so.
-    fn show_pause(&self, agent: &str, latest: &Message, limit: u32) {
-        let Some(bus) = self.arc() else {
-            return;
-        };
-        let machine = self.me().map(|m| m.machine).unwrap_or_default();
-        let prompt = Prompt {
-            title: format!("{APP_NAME}: agents paused"),
-            text: format!(
-                "{agent}@{machine} has been handed messages from other agents {limit} times in \
-                 a row without you typing in its session. The latest is from {}:\n\n{}\n\n\
-                 New messages to it wait until you type in that session, or let them continue.",
-                latest.from,
-                alert::clean(&latest.body, 400)
-            ),
-            buttons: vec!["Keep waiting".into(), "Let them continue".into()],
-        };
-        let agent = agent.to_string();
-        thread::spawn(move || {
-            let id = match ask::ask(&bus, prompt) {
-                Ok((id, 0)) => {
-                    bus.event(format!("{agent}: no Mac could show the pause dialog"));
-                    ask::close(&bus, &id);
-                    return;
-                }
-                Ok((id, _)) => id,
-                Err(e) => {
-                    bus.event(format!("couldn't show the pause dialog: {e:#}"));
-                    return;
-                }
-            };
-            {
-                let mut live = lock(&bus.live);
-                match live.runs.get_mut(&agent) {
-                    Some(run) if run.paused => run.ask = Some(id.clone()),
-                    // Resumed while the dialogs were opening.
-                    _ => {
-                        drop(live);
-                        ask::close(&bus, &id);
-                        return;
-                    }
-                }
-            }
-            let got = bus.wait_until(
-                Instant::now() + PAUSE_DIALOG,
-                || {
-                    if let Some(answer) = ask::answer(&bus, &id) {
-                        return Ok(Some(Some(answer)));
-                    }
-                    let out = lock(&bus.live)
-                        .runs
-                        .get(&agent)
-                        .is_some_and(|r| r.ask.as_deref() == Some(id.as_str()));
-                    Ok((!out).then_some(None))
-                },
-                || false,
-            );
-            ask::close(&bus, &id);
-            if let Ok(Some(Some(answer))) = got
-                && answer.choice == 1
-            {
-                bus.resume(
-                    &agent,
-                    &format!("you let it continue, from {}", answer.machine),
-                );
-            }
-        });
     }
 
     /// Starts `agent`'s count over, ending any pause.
@@ -1286,9 +1201,6 @@ impl Bus {
             return;
         };
         drop(live);
-        if let Some(id) = &run.ask {
-            ask::close(self, id);
-        }
         if run.paused {
             self.event(format!("{agent}: resumed, as {why}"));
             self.notify();
@@ -2669,7 +2581,7 @@ pub(crate) mod tests {
 
     /// The same, with `owner` as this machine's owner.
     pub fn bus_owned_by(owner: &str) -> Arc<Bus> {
-        let mut cfg: Config = toml::from_str("alerts = false").unwrap();
+        let mut cfg: Config = toml::from_str("").unwrap();
         cfg.handoff_limit = 3;
         let bus = Bus::start(
             cfg,
@@ -2689,8 +2601,7 @@ pub(crate) mod tests {
     /// A bus on machine `machine`, as one of two in a test, sending to port
     /// `port`.
     pub fn bus_on(machine: &str, port: u16, extra: &str) -> Arc<Bus> {
-        let cfg: Config =
-            toml::from_str(&format!("alerts = false\nport = {port}\n{extra}")).unwrap();
+        let cfg: Config = toml::from_str(&format!("port = {port}\n{extra}")).unwrap();
         let dir = std::env::temp_dir().join(format!("tb-att-{}", new_id()));
         let bus = Bus::start(cfg, tailnet(), Store::memory(), dir);
         *bus.me.write().unwrap() = Some(Me {
@@ -2703,10 +2614,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_local_bus_needs_no_tailscale_and_reaches_only_this_machine() {
-        let cfg: Config = toml::from_str(
-            "alerts = false\nnetwork = \"local\"\nmachine = \"box\"\nowner = \"me@example.com\"",
-        )
-        .unwrap();
+        let cfg: Config =
+            toml::from_str("network = \"local\"\nmachine = \"box\"\nowner = \"me@example.com\"")
+                .unwrap();
         let net = crate::network::open(&cfg).unwrap();
         let dir = std::env::temp_dir().join(format!("tb-att-{}", new_id()));
         let bus = Bus::start(cfg, net, Store::memory(), dir);

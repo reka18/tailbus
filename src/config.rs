@@ -220,10 +220,6 @@ pub struct Config {
     /// stops handing it more.
     #[serde(default = "default_handoff_limit")]
     pub handoff_limit: u32,
-    /// Whether this Mac shows tailbus's dialogs: permission prompts and
-    /// paused sessions, from any of the user's machines.
-    #[serde(default = "default_alerts")]
-    pub alerts: bool,
     /// The largest attachment, sent or received.
     #[serde(default = "default_max_attachment")]
     pub max_attachment_bytes: u64,
@@ -298,10 +294,6 @@ fn default_handoff_limit() -> u32 {
     6
 }
 
-fn default_alerts() -> bool {
-    true
-}
-
 /// Settings an earlier version read and this one doesn't, such as ACR's
 /// Grayboard server, or the bridges and `/pipe`'s workers and subagent cap
 /// that 1.0 removed: one left in config.toml is ignored, so an update never
@@ -312,11 +304,12 @@ fn default_alerts() -> bool {
 pub const TEAM_MODE: bool = cfg!(feature = "team");
 
 /// Settings of features that are gone, which a config may still have.
-pub const RETIRED: [&str; 5] = [
+pub const RETIRED: [&str; 6] = [
     "grayboard",
     "bridges",
     "clients",
     "max_subagents",
+    "alerts",
     "ask_after_secs",
 ];
 
@@ -451,15 +444,14 @@ mod tests {
         assert_eq!(cfg.undelivered_hours, 24);
         assert!(cfg.allow.is_empty());
         assert_eq!(cfg.handoff_limit, 6);
-        assert!(cfg.alerts);
         assert!(cfg.doors.is_empty());
         assert_eq!(cfg.network, None, "the program's own network");
         assert!(cfg.machine.is_none() && cfg.owner.is_none());
         assert_eq!(cfg.max_attachment_bytes, 1 << 30);
         assert_eq!(cfg.attachment_retention_days, 7);
-        // Bridges and pipe tasks are gone, and a config that still has
-        // their settings still loads.
-        let old = "max_subagents = 3\n[bridges.coder]\nkind = \"claude\"\n\
+        // Bridges, pipe tasks and dialogs are gone, and a config that
+        // still has their settings still loads.
+        let old = "max_subagents = 3\nalerts = false\nask_after_secs = 60\n[bridges.coder]\nkind = \"claude\"\n\
                    [clients]\nwork = \"acme\"";
         let cfg: Config = toml::from_str(old).unwrap();
         assert!(cfg.check_settings(&LOCAL).is_ok());

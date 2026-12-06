@@ -285,9 +285,60 @@ pub fn later(a: &str, b: &str) -> bool {
     }
 }
 
+/// Text from agents, made safe to show: no control or invisible characters
+/// that could hide part of it, and at most `max` characters, cut in the
+/// middle so the start and the end both show.
+pub fn clean(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut newlines = 0;
+    for c in text.chars() {
+        let invisible = matches!(c,
+            '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+        match c {
+            '\n' => {
+                newlines += 1;
+                if newlines <= 2 {
+                    out.push('\n');
+                }
+            }
+            '\t' => out.push(' '),
+            c if c.is_control() || invisible => {}
+            c => {
+                newlines = 0;
+                out.push(c);
+            }
+        }
+    }
+    let out = out.trim();
+    let chars: Vec<char> = out.chars().collect();
+    if chars.len() <= max {
+        return out.to_string();
+    }
+    let head = max * 3 / 4;
+    let tail = max - head;
+    format!(
+        "{}\n… {} characters left out …\n{}",
+        chars[..head].iter().collect::<String>(),
+        chars.len() - head - tail,
+        chars[chars.len() - tail..].iter().collect::<String>()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleans_text_from_agents() {
+        assert_eq!(clean("a\u{202E}b\u{200B}c\u{7}d", 100), "abcd");
+        assert_eq!(clean("one\n\n\n\n\ntwo\tthree", 100), "one\n\ntwo three");
+        let long = format!("{}{}", "a".repeat(100), "z".repeat(100));
+        let cut = clean(&long, 40);
+        assert!(cut.starts_with(&"a".repeat(30)));
+        assert!(cut.ends_with(&"z".repeat(10)));
+        assert!(cut.contains("160 characters left out"));
+    }
 
     #[test]
     fn versions_compare_by_number() {

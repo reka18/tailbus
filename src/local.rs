@@ -142,14 +142,14 @@ pub enum Request {
         #[serde(default)]
         cwd: String,
     },
-    /// A session asking its user to let it act on a teammate's request:
-    /// Allow or Reject on the user's Macs. Waits up to `wait_secs` for the
-    /// click. The reply is a `TeamApproval`.
+    /// A session asking its user to let it act on a teammate's request,
+    /// which they answer with `approve` or `reject` at a terminal. Waits up
+    /// to `wait_secs` for the answer. The reply is a `TeamApproval`.
     TeamApprove {
         agent: String,
         /// The teammate's request.
         request: String,
-        /// What the session would do, for the dialog.
+        /// What the session would do, for the owner to judge.
         action: String,
         #[serde(default)]
         wait_secs: Option<u64>,
