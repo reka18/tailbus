@@ -22,8 +22,14 @@ A request or notice waits for a session of its agent for up to
 by then, it expires: no session that takes the name later gets it, and the
 request's sender sees it `stale`, "never delivered: no session took it
 within 24 hours", in `msg_inbox`, `msg_wait` and `tailbus call` (which
-exits as for a message that never arrived). Responses, progress notes,
-asks, answers and cancels don't expire this way. `0` turns it off.
+exits as for a message that never arrived). A request a session took
+but nobody answered expires after the same hours, counted from its sending,
+once no live session holds it: the sender sees it `stale`, "not answered: no
+reply within 24 hours", and `tailbus call` exits 77, as when the agent marks
+it handled without answering. A session that still holds the name keeps the
+request however long it works on it; once it has ended, no later session
+gets the request, and the bus refuses a reply to it. Responses, progress
+notes, asks, answers and cancels don't expire this way. `0` turns it off.
 
 ## Who a client is
 

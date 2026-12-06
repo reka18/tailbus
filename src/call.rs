@@ -23,7 +23,8 @@ use crate::proto::{Extras, MAX_BODY};
 
 /// This call's `--timeout` passed with no reply.
 const WAIT_TIMED_OUT: u8 = 125;
-/// The agent refused it, or marked it handled without answering.
+/// The agent refused it, marked it handled without answering, or took it
+/// and didn't answer within `undelivered_hours`.
 const REFUSED: u8 = 77;
 /// The request was cancelled, as a shell reports an interrupt.
 const CANCELLED: u8 = 130;
@@ -286,9 +287,9 @@ pub(crate) fn request(
     }
     match wait(socket, client, agent, &sent.id, until)? {
         Awaited::Reply { item } => show(&item, args),
-        Awaited::Undelivered { why } => {
+        Awaited::Undelivered { why, taken } => {
             eprintln!("{APP_NAME}: {why}");
-            Ok(UNDELIVERED)
+            Ok(if taken { REFUSED } else { UNDELIVERED })
         }
         Awaited::Unanswered => {
             eprintln!(
@@ -327,7 +328,7 @@ pub fn cancel(paths: &Paths, agent: String, run: &str) -> ExitCode {
             println!("{}", item.msg.body);
             ExitCode::SUCCESS
         }
-        Ok(Awaited::Undelivered { why }) => say(UNDELIVERED, why),
+        Ok(Awaited::Undelivered { why, .. }) => say(UNDELIVERED, why),
         // A session takes a cancel without answering it.
         Ok(Awaited::Unanswered) => {
             println!("Cancelled request {run}: its agent's session was told to stop.");

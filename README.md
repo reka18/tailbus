@@ -491,7 +491,7 @@ tailbus call reviewer@server "Review this" --attach change.diff --timeout 900
 | Exit | Means |
 | --- | --- |
 | 0 | The reply came |
-| 77 | The agent marked it handled without answering |
+| 77 | The agent marked it handled without answering, or took it and didn't answer within `undelivered_hours` |
 | 125 | This call's own `--timeout` passed |
 | 130 | Interrupted, and the request cancelled |
 | 131 | Interrupted with `--no-cancel`, so the request stays open |
@@ -534,13 +534,20 @@ session gets its local path in the message.
 - **Storage.** Each bus keeps its agents' queues and its outbox in SQLite,
   in `~/.local/state/tailbus/`, readable only by you. A message handed to a
   session stays pending until it's answered or acknowledged. If that session
-  ends first, the agent's next session gets it again.
+  ends first, the agent's next session gets it again, within
+  `undelivered_hours` of its sending.
 - **Undelivered requests expire.** A request or notice that no session of
   its agent takes within `undelivered_hours` (default 24) expires. A
   session that takes the name later never sees it, and a request's sender
   is told "never delivered: no session took it within 24 hours". Responses,
   progress notes, asks, answers and cancels still reach whoever's waiting.
-  Set it in `config.toml`; `0` keeps messages until `retention_days`:
+- **Unanswered requests expire too.** A request a session took but nobody
+  answered expires after the same `undelivered_hours`, counted from its
+  sending, once no live session holds it. A session still holding the name
+  it took it under keeps it, however long its task runs; once that session
+  has ended, a later one never gets it. Its sender is told "not answered: no
+  reply within 24 hours", and the bus refuses a reply to it sent later.
+  Set the hours in `config.toml`; `0` keeps messages until `retention_days`:
 
   ```toml
   undelivered_hours = 72
@@ -558,7 +565,9 @@ session gets its local path in the message.
 - **Receipts.** The sender sees each message go from `queued` to `stored`,
   then `delivered` once a session has it, then `acknowledged` once the
   recipient answers or marks it handled. A request no session took within
-  `undelivered_hours` goes `stale` with that reason. One nobody answers or acknowledges
+  `undelivered_hours` goes `stale` with that reason, and so does one a
+  session took but nobody answered in that time once no live session holds
+  it. One nobody answers or acknowledges
   in `retention_days` goes `stale`: it leaves the recipient's queue, its
   sender gets a `stale` receipt, and whoever's waiting on it hears why. One
   still in the outbox then goes stale too, and one stored but unanswered

@@ -209,7 +209,10 @@ pub struct Config {
     /// Hours a request or notice can wait for a session of its agent to
     /// take it before it expires. An expired request's sender is told it
     /// was never delivered, and a session that takes the name later never
-    /// sees it. 0 keeps them until `retention_days`.
+    /// sees it. A request a session took but nobody answered expires after
+    /// as many hours from its sending, once no live session holds it, and
+    /// its sender is told it wasn't answered. 0 keeps them until
+    /// `retention_days`.
     #[serde(default = "default_undelivered")]
     pub undelivered_hours: u32,
     /// How many times in a row a session can be handed other agents'
