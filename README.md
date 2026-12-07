@@ -353,7 +353,7 @@ The plugin gives each session these tools:
 | `msg_ack` | Mark a request handled without answering it. |
 | `msg_inbox` | List messages not yet handled, and your own still open. |
 | `msg_thread` | Show a whole conversation. |
-| `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. |
+| `peer_list` | List the agents you can reach: whether each is live, its app, the model it's running when that's known, and how it's billed. Agents not live within `peer_days` (default 3) are left out. |
 | `model_set` | For a client app's runtime, not its model: reports the session's model after a switch. |
 | `ask_send` | Ask the user behind a request you're working on: a permission or questions. The answer comes back as a message (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). Returns the ask's id. |
 | `ask_answer` | Send your user's answer to an ask from an agent working on your request (see [Asks and cancels between sessions](#asks-and-cancels-between-sessions)). |
@@ -450,7 +450,7 @@ there.
 | `tailbus ack <id>` | Mark a request handled. |
 | `tailbus inbox` | List what's still open. |
 | `tailbus thread <id>` | Show a conversation. |
-| `tailbus peers` | List the agents you can reach, each with its app, its model when known and how it's billed, such as `code@laptop  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))`. `--json` prints one array, for scripts: an entry for each agent, then one for each machine with no bus answering, whose `name` is null. |
+| `tailbus peers` | List the agents you can reach, each with its app, its model when known and how it's billed, such as `code@laptop  (live, claude-code, claude-opus-5-5, billed to claude.ai (max))`. `--json` prints one array, for scripts: an entry for each agent, then one for each machine with no bus answering, whose `name` is null. An agent no session has held in `peer_days` (default 3) is left out, and a last line says how many were; `--all` lists them too. |
 | `tailbus status` | Show the bus's state. |
 | `tailbus tail` | Follow messages and sessions as they happen. |
 | `tailbus usage <session>` | Count the tokens a Claude Code session and its subagents used, from their transcripts: input, output, cache writes and cache reads. `--since` takes a time or a message ID, such as a request's. |
@@ -528,6 +528,18 @@ session gets its local path in the message.
 
   ```toml
   undelivered_hours = 72
+  ```
+- **Old sessions drop out of `peers`.** An agent no session has held in
+  `peer_days` (default 3) is left out of `tailbus peers`, its `--json` and
+  `peer_list`. The text lists end by saying how many they left out, and
+  `tailbus peers --all` lists them. The bus hides them, by each agent's last live time as
+  its own machine reports it. Nothing is deleted: the name, its inbox and
+  its messages stay, and sending to it works as before. A live agent always
+  shows, and so does one added with `agent add` that hasn't had a session
+  yet. `0` lists every agent:
+
+  ```toml
+  peer_days = 7
   ```
 - **Cleaning up.** Every hour the bus makes undelivered and unanswered
   messages stale, deletes stale ones after `stale_days` and finished ones

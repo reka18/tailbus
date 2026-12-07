@@ -423,6 +423,21 @@ pub fn peers(p: &Peers) -> String {
     if !offline.is_empty() {
         let _ = writeln!(out, "Offline: {}", offline.join(", "));
     }
+    if p.hidden > 0 {
+        let days = match p.peer_days {
+            1 => "a day".to_string(),
+            n => format!("{n} days"),
+        };
+        let _ = writeln!(
+            out,
+            "{} not live in {days} hidden ({APP_NAME} peers --all shows {})",
+            match p.hidden {
+                1 => "1 agent".to_string(),
+                n => format!("{n} agents"),
+            },
+            if p.hidden == 1 { "it" } else { "them" }
+        );
+    }
     out
 }
 
@@ -743,6 +758,8 @@ mod tests {
                     error: None,
                 },
             ],
+            hidden: 0,
+            peer_days: 3,
         };
         let json = peers_json(&peers);
         let all = json.as_array().unwrap();
@@ -790,6 +807,8 @@ mod tests {
                 }),
                 error: None,
             }],
+            hidden: 0,
+            peer_days: 3,
         };
         let text = super::peers(&peers);
         assert!(

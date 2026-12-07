@@ -548,7 +548,7 @@ impl Server {
                 Ok(format::thread(&thread.entries))
             }
             "peer_list" => {
-                let peers: Peers = local::call(socket, &Request::Peers)?;
+                let peers: Peers = local::call(socket, &Request::Peers { all: false })?;
                 Ok(format::peers(&peers))
             }
             "model_set" => {
@@ -996,7 +996,7 @@ fn tools_core() -> Value {
         },
         {
             "name": "peer_list",
-            "description": "List the agents you can message, on this machine and others on the tailnet, and whether each has a live session.",
+            "description": "List the agents you can message, on this machine and others on the tailnet, and whether each has a live session. Agents with no session in the last few days (peer_days) are left out; `tailbus peers --all` lists them.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": reads
         },

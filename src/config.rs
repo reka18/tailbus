@@ -215,6 +215,11 @@ pub struct Config {
     /// `retention_days`.
     #[serde(default = "default_undelivered")]
     pub undelivered_hours: u32,
+    /// Days since a session last held an agent's name before `peers`
+    /// leaves the agent out. Its name, inbox and messages stay, and it can
+    /// still be addressed; `peers --all` lists it. 0 lists every agent.
+    #[serde(default = "default_peer_days")]
+    pub peer_days: u32,
     /// How many times in a row a session can be handed other agents'
     /// messages, with no prompt from its user in between, before the bus
     /// stops handing it more.
@@ -288,6 +293,10 @@ fn default_stale() -> u32 {
 
 fn default_undelivered() -> u32 {
     24
+}
+
+fn default_peer_days() -> u32 {
+    3
 }
 
 fn default_handoff_limit() -> u32 {
@@ -442,6 +451,7 @@ mod tests {
         assert_eq!(cfg.retention_days, 30);
         assert_eq!(cfg.stale_days, 3);
         assert_eq!(cfg.undelivered_hours, 24);
+        assert_eq!(cfg.peer_days, 3);
         assert!(cfg.allow.is_empty());
         assert_eq!(cfg.handoff_limit, 6);
         assert!(cfg.doors.is_empty());

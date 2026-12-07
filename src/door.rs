@@ -340,7 +340,7 @@ fn what(req: &Request) -> &'static str {
         Request::AgentAdd { .. } | Request::AgentRemove { .. } | Request::AgentMove { .. } => {
             "change agents"
         }
-        Request::Agents | Request::Peers | Request::Status => "list agents or machines",
+        Request::Agents | Request::Peers { .. } | Request::Status => "list agents or machines",
         Request::Tail { .. } => "read the bus's events",
         _ => "do that",
     }
