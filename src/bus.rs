@@ -2371,7 +2371,10 @@ impl Bus {
     }
 
     /// Agents on this machine and on every online peer whose bus answers.
-    pub fn peers(&self) -> Result<Peers> {
+    /// Unless `all`, agents not live within `peer_days` are left out, by
+    /// each one's `last_live` as its own bus reports it, so a peer's bus
+    /// from before this is filtered too.
+    pub fn peers(&self, all: bool) -> Result<Peers> {
         let here = self.agent_list()?;
         let status = self.status()?;
         let port = self.cfg.port;
@@ -2429,7 +2432,16 @@ impl Bus {
                 }),
         );
         machines.sort_by(|a, b| a.machine.cmp(&b.machine));
-        Ok(Peers { here, machines })
+        let mut peers = Peers {
+            here,
+            machines,
+            hidden: 0,
+            peer_days: self.cfg.peer_days,
+        };
+        if !all {
+            hide_old(&mut peers, now_ms());
+        }
+        Ok(peers)
     }
 
     pub fn prune(&self) {
@@ -2518,6 +2530,27 @@ fn clean_model(raw: &str) -> Option<String> {
     fit.then(|| model.to_string())
 }
 
+/// Leaves out of `peers` every agent no session has held within
+/// `peer_days` days of `now`, and counts them in `hidden`. A live agent
+/// stays, and so does one that never had a session: it was added ahead of
+/// time with `agent add`, for a session to come. 0 days leaves all in.
+fn hide_old(peers: &mut Peers, now: i64) {
+    if peers.peer_days == 0 {
+        return;
+    }
+    let cutoff = now - i64::from(peers.peer_days) * DAY_MS;
+    let lists = std::iter::once(&mut peers.here)
+        .chain(peers.machines.iter_mut().filter_map(|m| m.agents.as_mut()));
+    let mut hidden = 0;
+    for list in lists {
+        let before = list.agents.len();
+        list.agents
+            .retain(|a| a.live || a.last_live.is_none_or(|t| t >= cutoff));
+        hidden += before - list.agents.len();
+    }
+    peers.hidden += hidden;
+}
+
 /// A warning for a message to an agent that hasn't had a session lately,
 /// which usually means a misaddress.
 fn staleness(addr: &str, live: bool, last_live: Option<i64>, now: i64) -> Option<String> {
@@ -2546,6 +2579,145 @@ pub(crate) mod tests {
         assert_eq!(backoff(0), 1000);
         assert_eq!(backoff(3), 8000);
         assert_eq!(backoff(40), 60_000);
+    }
+
+    fn peers_seen(days: u32, now: i64) -> Peers {
+        let agent = |name: &str, live: bool, last_live: Option<i64>| AgentInfo {
+            name: name.into(),
+            live,
+            app: None,
+            model: None,
+            last_live,
+            billing: None,
+            team: false,
+        };
+        Peers {
+            here: AgentList {
+                machine: "here".into(),
+                agents: vec![
+                    agent("live", true, Some(now)),
+                    agent("two", false, Some(now - 2 * DAY_MS)),
+                    agent("four", false, Some(now - 4 * DAY_MS)),
+                    agent("added", false, None),
+                ],
+            },
+            machines: vec![
+                PeerMachine {
+                    machine: "old".into(),
+                    team: None,
+                    online: true,
+                    // As a bus from before this reports them: every agent.
+                    agents: Some(AgentList {
+                        machine: "old".into(),
+                        agents: vec![agent("gone", false, Some(now - 41 * DAY_MS))],
+                    }),
+                    error: None,
+                },
+                PeerMachine {
+                    machine: "nas".into(),
+                    team: None,
+                    online: false,
+                    agents: None,
+                    error: None,
+                },
+            ],
+            hidden: 0,
+            peer_days: days,
+        }
+    }
+
+    fn names(peers: &Peers) -> Vec<String> {
+        std::iter::once(&peers.here)
+            .chain(peers.machines.iter().filter_map(|m| m.agents.as_ref()))
+            .flat_map(|l| l.agents.iter().map(|a| format!("{}@{}", a.name, l.machine)))
+            .collect()
+    }
+
+    #[test]
+    fn peers_hide_agents_not_live_within_peer_days() {
+        let now = 100 * DAY_MS;
+        let mut peers = peers_seen(3, now);
+        hide_old(&mut peers, now);
+        // 2 days ago shows, 4 days ago doesn't, a live one and one never
+        // live (added ahead of time) always show, and so does a remote
+        // machine whose every agent is hidden.
+        assert_eq!(names(&peers), ["live@here", "two@here", "added@here"]);
+        assert_eq!(peers.hidden, 2);
+        assert_eq!(peers.machines.len(), 2);
+        let text = format::peers(&peers);
+        assert!(text.contains("old\n  (no agents)\n"), "{text}");
+        assert!(text.contains("Offline: nas\n"), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "2 agents not live in 3 days hidden ({APP_NAME} peers --all shows them)\n"
+            )),
+            "{text}"
+        );
+
+        // Exactly at the cutoff still shows.
+        let mut edge = peers_seen(4, now);
+        hide_old(&mut edge, now);
+        assert!(names(&edge).contains(&"four@here".to_string()));
+        assert_eq!(edge.hidden, 1);
+        assert!(format::peers(&edge).contains("1 agent not live in 4 days hidden"));
+
+        // 0 days hides nothing.
+        let mut all = peers_seen(0, now);
+        hide_old(&mut all, now);
+        assert_eq!(names(&all).len(), 5);
+        assert_eq!(all.hidden, 0);
+        assert!(!format::peers(&all).contains("hidden"));
+    }
+
+    #[test]
+    fn peers_all_lists_old_agents_and_peer_days_comes_from_config() {
+        let now = now_ms();
+        let local = |extra: &str| {
+            let cfg: Config = toml::from_str(&format!(
+                "network = \"local\"\nmachine = \"here\"\nowner = \"me@example.com\"\n{extra}"
+            ))
+            .unwrap();
+            let net = crate::network::open(&cfg).unwrap();
+            let dir = std::env::temp_dir().join(format!("tb-att-{}", new_id()));
+            Bus::start(cfg, net, Store::memory(), dir)
+        };
+        let bus = local("");
+        assert_eq!(bus.peers(true).unwrap().peer_days, 3);
+        bus.db().add_agent("fresh", 1).unwrap();
+        bus.db().add_agent("stale", 1).unwrap();
+        bus.db()
+            .agent_live("fresh", None, now - 2 * DAY_MS)
+            .unwrap();
+        bus.db()
+            .agent_live("stale", None, now - 4 * DAY_MS)
+            .unwrap();
+        let shown =
+            |p: &Peers| -> Vec<String> { p.here.agents.iter().map(|a| a.name.clone()).collect() };
+        let peers = bus.peers(false).unwrap();
+        assert_eq!(shown(&peers), ["fresh"]);
+        assert_eq!(peers.hidden, 1);
+        let peers = bus.peers(true).unwrap();
+        assert_eq!(shown(&peers), ["fresh", "stale"]);
+        assert_eq!(peers.hidden, 0);
+        // Hidden, not gone: it can still be addressed.
+        bus.send("fresh", "stale", "still here?".into(), None, None)
+            .unwrap();
+        assert_eq!(bus.db().open_incoming("stale").unwrap().len(), 1);
+
+        let off = local("peer_days = 0");
+        off.db().add_agent("stale", 1).unwrap();
+        off.db()
+            .agent_live("stale", None, now - 40 * DAY_MS)
+            .unwrap();
+        assert_eq!(shown(&off.peers(false).unwrap()), ["stale"]);
+    }
+
+    #[test]
+    fn an_old_peers_request_lists_without_old_agents() {
+        let req: crate::local::Request = serde_json::from_str(r#"{"op":"peers"}"#).unwrap();
+        assert!(matches!(req, crate::local::Request::Peers { all: false }));
+        let all = serde_json::to_value(crate::local::Request::Peers { all: true }).unwrap();
+        assert_eq!(all, serde_json::json!({"op": "peers", "all": true}));
     }
 
     #[test]

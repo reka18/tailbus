@@ -734,7 +734,7 @@ fn serve_one(bus: &Bus, conn: &mut Conn, req: Request) -> Result<()> {
             conn.write(&bus.move_agent(&from, &to)?)?;
         }
         Request::Agents => conn.write(&bus.agent_list()?)?,
-        Request::Peers => conn.write(&bus.peers()?)?,
+        Request::Peers { all } => conn.write(&bus.peers(all)?)?,
         Request::Status => conn.write(&status(bus)?)?,
         Request::Tail { after } => {
             let deadline = Instant::now() + Duration::from_secs(25);

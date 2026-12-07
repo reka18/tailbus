@@ -526,7 +526,7 @@ fn an_approval_is_kept_in_the_store() {
 #[test]
 fn peers_name_the_teammate_who_owns_a_machine() {
     let bus = team_bus();
-    let peers = bus.peers().unwrap();
+    let peers = bus.peers(false).unwrap();
     let laptop = peers
         .machines
         .iter()

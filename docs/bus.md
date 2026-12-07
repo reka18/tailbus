@@ -31,6 +31,12 @@ request however long it works on it; once it has ended, no later session
 gets the request, and the bus refuses a reply to it. Responses, progress
 notes, asks, answers and cancels don't expire this way. `0` turns it off.
 
+`tailbus peers` and `peer_list` leave out an agent no session has held in
+`peer_days` (default 3) in `config.toml`, and say how many they left out.
+`tailbus peers --all` lists them too. A hidden agent keeps its name and
+inbox, and can still be sent to. A live agent always shows, and so does one
+added with `agent add` that hasn't had a session yet. `0` lists every agent.
+
 ## Who a client is
 
 The daemon's socket, `bus.sock`, lets in only your OS user. Each request on

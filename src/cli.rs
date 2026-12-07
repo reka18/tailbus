@@ -114,6 +114,9 @@ enum Cmd {
         /// bus answering.
         #[arg(long)]
         json: bool,
+        /// Also list agents not live within `peer_days` (default 3).
+        #[arg(long)]
+        all: bool,
     },
     /// List your pending team approvals, on all your machines: teammates'
     /// requests your sessions are asking to act on.
@@ -552,12 +555,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let peers = Peers {
                     here: list,
                     machines: Vec::new(),
+                    hidden: 0,
+                    peer_days: 0,
                 };
                 print!("{}", format::peers(&peers));
             }
         },
-        Cmd::Peers { json } => {
-            let peers: Peers = local::call(&socket, &Request::Peers)?;
+        Cmd::Peers { json, all } => {
+            let peers: Peers = local::call(&socket, &Request::Peers { all })?;
             if json {
                 println!(
                     "{}",

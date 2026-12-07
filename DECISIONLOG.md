@@ -14,6 +14,32 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-07: Old sessions drop out of the peers list
+
+- **Decision:** `tailbus peers`, `peers --json` and `peer_list` leave out
+  an agent no session has held in `peer_days` (default 3, settable in
+  `config.toml`, 0 lists every agent), and the text list ends with how many
+  it left out. `tailbus peers --all` lists them. The viewing machine's bus
+  filters, by each agent's `last_live` as its own bus reports it, so agents
+  on a peer whose bus is from before this drop out too. Nothing is deleted:
+  the agent's name, inbox and messages stay, sending to it works as before,
+  and its staleness warnings are unchanged. A live agent always shows, and
+  so does an agent that never had a session, since it was added ahead of
+  time with `agent add` for a session to come. A machine whose every agent
+  is hidden still shows, as `(no agents)`. `peer_list` takes no `all`
+  argument; an agent that needs old ones can run `tailbus peers --all`.
+- **Why:** Ray asked for it: "A session that hasn't been seen in 3 days
+  should expire from the peers list." The list showed every name ever
+  registered, sessions last live weeks ago among the live ones, so the
+  agents worth reaching were hard to pick out. Hiding rather than deleting
+  keeps an agent that comes back after a week whole, with whatever was
+  sent to it meanwhile.
+- **Cost:** an agent offline longer than `peer_days` can't be found in the
+  list without `--all`, though its address still works. An agent added with
+  `agent add` that never gets a session stays listed indefinitely. A `peers
+  --all` against a daemon from before this lists everything anyway, and a
+  `tailbus` from before this shows no count of what was hidden.
+
 ## 2026-12-05: Unanswered requests expire too
 
 - **Decision:** a request a session took (handed over and confirmed) but

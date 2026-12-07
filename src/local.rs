@@ -223,7 +223,12 @@ pub enum Request {
         to: String,
     },
     Agents,
-    Peers,
+    /// The reply is a `Peers`. Without `all`, agents not live within
+    /// `peer_days` are left out.
+    Peers {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
     Status,
     /// Events after `after`, waiting a while for one.
     Tail {
@@ -263,7 +268,7 @@ impl Request {
             | Request::AgentRemove { .. }
             | Request::AgentMove { .. }
             | Request::Agents
-            | Request::Peers
+            | Request::Peers { .. }
             | Request::Status
             | Request::Tail { .. } => None,
         }
@@ -456,6 +461,13 @@ pub struct Thread {
 pub struct Peers {
     pub here: AgentList,
     pub machines: Vec<PeerMachine>,
+    /// How many agents were left out for not having been live within
+    /// `peer_days`. A bus from before this leaves it out.
+    #[serde(default)]
+    pub hidden: usize,
+    /// The `peer_days` they were left out by.
+    #[serde(default)]
+    pub peer_days: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
