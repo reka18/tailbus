@@ -1163,8 +1163,12 @@ impl Bus {
 
     // The handoff limit.
 
-    /// Why `agent` is being handed nothing, if it's paused.
+    /// Why `agent` is being handed nothing, if it's paused. An agent
+    /// `handoff_limit_exempt` lists never is.
     pub fn paused(&self, agent: &str) -> Option<String> {
+        if self.cfg.handoff_exempt(agent) {
+            return None;
+        }
         let live = lock(&self.live);
         let run = live.runs.get(agent)?;
         run.paused.then(|| {
@@ -1173,13 +1177,26 @@ impl Bus {
                  times in a row without your user typing in this session, so new ones wait \
                  until your user does. \
                  Don't wait for replies now: finish what you're doing and tell your user \
-                 where things stand.",
+                 where things stand. \
+                 (For a session nobody types in, its user can set `handoff_limit_exempt` in \
+                 {APP_NAME}'s config; that's theirs to decide, not yours to change.)",
                 run.handoffs
             )
         })
     }
 
+    /// Whether the handoff limit leaves `agent` alone: listed in this
+    /// machine's `handoff_limit_exempt`, which only its config file sets.
+    pub fn handoff_exempt(&self, agent: &str) -> bool {
+        self.cfg.handoff_exempt(agent)
+    }
+
     fn count_handoff(&self, agent: &str) {
+        // A listed agent's own program bounds its loops, so it's never
+        // counted, and never paused.
+        if self.cfg.handoff_exempt(agent) {
+            return;
+        }
         let limit = self.cfg.handoff_limit;
         let mut live = lock(&self.live);
         let run = live.runs.entry(agent.to_string()).or_default();
@@ -1190,7 +1207,8 @@ impl Bus {
         run.paused = true;
         drop(live);
         self.event(format!(
-            "{agent}: paused after {limit} handoffs in a row from other agents without its user"
+            "{agent}: paused after {limit} handoffs in a row from other agents without its user \
+             (an agent nobody types in can be listed in handoff_limit_exempt in config.toml)"
         ));
     }
 
@@ -3416,6 +3434,22 @@ pub(crate) mod tests {
         bus.db().store_incoming(&msg, "o", now_ms()).unwrap();
     }
 
+    /// A request from sim, unattended, to `agent`.
+    fn arrive_for(bus: &Bus, agent: &str, id: &str) {
+        let msg = Message {
+            id: id.into(),
+            from: "sim@here".into(),
+            to: format!("{agent}@here"),
+            body: format!("body of {id}"),
+            reply_to: None,
+            expects_reply: true,
+            created_at: now_ms(),
+            attended: false,
+            ext: None,
+        };
+        bus.db().store_incoming(&msg, "o", now_ms()).unwrap();
+    }
+
     fn ids(found: &[Incoming]) -> Vec<&str> {
         found.iter().map(|m| m.msg.id.as_str()).collect()
     }
@@ -3480,6 +3514,82 @@ pub(crate) mod tests {
         let found = bus.take("api", "cli", 10, false).unwrap();
         bus.deliver("api", &found, "cli", Handoff::Free).unwrap();
         assert!(!lock(&bus.live).runs.contains_key("api"));
+    }
+
+    /// A bus like `bus()`'s, with `exempt` in `handoff_limit_exempt`.
+    pub fn bus_exempting(exempt: &str) -> Arc<Bus> {
+        let mut cfg: Config =
+            toml::from_str(&format!("handoff_limit_exempt = [{exempt:?}]")).unwrap();
+        cfg.handoff_limit = 3;
+        let bus = Bus::start(
+            cfg,
+            tailnet(),
+            Store::memory(),
+            std::env::temp_dir().join(format!("tb-att-{}", new_id())),
+        );
+        *bus.me.write().unwrap() = Some(Me {
+            machine: "here".into(),
+            owner: "o".into(),
+            ipv4: None,
+        });
+        bus.db().add_agent("api", 1).unwrap();
+        bus.db().add_agent("worker", 1).unwrap();
+        bus
+    }
+
+    #[test]
+    fn an_exempt_agent_is_never_counted_or_paused_and_others_still_are() {
+        let bus = bus_exempting("worker");
+        assert!(bus.handoff_exempt("worker") && !bus.handoff_exempt("api"));
+        // Well past the limit of 3, by every kind of counted handoff, and
+        // each request still wakes it as before.
+        for i in 0..10 {
+            let id = format!("w{i}");
+            arrive_for(&bus, "worker", &id);
+            assert_eq!(ids(&bus.waking("worker", "s1").unwrap()), [id.as_str()]);
+            let how = if i % 2 == 0 {
+                Handoff::Tool
+            } else {
+                Handoff::Wake
+            };
+            let found = bus.take("worker", "s1", 10, i % 2 == 1).unwrap();
+            assert_eq!(ids(&found), [id.as_str()], "handed over at handoff {i}");
+            bus.deliver("worker", &found, "s1", how).unwrap();
+            bus.unreserve(&found);
+            assert!(bus.paused("worker").is_none());
+        }
+        assert!(!lock(&bus.live).runs.contains_key("worker"));
+        // An agent not listed still pauses at the limit, on the same bus.
+        for i in 0..3 {
+            assert!(bus.paused("api").is_none());
+            let id = format!("r{i}");
+            arrive(&bus, &id, true);
+            let found = bus.take("api", "s2", 10, false).unwrap();
+            bus.deliver("api", &found, "s2", Handoff::Tool).unwrap();
+            bus.unreserve(&found);
+        }
+        let why = bus.paused("api").unwrap();
+        assert!(why.contains("3 times in a row"), "{why}");
+        // The note names the setting for the user, not for the model to set.
+        assert!(why.contains("handoff_limit_exempt"), "{why}");
+        assert!(why.contains("not yours to change"), "{why}");
+    }
+
+    #[test]
+    fn an_exempt_agent_left_paused_in_memory_isnt_paused() {
+        // However it got there, a pause recorded for a listed agent is
+        // ignored: it's handed messages and shown as not paused.
+        let bus = bus_exempting("worker");
+        lock(&bus.live).runs.insert(
+            "worker".into(),
+            Run {
+                handoffs: 9,
+                paused: true,
+            },
+        );
+        assert!(bus.paused("worker").is_none());
+        arrive_for(&bus, "worker", "w");
+        assert_eq!(ids(&bus.waking("worker", "s1").unwrap()), ["w"]);
     }
 
     #[test]

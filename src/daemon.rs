@@ -765,6 +765,7 @@ fn status(bus: &Bus) -> Result<Status> {
             .map(|a| AgentStatus {
                 open: open.get(&a.name).copied().unwrap_or(0),
                 paused: bus.paused(&a.name).is_some(),
+                exempt: bus.handoff_exempt(&a.name),
                 live: a.live,
                 app: a.app,
                 name: a.name,
@@ -1162,5 +1163,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("sent no token"), "{e:#}");
+    }
+
+    #[test]
+    fn status_shows_an_exempt_agent_and_reads_as_before_for_the_rest() {
+        let bus = crate::bus::tests::bus_exempting("worker");
+        let s = status(&bus).unwrap();
+        let by_name = |n: &str| s.agents.iter().find(|a| a.name == n).unwrap();
+        assert!(by_name("worker").exempt && !by_name("worker").paused);
+        assert!(!by_name("api").exempt);
+        // On the wire, `exempt` appears only when true, so a status is the
+        // same as 1.0.1's for every agent not listed.
+        let wire: Value = serde_json::to_value(&s).unwrap();
+        let agents = wire["agents"].as_array().unwrap();
+        for a in agents {
+            match a["name"].as_str().unwrap() {
+                "worker" => assert_eq!(a["exempt"], json!(true)),
+                _ => assert!(a.get("exempt").is_none(), "{a}"),
+            }
+        }
+        // A 1.0.1 daemon's status, without it, still reads.
+        let old: crate::local::AgentStatus = serde_json::from_value(
+            json!({"name": "api", "live": true, "app": null, "open": 0, "paused": true}),
+        )
+        .unwrap();
+        assert!(old.paused && !old.exempt);
     }
 }

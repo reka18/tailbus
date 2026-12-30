@@ -14,6 +14,38 @@ makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-12-30: Agents nobody types in can be exempt from the handoff limit
+
+- **Decision:** `handoff_limit_exempt` in `config.toml` lists agents on
+  this machine (empty by default) that the handoff limit never counts or
+  pauses. Every other agent keeps it. Nothing else changes for a listed
+  agent: which messages wake it, `attended`, batches and expiry. A name
+  that isn't a valid agent name stops the config from loading. Only the
+  machine's own config file sets it, read when the daemon starts; no
+  message, MCP tool or other machine can, and a pause recorded for a
+  listed agent is ignored. `tailbus status` marks listed agents "exempt
+  from the handoff limit", and the local API's agent status carries
+  `exempt` only when it's true, so a status reads as 1.0.1's for every
+  other agent and a 1.0.1 client ignores it. The peers list doesn't carry
+  it: whether another machine's agent is exempt is that machine's business.
+  The pause note now ends by saying its user can set
+  `handoff_limit_exempt` for a session nobody types in, and that it's
+  theirs to decide, not the model's to change.
+- **Why:** the maintainer decided it. A headless agent has no user who
+  types in its session, so once it reached the limit its pause never
+  ended and it took no more work. Exempting the agents the user names,
+  rather than raising or dropping the limit, keeps the limit for every
+  interactive session.
+- **What still bounds loops:** a listed agent's own program, which is
+  expected to limit its turns (the one this is for allows 30 in 10
+  minutes); only an agent whose program does should be listed. Its turns
+  stay unattended, so what it sends still counts toward the limit of any
+  agent that isn't listed, and a loop between the two stops on that side.
+- **Cost:** two listed agents looping with each other are bounded only by
+  their programs. A listed name that doesn't exist yet exempts whatever
+  session later takes it on this machine. A door's agent gains nothing
+  from being listed, since its handoffs are never counted.
+
 ## 2026-12-07: Old sessions drop out of the peers list
 
 - **Decision:** `tailbus peers`, `peers --json` and `peer_list` leave out

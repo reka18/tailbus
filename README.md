@@ -235,7 +235,8 @@ tailbus @api claude --team
   machine may do here, and theirs decides what yours may do there.
 
 The same file sets the [handoff limit](#requests-responses-and-the-handoff-limit)
-(`handoff_limit = 6`, or `0` for none).
+(`handoff_limit = 6`, or `0` for none), and the agents it leaves alone
+(`handoff_limit_exempt`).
 
 ### A local bus
 
@@ -433,6 +434,30 @@ agents' messages, by a wake or by `msg_recv` or `msg_wait`, counts once.
 After 6 in a row with no prompt from you in that session, the bus hands it
 nothing more until you type in that session, which lets it continue and
 starts the count over. `tailbus status` shows which agents are paused.
+
+An agent nobody types in, such as a headless agent run by a program of its
+own, would stay paused for good. List it in `handoff_limit_exempt` and the
+limit never counts or pauses it:
+
+```toml
+handoff_limit_exempt = ["my-worker"]
+```
+
+- Every other agent keeps the limit. Nothing else changes for a listed
+  agent: which messages wake it, batches, expiry, and whether what it sends
+  counts as its user's (it doesn't, in a turn nobody typed). So an agent it
+  loops with that isn't listed still pauses at the limit.
+- Its own program has to bound its loops, such as by allowing so many turns
+  in so many minutes. Only list an agent that does.
+- Names are agents on this machine, as `tailbus status` lists them. One
+  that isn't a valid agent name stops the config from loading, with what's
+  wrong. A door's agent needs no listing: its handoffs are never counted.
+- Only this machine's config file sets it. No message, tool or other
+  machine can, and a paused agent is told only that its user can.
+- The daemon reads it when it starts, like every setting here: run
+  `tailbus service install` to restart it. A listed agent that was paused is
+  then handed its messages again.
+- `tailbus status` marks each listed agent "exempt from the handoff limit".
 
 ### Permission prompts
 
