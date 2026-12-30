@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use crate::config::APP_NAME;
-use crate::local::{Inbox, Item, Peers, Sent};
+use crate::local::{Inbox, Item, Peers, Sent, Status};
 use crate::proto::AgentList;
 use crate::util::{ago, now_ms, rfc3339};
 
@@ -399,6 +399,48 @@ fn agents(out: &mut String, list: &AgentList, now: i64, team: Option<&str>) {
         }
         let _ = writeln!(out, "  {}@{}  ({about})", a.name, list.machine);
     }
+}
+
+/// `tailbus status`: the bus, then each agent here, with whether the
+/// handoff limit has paused it or leaves it alone.
+pub fn status(s: &Status) -> String {
+    let mut out = format!(
+        "{APP_NAME} {} on {} ({})\n",
+        s.version,
+        s.machine.as_deref().unwrap_or("?"),
+        s.owner.as_deref().unwrap_or("Tailscale not ready")
+    );
+    let _ = match (&s.listening, &s.problem) {
+        (Some(addr), _) => writeln!(out, "Listening on {addr}"),
+        (None, Some(why)) => writeln!(out, "Not listening: {why}"),
+        (None, None) => writeln!(out, "Not listening yet"),
+    };
+    let _ = writeln!(out, "Outbox: {} queued", s.queued);
+    if s.agents.is_empty() {
+        out.push_str("No agents yet.\n");
+    }
+    for a in &s.agents {
+        let _ = writeln!(
+            out,
+            "  {}  {}{}, {} open{}",
+            a.name,
+            if a.live { "live" } else { "idle" },
+            a.app
+                .as_deref()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default(),
+            a.open,
+            if a.exempt {
+                ", exempt from the handoff limit"
+            } else if a.paused {
+                ", paused until its user types in its session (for an agent nobody types in, \
+                 see handoff_limit_exempt)"
+            } else {
+                ""
+            }
+        );
+    }
+    out
 }
 
 pub fn peers(p: &Peers) -> String {
@@ -846,6 +888,54 @@ mod tests {
             "code K7QH2M: {APP_NAME} approve 01M8Y00000000000000000000A"
         )));
         assert!(text.contains(&format!("{APP_NAME} reject 01M8Y00000000000000000000A")));
+    }
+
+    #[test]
+    fn status_shows_which_agents_are_paused_or_exempt() {
+        let agent = |name: &str, paused, exempt| crate::local::AgentStatus {
+            name: name.into(),
+            live: true,
+            app: Some("claude-code".into()),
+            open: 1,
+            paused,
+            exempt,
+        };
+        let s = Status {
+            machine: Some("box".into()),
+            owner: Some("you@example.com".into()),
+            listening: None,
+            problem: Some("this bus is local".into()),
+            agents: vec![
+                agent("api", false, false),
+                agent("web", true, false),
+                agent("my-worker", false, true),
+            ],
+            queued: 0,
+            version: "9.9.9".into(),
+        };
+        let text = status(&s);
+        assert!(text.starts_with(&format!("{APP_NAME} 9.9.9 on box (you@example.com)\n")));
+        assert!(
+            text.contains("Not listening: this bus is local\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  api  live (claude-code), 1 open\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  web  live (claude-code), 1 open, paused until its user types in its session \
+                 (for an agent nobody types in, see handoff_limit_exempt)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  my-worker  live (claude-code), 1 open, exempt from the handoff limit\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

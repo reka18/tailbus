@@ -506,6 +506,11 @@ pub struct AgentStatus {
     /// Held back by the handoff limit.
     #[serde(default)]
     pub paused: bool,
+    /// Listed in this machine's `handoff_limit_exempt`, so never paused.
+    /// Left out when false, so a status reads as it did before the
+    /// setting; a client from before it ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exempt: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -225,6 +225,12 @@ pub struct Config {
     /// stops handing it more.
     #[serde(default = "default_handoff_limit")]
     pub handoff_limit: u32,
+    /// Agents on this machine the handoff limit never counts or pauses,
+    /// such as a headless agent nobody types in, whose own program bounds
+    /// its loops. Only this file sets it: no message, tool or other machine
+    /// can. Read when the daemon starts.
+    #[serde(default)]
+    pub handoff_limit_exempt: Vec<String>,
     /// The largest attachment, sent or received.
     #[serde(default = "default_max_attachment")]
     pub max_attachment_bytes: u64,
@@ -334,6 +340,8 @@ impl Config {
             toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
         cfg.check_settings(app())
             .with_context(|| format!("in {}", path.display()))?;
+        cfg.check_names()
+            .with_context(|| format!("in {}", path.display()))?;
         if !TEAM_MODE && !cfg.team.is_empty() {
             eprintln!(
                 "Warning: {}: `team` is ignored: team mode is off in this build of {}",
@@ -343,6 +351,32 @@ impl Config {
             cfg.team.clear();
         }
         Ok(cfg)
+    }
+
+    /// Refuses an agent name that can't be one: a name in
+    /// `handoff_limit_exempt` that isn't valid would exempt nobody, and its
+    /// agent would still pause, so it stops the config loading instead.
+    pub fn check_names(&self) -> Result<()> {
+        for name in &self.handoff_limit_exempt {
+            if let Some((agent, _)) = name.split_once('@') {
+                anyhow::bail!(
+                    "`handoff_limit_exempt`: {name:?}: names are this machine's agents, without \
+                     the machine part, such as {agent:?}"
+                );
+            }
+            if !crate::util::valid_name(name) {
+                anyhow::bail!(
+                    "`handoff_limit_exempt`: {name:?} isn't a valid agent name (lowercase \
+                     letters, digits and hyphens, not starting with a hyphen)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the handoff limit leaves `agent` alone.
+    pub fn handoff_exempt(&self, agent: &str) -> bool {
+        self.handoff_limit_exempt.iter().any(|a| a == agent)
     }
 
     /// Refuses a key nothing reads: every key outside the ones above must be
@@ -454,6 +488,8 @@ mod tests {
         assert_eq!(cfg.peer_days, 3);
         assert!(cfg.allow.is_empty());
         assert_eq!(cfg.handoff_limit, 6);
+        assert!(cfg.handoff_limit_exempt.is_empty());
+        assert!(!cfg.handoff_exempt("api"));
         assert!(cfg.doors.is_empty());
         assert_eq!(cfg.network, None, "the program's own network");
         assert!(cfg.machine.is_none() && cfg.owner.is_none());
@@ -481,6 +517,49 @@ mod tests {
         fs::write(&path, "team = [\"alice@example.com\"]\n").unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.team.is_empty(), !TEAM_MODE);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn handoff_limit_exempt_lists_agent_names_and_refuses_a_bad_one() {
+        let cfg: Config = toml::from_str("handoff_limit_exempt = [\"my-worker\"]").unwrap();
+        cfg.check_settings(&LOCAL).unwrap();
+        cfg.check_names().unwrap();
+        assert!(cfg.handoff_exempt("my-worker"));
+        assert!(!cfg.handoff_exempt("api"));
+        assert_eq!(cfg.handoff_limit, 6, "the limit stays for everyone else");
+        let at: Config = toml::from_str("handoff_limit_exempt = [\"w@box\"]").unwrap();
+        let e = at.check_names().unwrap_err().to_string();
+        assert!(
+            e.contains("\"w@box\": names are this machine's agents, without the machine part"),
+            "{e}"
+        );
+        assert!(e.contains("such as \"w\""), "{e}");
+        for bad in ["My-Worker", "-x", "", "a b"] {
+            let cfg: Config = toml::from_str(&format!("handoff_limit_exempt = [{bad:?}]")).unwrap();
+            let e = cfg.check_names().unwrap_err().to_string();
+            assert!(e.contains("isn't a valid agent name"), "{e}");
+            assert!(e.contains(&format!("{bad:?}")), "{e}");
+        }
+        // Not a list of names: refused when it's parsed.
+        assert!(toml::from_str::<Config>("handoff_limit_exempt = \"my-worker\"").is_err());
+        assert!(toml::from_str::<Config>("handoff_limit_exempt = [1]").is_err());
+    }
+
+    #[test]
+    fn loading_refuses_a_bad_exempt_name_and_an_old_config_still_loads() {
+        let dir = std::env::temp_dir().join(format!("tb-exempt-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "handoff_limit_exempt = [\"Worker\"]\n").unwrap();
+        let e = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(e.contains("config.toml"), "{e}");
+        assert!(e.contains("\"Worker\" isn't a valid agent name"), "{e}");
+        // A config from before the setting, without the key.
+        fs::write(&path, "handoff_limit = 4\nretention_days = 10\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.handoff_limit, 4);
+        assert!(cfg.handoff_limit_exempt.is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 }

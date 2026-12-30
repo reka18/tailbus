@@ -838,9 +838,26 @@ fn stop_launch_agent(label: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Loads the config as the daemon would, before the service replaces a
+/// running daemon: a config the daemon would refuse is reported here, in
+/// the terminal, and the running daemon is left as it is, not swapped for
+/// one that won't start and that launchd or systemd keeps restarting.
+pub fn check_config(paths: &Paths) -> Result<()> {
+    crate::config::Config::load(&paths.config)
+        .map(drop)
+        .with_context(|| {
+            format!(
+                "the daemon wouldn't start with this config, so the running one is left as it is; \
+             fix {} and run this again",
+                paths.config.display()
+            )
+        })
+}
+
 /// Runs the daemon as a service that starts at login and restarts if it
 /// stops. Running it again replaces the running daemon, for upgrades.
 pub fn service_install(paths: &Paths) -> Result<()> {
+    check_config(paths)?;
     let manager = manager(
         &format!("{APP_NAME} service"),
         &format!("{APP_NAME} daemon"),
@@ -1086,6 +1103,45 @@ mod tests {
         assert_ne!(daemon_unit(&other), daemon_unit(&default));
         // The same home always gets the same names.
         assert_eq!(label, daemon_label(&other));
+    }
+
+    #[test]
+    fn a_config_the_daemon_would_refuse_is_caught_before_the_service_is_touched() {
+        let dir = std::env::temp_dir().join(format!("tb-check-{}", crate::util::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            state: dir.clone(),
+            config: dir.join("config.toml"),
+        };
+        // No config at all is fine, and so is a good one.
+        check_config(&paths).unwrap();
+        fs::write(&paths.config, "handoff_limit_exempt = [\"my-worker\"]\n").unwrap();
+        check_config(&paths).unwrap();
+        // A bad exempt name, a name with its machine, a key nothing reads,
+        // and broken TOML are each reported, and say the running daemon is
+        // left alone.
+        for (text, says) in [
+            (
+                "handoff_limit_exempt = [\"Worker\"]\n",
+                "isn't a valid agent name",
+            ),
+            (
+                "handoff_limit_exempt = [\"w@box\"]\n",
+                "names are this machine's agents, without the machine part",
+            ),
+            ("handof_limit = 3\n", "isn't a setting"),
+            ("handoff_limit = [\n", "config.toml"),
+        ] {
+            fs::write(&paths.config, text).unwrap();
+            let e = format!("{:#}", check_config(&paths).unwrap_err());
+            assert!(e.contains(says), "{text}: {e}");
+            assert!(e.contains("the running one is left as it is"), "{e}");
+        }
+        // service_install checks first, before it looks for launchd or
+        // systemd, so this never reaches either.
+        let e = format!("{:#}", service_install(&paths).unwrap_err());
+        assert!(e.contains("the running one is left as it is"), "{e}");
+        fs::remove_dir_all(&dir).ok();
     }
 }
 

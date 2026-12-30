@@ -580,38 +580,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Reject { id } => println!("{}", answer_approval(&socket, id, false)?),
         Cmd::Status => {
             let s: Status = local::call(&socket, &Request::Status)?;
-            println!(
-                "{APP_NAME} {} on {} ({})",
-                s.version,
-                s.machine.as_deref().unwrap_or("?"),
-                s.owner.as_deref().unwrap_or("Tailscale not ready")
-            );
-            match (&s.listening, &s.problem) {
-                (Some(addr), _) => println!("Listening on {addr}"),
-                (None, Some(why)) => println!("Not listening: {why}"),
-                (None, None) => println!("Not listening yet"),
-            }
-            println!("Outbox: {} queued", s.queued);
-            if s.agents.is_empty() {
-                println!("No agents yet.");
-            }
-            for a in &s.agents {
-                println!(
-                    "  {}  {}{}, {} open{}",
-                    a.name,
-                    if a.live { "live" } else { "idle" },
-                    a.app
-                        .as_deref()
-                        .map(|a| format!(" ({a})"))
-                        .unwrap_or_default(),
-                    a.open,
-                    if a.paused {
-                        ", paused until its user types in its session"
-                    } else {
-                        ""
-                    }
-                );
-            }
+            print!("{}", format::status(&s));
         }
         Cmd::Tail => {
             let mut client = Client::connect(&socket)?;
