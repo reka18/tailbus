@@ -20,7 +20,11 @@ Each entry says what was decided, why, and what it costs or rules out.
   this machine (empty by default) that the handoff limit never counts or
   pauses. Every other agent keeps it. Nothing else changes for a listed
   agent: which messages wake it, `attended`, batches and expiry. A name
-  that isn't a valid agent name stops the config from loading. Only the
+  that isn't a valid agent name stops the config from loading, and
+  `tailbus service install` now loads and checks the config before it
+  touches the running daemon, so any config error is shown in the terminal
+  and the old daemon keeps running, instead of a service that won't start.
+  Only the
   machine's own config file sets it, read when the daemon starts; no
   message, MCP tool or other machine can, and a pause recorded for a
   listed agent is ignored. `tailbus status` marks listed agents "exempt
@@ -28,9 +32,10 @@ Each entry says what was decided, why, and what it costs or rules out.
   `exempt` only when it's true, so a status reads as 1.0.1's for every
   other agent and a 1.0.1 client ignores it. The peers list doesn't carry
   it: whether another machine's agent is exempt is that machine's business.
-  The pause note now ends by saying its user can set
-  `handoff_limit_exempt` for a session nobody types in, and that it's
-  theirs to decide, not the model's to change.
+  The pause note a model reads stays as it was and never names the
+  setting, so a paused model isn't told how to lift its own limit. Only
+  what a person reads names it: the daemon's log and `tailbus tail` line,
+  `tailbus status` beside a paused agent, and the README.
 - **Why:** the maintainer decided it. A headless agent has no user who
   types in its session, so once it reached the limit its pause never
   ended and it took no more work. Exempting the agents the user names,
@@ -44,7 +49,9 @@ Each entry says what was decided, why, and what it costs or rules out.
 - **Cost:** two listed agents looping with each other are bounded only by
   their programs. A listed name that doesn't exist yet exempts whatever
   session later takes it on this machine. A door's agent gains nothing
-  from being listed, since its handoffs are never counted.
+  from being listed, since its handoffs are never counted. A tailbus from
+  before this refuses to start with the setting, so it must come out of
+  the config before going back to an older version.
 
 ## 2026-12-07: Old sessions drop out of the peers list
 

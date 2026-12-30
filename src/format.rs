@@ -433,7 +433,8 @@ pub fn status(s: &Status) -> String {
             if a.exempt {
                 ", exempt from the handoff limit"
             } else if a.paused {
-                ", paused until its user types in its session"
+                ", paused until its user types in its session (for an agent nobody types in, \
+                 see handoff_limit_exempt)"
             } else {
                 ""
             }
@@ -923,7 +924,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("  web  live (claude-code), 1 open, paused until its user types"),
+            text.contains(
+                "  web  live (claude-code), 1 open, paused until its user types in its session \
+                 (for an agent nobody types in, see handoff_limit_exempt)\n"
+            ),
             "{text}"
         );
         assert!(

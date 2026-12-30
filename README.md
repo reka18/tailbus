@@ -449,15 +449,22 @@ handoff_limit_exempt = ["my-worker"]
   loops with that isn't listed still pauses at the limit.
 - Its own program has to bound its loops, such as by allowing so many turns
   in so many minutes. Only list an agent that does.
-- Names are agents on this machine, as `tailbus status` lists them. One
-  that isn't a valid agent name stops the config from loading, with what's
-  wrong. A door's agent needs no listing: its handoffs are never counted.
+- Names are agents on this machine, as `tailbus status` lists them, without
+  a machine part (`my-worker`, not `my-worker@box`). One that isn't a valid
+  agent name stops the config from loading, with what's wrong. A door's
+  agent needs no listing: its handoffs are never counted.
 - Only this machine's config file sets it. No message, tool or other
-  machine can, and a paused agent is told only that its user can.
+  machine can, and the note a paused agent gets doesn't mention it.
 - The daemon reads it when it starts, like every setting here: run
-  `tailbus service install` to restart it. A listed agent that was paused is
-  then handed its messages again.
-- `tailbus status` marks each listed agent "exempt from the handoff limit".
+  `tailbus service install` to restart it. That checks the config first,
+  and if the daemon would refuse it, says why and leaves the running daemon
+  as it is. A listed agent that was paused is then handed its messages
+  again.
+- `tailbus status` marks each listed agent "exempt from the handoff limit",
+  and points a paused one to the setting.
+- A tailbus from before the release that adds it refuses to start with a
+  setting it doesn't know. Take it out before going back to an older
+  version.
 
 ### Permission prompts
 

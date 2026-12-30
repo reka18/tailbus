@@ -358,6 +358,12 @@ impl Config {
     /// agent would still pause, so it stops the config loading instead.
     pub fn check_names(&self) -> Result<()> {
         for name in &self.handoff_limit_exempt {
+            if let Some((agent, _)) = name.split_once('@') {
+                anyhow::bail!(
+                    "`handoff_limit_exempt`: {name:?}: names are this machine's agents, without \
+                     the machine part, such as {agent:?}"
+                );
+            }
             if !crate::util::valid_name(name) {
                 anyhow::bail!(
                     "`handoff_limit_exempt`: {name:?} isn't a valid agent name (lowercase \
@@ -522,7 +528,14 @@ mod tests {
         assert!(cfg.handoff_exempt("my-worker"));
         assert!(!cfg.handoff_exempt("api"));
         assert_eq!(cfg.handoff_limit, 6, "the limit stays for everyone else");
-        for bad in ["My-Worker", "-x", "", "a b", "w@box"] {
+        let at: Config = toml::from_str("handoff_limit_exempt = [\"w@box\"]").unwrap();
+        let e = at.check_names().unwrap_err().to_string();
+        assert!(
+            e.contains("\"w@box\": names are this machine's agents, without the machine part"),
+            "{e}"
+        );
+        assert!(e.contains("such as \"w\""), "{e}");
+        for bad in ["My-Worker", "-x", "", "a b"] {
             let cfg: Config = toml::from_str(&format!("handoff_limit_exempt = [{bad:?}]")).unwrap();
             let e = cfg.check_names().unwrap_err().to_string();
             assert!(e.contains("isn't a valid agent name"), "{e}");

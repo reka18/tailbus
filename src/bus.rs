@@ -1177,9 +1177,7 @@ impl Bus {
                  times in a row without your user typing in this session, so new ones wait \
                  until your user does. \
                  Don't wait for replies now: finish what you're doing and tell your user \
-                 where things stand. \
-                 (For a session nobody types in, its user can set `handoff_limit_exempt` in \
-                 {APP_NAME}'s config; that's theirs to decide, not yours to change.)",
+                 where things stand.",
                 run.handoffs
             )
         })
@@ -3570,9 +3568,50 @@ pub(crate) mod tests {
         }
         let why = bus.paused("api").unwrap();
         assert!(why.contains("3 times in a row"), "{why}");
-        // The note names the setting for the user, not for the model to set.
-        assert!(why.contains("handoff_limit_exempt"), "{why}");
-        assert!(why.contains("not yours to change"), "{why}");
+        // The note a paused model reads never tells it how to lift its own
+        // limit: only what a person reads names the setting.
+        assert!(!why.contains("exempt"), "{why}");
+        assert!(!why.contains("config"), "{why}");
+    }
+
+    #[test]
+    fn an_exempt_agent_looping_with_an_unlisted_one_never_pauses_and_the_other_does() {
+        // worker is listed, api isn't, and neither's user types: each turn
+        // is a wake. Each keeps sending the other a request.
+        let bus = bus_exempting("worker");
+        let mut handoffs_to_api = 0;
+        for round in 0..10 {
+            bus.turn("worker", "w1", 1, false).unwrap();
+            let sent = bus
+                .send("worker", "api", format!("round {round}"), None, Some(true))
+                .unwrap();
+            assert!(bus.paused("worker").is_none(), "worker paused at {round}");
+            if bus.paused("api").is_some() {
+                // api is held back: what worker sent waits, unhanded.
+                assert!(bus.waking("api", "a1").unwrap().is_empty());
+                break;
+            }
+            let found = bus.take("api", "a1", 10, true).unwrap();
+            assert_eq!(ids(&found), [sent.id.as_str()]);
+            // What a listed agent sends in a turn nobody typed isn't its
+            // user's, so it counts for api.
+            assert!(!found[0].msg.attended);
+            bus.deliver("api", &found, "a1", Handoff::Wake).unwrap();
+            bus.unreserve(&found);
+            handoffs_to_api += 1;
+            bus.turn("api", "a1", 2, false).unwrap();
+            bus.send("api", "worker", format!("back {round}"), None, Some(true))
+                .unwrap();
+            let found = bus.take("worker", "w1", 10, true).unwrap();
+            assert_eq!(found.len(), 1);
+            bus.deliver("worker", &found, "w1", Handoff::Wake).unwrap();
+            bus.unreserve(&found);
+            assert!(bus.paused("worker").is_none(), "worker paused at {round}");
+        }
+        assert_eq!(handoffs_to_api, 3, "api paused at the limit of 3");
+        assert!(bus.paused("api").is_some());
+        assert!(bus.paused("worker").is_none());
+        assert!(!lock(&bus.live).runs.contains_key("worker"));
     }
 
     #[test]

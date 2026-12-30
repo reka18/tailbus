@@ -585,8 +585,10 @@ tailbus enforces three rules:
      counts or pauses (2026-12-30). A headless agent has no user to type,
      so its pause would never end. Its own program bounds its loops
      instead. Only the machine's config file sets the list, read when the
-     daemon starts; no message, tool or other machine can, and the pause
-     note that names it tells the model it's the user's to decide. A listed
+     daemon starts; no message, tool or other machine can. The pause note
+     a model reads doesn't name it, so a paused model isn't told how to lift
+     its own limit; only what a person reads does: the daemon's log and
+     `tailbus tail`, `tailbus status` and the README. A listed
      agent's turns are still unattended, so what it sends still counts for
      an agent that isn't listed, and a loop between the two stops there.
      `tailbus status` marks listed agents; its local API carries `exempt`
